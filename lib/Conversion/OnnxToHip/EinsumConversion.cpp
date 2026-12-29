@@ -16,8 +16,8 @@ namespace mlir {
 namespace hip {
 namespace {
 
-// onnx.Einsum with static extents -> transpose / reshape / slice +
-// hip.reduce_sum + hip.matmul or hip.mul.
+// onnx.Einsum -> transpose / reshape / slice + hip.reduce_sum + hip.matmul or
+// hip.mul.
 //
 // A binary einsum with one contraction is a batched matmul once each operand
 // is permuted so the shared batch letters lead, the free letters form M or N,
@@ -53,9 +53,36 @@ namespace {
 //   out of that operand (hip.reduce_sum).
 // - Three or more operands are contracted left to right; each step keeps
 //   the letters that the output or a later operand still uses.
-// An operand of one term is only permuted, after the steps above. Every
-// extent must be static. hip.reduce_sum and hip.mul take f16 or f32; a
-// float einsum that needs neither lowers for any float type.
+// An operand of one term is only permuted, after the steps above.
+// hip.reduce_sum and hip.mul take f16 or f32; a float einsum that needs
+// neither lowers for any float type.
+//
+// A letter's extent may be dynamic. The same ops are built, with each dynamic
+// size read from the operand axis that carries the letter:
+//
+//   Before:
+//     %y = "onnx.Einsum"(%a, %b) {equation = "bhwc,hkc->bhwk"}
+//            : (tensor<?x3x4x?xf16>, tensor<3x6x5xf16>) -> tensor<?x3x4x6xf16>
+//   After:
+//     %a5 = tensor.cast %a : tensor<?x3x4x?xf16> to tensor<?x3x4x5xf16>
+//     %b0 = tensor.dim %a, 0
+//     %at = hip.transpose %a5 {perm = [1, 0, 2, 3]}  -> tensor<3x?x4x5xf16>
+//     %ac = tensor.collapse_shape %at [[0], [1, 2], [3]] -> tensor<3x?x5xf16>
+//     %bw = arith.muli %b0, 4
+//     %m = hip.matmul ins(%ac, %b) outs(tensor.empty(%bw)) {transB = 1}
+//            -> tensor<3x?x6xf16>
+//     %e = tensor.expand_shape %m [[0], [1, 2], [3]]
+//            output_shape [3, %b0, 4, 6] -> tensor<3x?x4x6xf16>
+//     %y = hip.transpose %e {perm = [1, 0, 2, 3]} -> tensor<?x3x4x6xf16>
+//
+// - A dynamic axis whose letter has a static extent on another operand, or
+//   on the result, is cast to it. Dynamic extents must match at run time: an
+//   axis only broadcasts when its extent is the constant 1.
+// - A result type that says 1 for a letter which is 1 on one operand and
+//   dynamic on another is not trusted, and the op is left alone: that 1 can
+//   be copied from the broadcast axis.
+// - A repeated letter needs a static extent, because the diagonal's slice
+//   stride is extent + 1.
 
 struct EinsumToMatmul : public mlir::RewritePattern {
   EinsumToMatmul(mlir::MLIRContext *ctx)
@@ -68,9 +95,9 @@ struct EinsumToMatmul : public mlir::RewritePattern {
 
 using Letters = llvm::SmallVector<char, 8>;
 
-// Ellipsis axes get letters of their own, which no equation letter can be.
-constexpr char kFirstEllipsisLetter = '0';
-constexpr int64_t kMaxEllipsisRank = 10;
+// The letters of each axis of a tensor: several when the axis is their
+// product, none when it is a unit axis.
+using AxisLetters = llvm::SmallVector<Letters, 4>;
 
 static bool sameLetters(llvm::ArrayRef<char> a, llvm::ArrayRef<char> b) {
   return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
@@ -89,52 +116,12 @@ static Letters concatLetters(llvm::ArrayRef<char> a, llvm::ArrayRef<char> b,
   return out;
 }
 
-static bool isEquationLetter(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-// The letters of one term, with `ellipsisRank` placeholders where `...`
-// stands, aligned to the right of `maxEllipsisRank` ellipsis letters.
-// `allowRepeats` is false for the output.
-static mlir::FailureOr<Letters> expandTerm(llvm::StringRef term, int64_t rank,
-                                           int64_t maxEllipsisRank,
-                                           bool allowRepeats,
-                                           mlir::Operation *op,
-                                           mlir::PatternRewriter &rewriter) {
-  size_t dots = term.find("...");
-  if (dots != llvm::StringRef::npos &&
-      term.find('.', dots + 3) != llvm::StringRef::npos)
-    return rewriter.notifyMatchFailure(op, "more than one ellipsis in a term");
-  llvm::StringRef before =
-      dots == llvm::StringRef::npos ? term : term.take_front(dots);
-  llvm::StringRef after = dots == llvm::StringRef::npos
-                              ? llvm::StringRef()
-                              : term.drop_front(dots + 3);
-  Letters letters;
-  auto append = [&](llvm::StringRef part) -> mlir::LogicalResult {
-    for (char c : part) {
-      if (!isEquationLetter(c) || (!allowRepeats && hasLetter(letters, c)))
-        return rewriter.notifyMatchFailure(op, "bad einsum term letter");
-      letters.push_back(c);
-    }
-    return mlir::success();
-  };
-  if (mlir::failed(append(before)))
-    return mlir::failure();
-  if (dots != llvm::StringRef::npos) {
-    int64_t ellipsisRank =
-        rank - static_cast<int64_t>(before.size() + after.size());
-    if (ellipsisRank < 0 || ellipsisRank > maxEllipsisRank)
-      return rewriter.notifyMatchFailure(op, "ellipsis rank does not fit");
-    for (int64_t i = maxEllipsisRank - ellipsisRank; i < maxEllipsisRank; ++i)
-      letters.push_back(static_cast<char>(kFirstEllipsisLetter + i));
-  }
-  if (mlir::failed(append(after)))
-    return mlir::failure();
-  if (static_cast<int64_t>(letters.size()) != rank)
-    return rewriter.notifyMatchFailure(
-        op, "equation rank does not match the tensor");
-  return letters;
+// One axis per letter.
+static AxisLetters oneAxisEach(llvm::ArrayRef<char> letters) {
+  AxisLetters axes;
+  for (char letter : letters)
+    axes.push_back(Letters{letter});
+  return axes;
 }
 
 // One operand during the lowering: a value and the letter of each axis.
@@ -143,24 +130,76 @@ struct Term {
   Letters letters;
 };
 
+// An operand axis whose extent is only known at run time.
+struct DynamicAxis {
+  mlir::Value operand;
+  int64_t axis;
+};
+
 class EinsumBuilder {
 public:
   EinsumBuilder(mlir::PatternRewriter &rewriter, mlir::Location loc,
                 mlir::Value context, mlir::Type elem,
-                const llvm::DenseMap<char, int64_t> &extent)
+                const llvm::DenseMap<char, int64_t> &extent,
+                const llvm::DenseMap<char, DynamicAxis> &dynamicAxis)
       : rewriter(rewriter), loc(loc), context(context), elem(elem),
-        extent(extent) {}
+        extent(extent), dynamicAxis(dynamicAxis) {}
 
-  llvm::SmallVector<int64_t> shapeOf(llvm::ArrayRef<char> letters) const {
+  // The extent of the product of `letters`, kDynamic when one is dynamic.
+  int64_t staticSizeOf(llvm::ArrayRef<char> letters) const {
+    int64_t size = 1;
+    for (char letter : letters) {
+      int64_t dim = extent.lookup(letter);
+      if (mlir::ShapedType::isDynamic(dim))
+        return mlir::ShapedType::kDynamic;
+      size *= dim;
+    }
+    return size;
+  }
+
+  llvm::SmallVector<int64_t> staticShapeOf(const AxisLetters &axes) const {
     llvm::SmallVector<int64_t> shape;
-    for (char letter : letters)
-      shape.push_back(extent.lookup(letter));
+    for (const Letters &letters : axes)
+      shape.push_back(staticSizeOf(letters));
     return shape;
   }
 
-  mlir::Value empty(llvm::ArrayRef<int64_t> shape) {
-    return mlir::tensor::EmptyOp::create(rewriter, loc, shape, elem,
-                                         mlir::ValueRange{});
+  // The extent of the product of `letters`: an attribute when every extent
+  // is static, otherwise the product of the tensor.dim of each dynamic one.
+  mlir::OpFoldResult sizeOf(llvm::ArrayRef<char> letters) {
+    int64_t known = 1;
+    mlir::Value dynamic;
+    for (char letter : letters) {
+      int64_t dim = extent.lookup(letter);
+      if (!mlir::ShapedType::isDynamic(dim)) {
+        known *= dim;
+        continue;
+      }
+      mlir::Value size = dimOf(letter);
+      dynamic = dynamic
+                    ? mlir::arith::MulIOp::create(rewriter, loc, dynamic, size)
+                          .getResult()
+                    : size;
+    }
+    if (!dynamic)
+      return rewriter.getIndexAttr(known);
+    if (known != 1)
+      dynamic = mlir::arith::MulIOp::create(
+                    rewriter, loc, dynamic,
+                    mlir::arith::ConstantIndexOp::create(rewriter, loc, known))
+                    .getResult();
+    return dynamic;
+  }
+
+  llvm::SmallVector<mlir::OpFoldResult> sizesOf(const AxisLetters &axes) {
+    llvm::SmallVector<mlir::OpFoldResult> sizes;
+    for (const Letters &letters : axes)
+      sizes.push_back(sizeOf(letters));
+    return sizes;
+  }
+
+  mlir::Value empty(llvm::ArrayRef<mlir::OpFoldResult> sizes) {
+    return mlir::tensor::EmptyOp::create(rewriter, loc, sizes, elem);
   }
 
   mlir::Value permute(mlir::Value input, llvm::ArrayRef<char> from,
@@ -171,17 +210,322 @@ public:
     for (char letter : to)
       perm.push_back(static_cast<int64_t>(
           std::distance(from.begin(), llvm::find(from, letter))));
-    auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
-    llvm::SmallVector<int64_t> shape;
-    for (int64_t axis : perm)
-      shape.push_back(inputType.getDimSize(axis));
     return mlir::hip::TransposeOp::create(rewriter, loc, context, input,
-                                          empty(shape),
+                                          empty(sizesOf(oneAxisEach(to))),
                                           rewriter.getI64ArrayAttr(perm))
         ->getResult(0);
   }
 
-  // A view of `input` with `shape`, which has as many elements.
+  // A view of `input`, whose axes are `from`, with the axes `to`: the same
+  // letters in the same order, grouped differently.
+  mlir::Value regroup(mlir::Value input, const AxisLetters &from,
+                      const AxisLetters &to) {
+    auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
+    if (inputType.hasStaticShape())
+      return reshape(input, staticShapeOf(to));
+    if (from == to)
+      return input;
+
+    // With a dynamic extent the types do not say which axes merge, so the
+    // letters do. `shared` is the coarsest grouping both sides split into:
+    // an axis starts where one starts in `from` and in `to`, and there is no
+    // unit axis. `from` collapses to it and it expands to `to`.
+    auto starts = [](const AxisLetters &axes) {
+      llvm::SmallVector<size_t> offsets;
+      size_t offset = 0;
+      for (const Letters &letters : axes) {
+        offsets.push_back(offset);
+        offset += letters.size();
+      }
+      offsets.push_back(offset);
+      return offsets;
+    };
+    llvm::SmallVector<size_t> fromStarts = starts(from), toStarts = starts(to);
+    Letters flat;
+    for (const Letters &letters : from)
+      flat.append(letters.begin(), letters.end());
+    AxisLetters shared;
+    for (size_t offset : llvm::seq<size_t>(flat.size())) {
+      if (offset == 0 || (llvm::is_contained(fromStarts, offset) &&
+                          llvm::is_contained(toStarts, offset)))
+        shared.emplace_back();
+      shared.back().push_back(flat[offset]);
+    }
+
+    // The axes of `fine` that make up each axis of `shared`. A unit axis
+    // joins the axis being filled.
+    auto reassociate = [&](const AxisLetters &fine) {
+      llvm::SmallVector<mlir::ReassociationIndices> groups(shared.size());
+      size_t group = 0, filled = 0;
+      for (auto [axis, letters] : llvm::enumerate(fine)) {
+        if (shared.empty())
+          break;
+        if (!letters.empty() && filled == shared[group].size()) {
+          ++group;
+          filled = 0;
+        }
+        groups[group].push_back(static_cast<int64_t>(axis));
+        filled += letters.size();
+      }
+      return groups;
+    };
+    auto typeOf = [&](const AxisLetters &axes) {
+      return mlir::RankedTensorType::get(staticShapeOf(axes), elem);
+    };
+
+    mlir::Value value = input;
+    if (from != shared)
+      value = mlir::tensor::CollapseShapeOp::create(
+          rewriter, loc, typeOf(shared), value, reassociate(from));
+    if (to != shared)
+      value = mlir::tensor::ExpandShapeOp::create(
+          rewriter, loc, typeOf(to), value, reassociate(to), sizesOf(to));
+    return value;
+  }
+
+  // The diagonal of every letter that `term` repeats.
+  Term takeDiagonals(Term term) {
+    for (size_t i = 0; i < term.letters.size(); ++i) {
+      char letter = term.letters[i];
+      auto again =
+          std::find(term.letters.begin() + i + 1, term.letters.end(), letter);
+      if (again == term.letters.end())
+        continue;
+      size_t j = static_cast<size_t>(again - term.letters.begin());
+      // Move the pair last, merge it and read every (n + 1)-th element.
+      Letters others;
+      for (size_t k = 0; k < term.letters.size(); ++k)
+        if (k != i && k != j)
+          others.push_back(term.letters[k]);
+      // Two copies of one letter cannot be told apart by permute(); build
+      // the permutation by position.
+      llvm::SmallVector<int64_t> perm;
+      for (size_t k = 0; k < term.letters.size(); ++k)
+        if (k != i && k != j)
+          perm.push_back(static_cast<int64_t>(k));
+      perm.push_back(static_cast<int64_t>(i));
+      perm.push_back(static_cast<int64_t>(j));
+      // The operand's own extents: an axis of extent 1 that broadcasts
+      // against a longer one is still 1 here (dropBroadcastAxes runs after).
+      // The repeated letter's extent is static; the others may be dynamic.
+      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
+      int64_t n = type.getDimSize(i);
+      llvm::SmallVector<int64_t> otherShape;
+      llvm::SmallVector<mlir::OpFoldResult> otherSizes;
+      for (size_t k = 0; k < term.letters.size(); ++k)
+        if (k != i && k != j) {
+          otherShape.push_back(type.getDimSize(k));
+          otherSizes.push_back(axisSize(type, k, term.letters[k]));
+        }
+      llvm::SmallVector<mlir::OpFoldResult> moved(otherSizes);
+      moved.push_back(rewriter.getIndexAttr(n));
+      moved.push_back(rewriter.getIndexAttr(n));
+      mlir::Value value = term.value;
+      if (!llvm::equal(perm, llvm::seq<int64_t>(0, perm.size())))
+        value = mlir::hip::TransposeOp::create(rewriter, loc, context, value,
+                                               empty(moved),
+                                               rewriter.getI64ArrayAttr(perm))
+                    ->getResult(0);
+      llvm::SmallVector<int64_t> merged(otherShape);
+      merged.push_back(n * n);
+      if (type.hasStaticShape()) {
+        value = reshape(value, merged);
+      } else {
+        llvm::SmallVector<mlir::ReassociationIndices> groups;
+        for (int64_t axis : llvm::seq<int64_t>(otherShape.size()))
+          groups.push_back({axis});
+        int64_t last = static_cast<int64_t>(otherShape.size());
+        groups.push_back({last, last + 1});
+        value = mlir::tensor::CollapseShapeOp::create(
+            rewriter, loc, mlir::RankedTensorType::get(merged, elem), value,
+            groups);
+      }
+      int64_t rank = static_cast<int64_t>(merged.size());
+      llvm::SmallVector<mlir::OpFoldResult> offsets(rank,
+                                                    rewriter.getIndexAttr(0));
+      llvm::SmallVector<mlir::OpFoldResult> sizes(otherSizes), strides;
+      llvm::SmallVector<int64_t> sliced(otherShape);
+      sliced.push_back(n);
+      sizes.push_back(rewriter.getIndexAttr(n));
+      for (int64_t axis = 0; axis < rank; ++axis)
+        strides.push_back(rewriter.getIndexAttr(axis + 1 == rank ? n + 1 : 1));
+      value = mlir::tensor::ExtractSliceOp::create(
+          rewriter, loc, mlir::RankedTensorType::get(sliced, elem), value,
+          offsets, sizes, strides);
+      others.push_back(letter);
+      term = {value, others};
+      i = static_cast<size_t>(-1); // Start over: positions moved.
+    }
+    return term;
+  }
+
+  // `term` without the axes of extent 1 whose letter is longer elsewhere.
+  Term dropBroadcastAxes(Term term) {
+    auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
+    Letters kept;
+    AxisLetters axes;
+    for (auto [axis, letter] : llvm::enumerate(term.letters)) {
+      if (type.getDimSize(axis) == 1 && extent.lookup(letter) != 1) {
+        axes.emplace_back();
+        continue;
+      }
+      kept.push_back(letter);
+      axes.push_back(Letters{letter});
+    }
+    if (kept.size() == term.letters.size())
+      return term;
+    return {regroup(term.value, axes, oneAxisEach(kept)), kept};
+  }
+
+  // `term` summed over `letters`: one hip.reduce_sum per run of adjacent
+  // axes, which is what the reduce lowering takes. The last run goes first,
+  // so the axes in front of it keep their positions.
+  Term sumOut(Term term, llvm::ArrayRef<char> letters) {
+    if (letters.empty())
+      return term;
+    for (size_t end = term.letters.size(); end > 0;) {
+      if (!hasLetter(letters, term.letters[end - 1])) {
+        --end;
+        continue;
+      }
+      size_t begin = end - 1;
+      while (begin > 0 && hasLetter(letters, term.letters[begin - 1]))
+        --begin;
+      llvm::SmallVector<int64_t> axes;
+      for (size_t axis = begin; axis < end; ++axis)
+        axes.push_back(static_cast<int64_t>(axis));
+      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
+      llvm::SmallVector<mlir::OpFoldResult> sizes;
+      Letters kept;
+      for (auto [axis, letter] : llvm::enumerate(term.letters)) {
+        if (axis >= begin && axis < end)
+          continue;
+        kept.push_back(letter);
+        sizes.push_back(axisSize(type, axis, letter));
+      }
+      auto axesType = mlir::RankedTensorType::get(
+          {static_cast<int64_t>(axes.size())}, rewriter.getI64Type());
+      mlir::Value axesValue = mlir::arith::ConstantOp::create(
+          rewriter, loc, axesType,
+          mlir::DenseIntElementsAttr::get(axesType, llvm::ArrayRef(axes)));
+      mlir::Value sum =
+          mlir::hip::ReduceSumOp::create(
+              rewriter, loc, context, term.value, axesValue, empty(sizes),
+              rewriter.getI64IntegerAttr(/*keepdims=*/0),
+              rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
+              getConstantReducedAxesAttr(rewriter, term.value, axesValue,
+                                         /*noopWithEmptyAxes=*/0))
+              .getResult(0);
+      term = {sum, kept};
+      end = begin;
+    }
+    return term;
+  }
+
+  // a and b with the letters they share and `keep` lacks summed out; the
+  // result letters are `order` when given (a permutation of them).
+  Term multiply(const Term &a, const Term &b, llvm::ArrayRef<char> keep,
+                llvm::ArrayRef<char> order) {
+    Letters batch, mDims, nDims, kDims;
+    for (char letter : a.letters) {
+      if (!hasLetter(b.letters, letter))
+        mDims.push_back(letter);
+      else if (hasLetter(keep, letter))
+        batch.push_back(letter);
+      else
+        kDims.push_back(letter);
+    }
+    for (char letter : b.letters)
+      if (!hasLetter(a.letters, letter))
+        nDims.push_back(letter);
+
+    if (kDims.empty()) {
+      // A broadcast multiply in result order: each operand permuted to the
+      // letters it has, with unit axes for the others.
+      Letters result =
+          order.empty() ? concatLetters(batch, mDims, nDims) : Letters(order);
+      auto align = [&](const Term &term) {
+        Letters desired;
+        AxisLetters aligned;
+        for (char letter : result) {
+          bool has = hasLetter(term.letters, letter);
+          if (has)
+            desired.push_back(letter);
+          aligned.push_back(has ? Letters{letter} : Letters{});
+        }
+        return regroup(permute(term.value, term.letters, desired),
+                       oneAxisEach(desired), aligned);
+      };
+      mlir::Value lhs = align(a);
+      mlir::Value rhs = align(b);
+      mlir::Value product =
+          mlir::hip::MulOp::create(rewriter, loc, context, lhs, rhs,
+                                   empty(sizesOf(oneAxisEach(result))))
+              ->getResult(0);
+      return {product, result};
+    }
+
+    // Batch letters stay separate so hip.matmul's batch count is their
+    // product on both operands.
+    auto withBatch = [&](llvm::ArrayRef<char> rows, llvm::ArrayRef<char> cols) {
+      AxisLetters axes = oneAxisEach(batch);
+      axes.push_back(Letters(rows.begin(), rows.end()));
+      axes.push_back(Letters(cols.begin(), cols.end()));
+      return axes;
+    };
+
+    Letters aAsMK = concatLetters(batch, mDims, kDims);
+    mlir::Value aLayout = regroup(permute(a.value, a.letters, aAsMK),
+                                  oneAxisEach(aAsMK), withBatch(mDims, kDims));
+    Letters bAsNK = concatLetters(batch, nDims, kDims);
+    Letters bAsKN = concatLetters(batch, kDims, nDims);
+    int64_t transB = sameLetters(b.letters, bAsNK) && !nDims.empty() ? 1 : 0;
+    mlir::Value bLayout =
+        transB ? regroup(b.value, oneAxisEach(bAsNK), withBatch(nDims, kDims))
+               : regroup(permute(b.value, b.letters, bAsKN), oneAxisEach(bAsKN),
+                         withBatch(kDims, nDims));
+
+    llvm::SmallVector<mlir::NamedAttribute> attrs = {
+        rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
+        rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(transB))};
+    llvm::SmallVector<mlir::Value> operands = {
+        context, aLayout, bLayout, empty(sizesOf(withBatch(mDims, nDims)))};
+    mlir::Value matmul =
+        mlir::hip::MatmulOp::create(rewriter, loc, operands, attrs)
+            .getResult(0);
+    Letters result = concatLetters(batch, mDims, nDims);
+    // A scalar result is summed out of the 1x1 product rather than viewed
+    // from it: a graph output that is a rank-0 view of a larger buffer keeps
+    // the buffer's shape.
+    if (result.empty())
+      return sumOut({matmul, Letters{'\x01', '\x02'}}, {'\x01', '\x02'});
+    return {regroup(matmul, withBatch(mDims, nDims), oneAxisEach(result)),
+            result};
+  }
+
+private:
+  // The size of one dynamic letter, read from the operand axis that has it.
+  mlir::Value dimOf(char letter) {
+    mlir::Value &size = dims[letter];
+    if (!size) {
+      DynamicAxis source = dynamicAxis.lookup(letter);
+      size = mlir::tensor::DimOp::create(rewriter, loc, source.operand,
+                                         source.axis);
+    }
+    return size;
+  }
+
+  // The size of axis `axis` of a tensor of `type`: its own static extent, or
+  // its letter's when it is dynamic. An axis of extent 1 that broadcasts is 1
+  // here, not its letter's extent.
+  mlir::OpFoldResult axisSize(mlir::RankedTensorType type, size_t axis,
+                              char letter) {
+    if (!type.isDynamicDim(axis))
+      return rewriter.getIndexAttr(type.getDimSize(axis));
+    return sizeOf(letter);
+  }
+
+  // A view of `input` with the static `shape`, which has as many elements.
   mlir::Value reshape(mlir::Value input, llvm::ArrayRef<int64_t> shape) {
     auto inputType = mlir::cast<mlir::RankedTensorType>(input.getType());
     if (inputType.getShape() == shape)
@@ -232,223 +576,13 @@ public:
         llvm::ArrayRef<mlir::ReassociationIndices>{outAll}, foldShape(outType));
   }
 
-  // The diagonal of every letter that `term` repeats.
-  Term takeDiagonals(Term term) {
-    for (size_t i = 0; i < term.letters.size(); ++i) {
-      char letter = term.letters[i];
-      auto again =
-          std::find(term.letters.begin() + i + 1, term.letters.end(), letter);
-      if (again == term.letters.end())
-        continue;
-      size_t j = static_cast<size_t>(again - term.letters.begin());
-      // Move the pair last, merge it and read every (n + 1)-th element.
-      Letters others;
-      for (size_t k = 0; k < term.letters.size(); ++k)
-        if (k != i && k != j)
-          others.push_back(term.letters[k]);
-      // Two copies of one letter cannot be told apart by permute(); build
-      // the permutation by position.
-      llvm::SmallVector<int64_t> perm;
-      for (size_t k = 0; k < term.letters.size(); ++k)
-        if (k != i && k != j)
-          perm.push_back(static_cast<int64_t>(k));
-      perm.push_back(static_cast<int64_t>(i));
-      perm.push_back(static_cast<int64_t>(j));
-      // The operand's own extents: an axis of extent 1 that broadcasts
-      // against a longer one is still 1 here (dropBroadcastAxes runs after).
-      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-      int64_t n = type.getDimSize(i);
-      llvm::SmallVector<int64_t> otherShape;
-      for (size_t k = 0; k < term.letters.size(); ++k)
-        if (k != i && k != j)
-          otherShape.push_back(type.getDimSize(k));
-      llvm::SmallVector<int64_t> moved(otherShape);
-      moved.push_back(n);
-      moved.push_back(n);
-      mlir::Value value = term.value;
-      if (!llvm::equal(perm, llvm::seq<int64_t>(0, perm.size())))
-        value = mlir::hip::TransposeOp::create(rewriter, loc, context, value,
-                                               empty(moved),
-                                               rewriter.getI64ArrayAttr(perm))
-                    ->getResult(0);
-      llvm::SmallVector<int64_t> merged(otherShape);
-      merged.push_back(n * n);
-      value = reshape(value, merged);
-      int64_t rank = static_cast<int64_t>(merged.size());
-      llvm::SmallVector<mlir::OpFoldResult> offsets(rank,
-                                                    rewriter.getIndexAttr(0));
-      llvm::SmallVector<mlir::OpFoldResult> sizes, strides;
-      llvm::SmallVector<int64_t> sliced(otherShape);
-      sliced.push_back(n);
-      for (int64_t dim : sliced)
-        sizes.push_back(rewriter.getIndexAttr(dim));
-      for (int64_t axis = 0; axis < rank; ++axis)
-        strides.push_back(rewriter.getIndexAttr(axis + 1 == rank ? n + 1 : 1));
-      value = mlir::tensor::ExtractSliceOp::create(
-          rewriter, loc, mlir::RankedTensorType::get(sliced, elem), value,
-          offsets, sizes, strides);
-      others.push_back(letter);
-      term = {value, others};
-      i = static_cast<size_t>(-1); // Start over: positions moved.
-    }
-    return term;
-  }
-
-  // `term` without the axes of extent 1 whose letter is longer elsewhere.
-  Term dropBroadcastAxes(Term term) {
-    auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-    Letters kept;
-    llvm::SmallVector<int64_t> shape;
-    for (auto [axis, letter] : llvm::enumerate(term.letters)) {
-      if (type.getDimSize(axis) == 1 && extent.lookup(letter) != 1)
-        continue;
-      kept.push_back(letter);
-      shape.push_back(type.getDimSize(axis));
-    }
-    if (kept.size() == term.letters.size())
-      return term;
-    return {reshape(term.value, shape), kept};
-  }
-
-  // `term` summed over `letters`: one hip.reduce_sum per run of adjacent
-  // axes, which is what the reduce lowering takes. The last run goes first,
-  // so the axes in front of it keep their positions.
-  Term sumOut(Term term, llvm::ArrayRef<char> letters) {
-    if (letters.empty())
-      return term;
-    for (size_t end = term.letters.size(); end > 0;) {
-      if (!hasLetter(letters, term.letters[end - 1])) {
-        --end;
-        continue;
-      }
-      size_t begin = end - 1;
-      while (begin > 0 && hasLetter(letters, term.letters[begin - 1]))
-        --begin;
-      llvm::SmallVector<int64_t> axes;
-      for (size_t axis = begin; axis < end; ++axis)
-        axes.push_back(static_cast<int64_t>(axis));
-      auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-      llvm::SmallVector<int64_t> shape;
-      Letters kept;
-      for (auto [axis, letter] : llvm::enumerate(term.letters)) {
-        if (axis >= begin && axis < end)
-          continue;
-        kept.push_back(letter);
-        shape.push_back(type.getDimSize(axis));
-      }
-      auto axesType = mlir::RankedTensorType::get(
-          {static_cast<int64_t>(axes.size())}, rewriter.getI64Type());
-      mlir::Value axesValue = mlir::arith::ConstantOp::create(
-          rewriter, loc, axesType,
-          mlir::DenseIntElementsAttr::get(axesType, llvm::ArrayRef(axes)));
-      mlir::Value sum =
-          mlir::hip::ReduceSumOp::create(
-              rewriter, loc, context, term.value, axesValue, empty(shape),
-              rewriter.getI64IntegerAttr(/*keepdims=*/0),
-              rewriter.getI64IntegerAttr(/*noop_with_empty_axes=*/0),
-              getConstantReducedAxesAttr(rewriter, term.value, axesValue,
-                                         /*noopWithEmptyAxes=*/0))
-              .getResult(0);
-      term = {sum, kept};
-      end = begin;
-    }
-    return term;
-  }
-
-  // a and b with the letters they share and `keep` lacks summed out; the
-  // result letters are `order` when given (a permutation of them).
-  Term multiply(const Term &a, const Term &b, llvm::ArrayRef<char> keep,
-                llvm::ArrayRef<char> order) {
-    Letters batch, mDims, nDims, kDims;
-    for (char letter : a.letters) {
-      if (!hasLetter(b.letters, letter))
-        mDims.push_back(letter);
-      else if (hasLetter(keep, letter))
-        batch.push_back(letter);
-      else
-        kDims.push_back(letter);
-    }
-    for (char letter : b.letters)
-      if (!hasLetter(a.letters, letter))
-        nDims.push_back(letter);
-
-    if (kDims.empty()) {
-      // A broadcast multiply in result order: each operand permuted to the
-      // letters it has, with unit axes for the others.
-      Letters result =
-          order.empty() ? concatLetters(batch, mDims, nDims) : Letters(order);
-      auto align = [&](const Term &term) {
-        Letters desired;
-        llvm::SmallVector<int64_t> aligned;
-        for (char letter : result) {
-          bool has = hasLetter(term.letters, letter);
-          if (has)
-            desired.push_back(letter);
-          aligned.push_back(has ? extent.lookup(letter) : 1);
-        }
-        return reshape(permute(term.value, term.letters, desired), aligned);
-      };
-      mlir::Value lhs = align(a);
-      mlir::Value rhs = align(b);
-      mlir::Value product =
-          mlir::hip::MulOp::create(rewriter, loc, context, lhs, rhs,
-                                   empty(shapeOf(result)))
-              ->getResult(0);
-      return {product, result};
-    }
-
-    auto product = [&](llvm::ArrayRef<char> letters) {
-      int64_t n = 1;
-      for (char letter : letters)
-        n *= extent.lookup(letter);
-      return n;
-    };
-    int64_t mProd = product(mDims), nProd = product(nDims),
-            kProd = product(kDims);
-    // Batch letters stay separate so hip.matmul's batch count is their
-    // product on both operands.
-    llvm::SmallVector<int64_t> batchShape = shapeOf(batch);
-    auto withBatch = [&](int64_t rows, int64_t cols) {
-      llvm::SmallVector<int64_t> shape(batchShape);
-      shape.push_back(rows);
-      shape.push_back(cols);
-      return shape;
-    };
-
-    mlir::Value aLayout =
-        reshape(permute(a.value, a.letters, concatLetters(batch, mDims, kDims)),
-                withBatch(mProd, kProd));
-    Letters bAsNK = concatLetters(batch, nDims, kDims);
-    int64_t transB = sameLetters(b.letters, bAsNK) && !nDims.empty() ? 1 : 0;
-    mlir::Value bLayout =
-        transB ? reshape(b.value, withBatch(nProd, kProd))
-               : reshape(permute(b.value, b.letters,
-                                 concatLetters(batch, kDims, nDims)),
-                         withBatch(kProd, nProd));
-
-    llvm::SmallVector<mlir::NamedAttribute> attrs = {
-        rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)),
-        rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(transB))};
-    llvm::SmallVector<mlir::Value> operands = {context, aLayout, bLayout,
-                                               empty(withBatch(mProd, nProd))};
-    mlir::Value matmul =
-        mlir::hip::MatmulOp::create(rewriter, loc, operands, attrs)
-            .getResult(0);
-    Letters result = concatLetters(batch, mDims, nDims);
-    // A scalar result is summed out of the 1x1 product rather than viewed
-    // from it: a graph output that is a rank-0 view of a larger buffer keeps
-    // the buffer's shape.
-    if (result.empty())
-      return sumOut({matmul, Letters{'\x01', '\x02'}}, {'\x01', '\x02'});
-    return {reshape(matmul, shapeOf(result)), result};
-  }
-
-private:
   mlir::PatternRewriter &rewriter;
   mlir::Location loc;
   mlir::Value context;
   mlir::Type elem;
   const llvm::DenseMap<char, int64_t> &extent;
+  const llvm::DenseMap<char, DynamicAxis> &dynamicAxis;
+  llvm::DenseMap<char, mlir::Value> dims;
 };
 
 mlir::LogicalResult
@@ -460,30 +594,20 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
   auto equationAttr = op->getAttrOfType<mlir::StringAttr>("equation");
   if (!equationAttr)
     return rewriter.notifyMatchFailure(op, "missing equation");
-  std::string equation = equationAttr.getValue().str();
-  equation.erase(std::remove(equation.begin(), equation.end(), ' '),
-                 equation.end());
-  size_t arrow = equation.find("->");
-  llvm::StringRef lhs(equation.data(),
-                      arrow == std::string::npos ? equation.size() : arrow);
-  llvm::SmallVector<llvm::StringRef> inputTerms;
-  lhs.split(inputTerms, ',');
-  if (inputTerms.size() != op->getNumOperands())
-    return rewriter.notifyMatchFailure(
-        op, "einsum term count does not match the operands");
 
   llvm::SmallVector<mlir::RankedTensorType> types;
+  llvm::SmallVector<int64_t> ranks;
   for (mlir::Value operand : op->getOperands()) {
     auto type = mlir::dyn_cast<mlir::RankedTensorType>(operand.getType());
-    if (!type || !type.hasStaticShape())
-      return rewriter.notifyMatchFailure(op, "dynamic einsum extents are not "
-                                             "lowered");
+    if (!type)
+      return rewriter.notifyMatchFailure(op, "unranked einsum operand");
     types.push_back(type);
+    ranks.push_back(type.getRank());
   }
   auto outType =
       mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
-  if (!outType || !outType.hasStaticShape())
-    return rewriter.notifyMatchFailure(op, "dynamic einsum result");
+  if (!outType)
+    return rewriter.notifyMatchFailure(op, "unranked einsum result");
   mlir::Type elem = outType.getElementType();
   if (!mlir::isa<mlir::FloatType>(elem) ||
       llvm::any_of(types, [&](mlir::RankedTensorType type) {
@@ -492,105 +616,92 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
     return rewriter.notifyMatchFailure(
         op, "einsum lowering requires one float element type");
 
-  // The ellipsis axes, aligned at the right across the operands.
-  int64_t maxEllipsisRank = 0;
-  for (auto [term, type] : llvm::zip(inputTerms, types)) {
-    if (term.find("...") == llvm::StringRef::npos)
+  llvm::StringRef reason = "malformed einsum equation";
+  mlir::FailureOr<EinsumLetters> letters =
+      parseEinsumEquation(equationAttr.getValue(), ranks, &reason);
+  if (mlir::failed(letters))
+    return rewriter.notifyMatchFailure(op, reason);
+  const Letters &outLetters = letters->result;
+  if (static_cast<int64_t>(outLetters.size()) != outType.getRank())
+    return rewriter.notifyMatchFailure(
+        op, "einsum output does not match the result rank");
+
+  // Each letter's extent; an extent of 1 broadcasts against a longer one,
+  // and a dynamic one is kDynamic.
+  llvm::SmallVector<llvm::ArrayRef<int64_t>> operandShapes;
+  for (mlir::RankedTensorType type : types)
+    operandShapes.push_back(type.getShape());
+  mlir::FailureOr<llvm::DenseMap<char, int64_t>> extents =
+      inferEinsumExtents(*letters, operandShapes);
+  if (mlir::failed(extents))
+    return rewriter.notifyMatchFailure(op, "einsum letter extents disagree");
+  llvm::DenseMap<char, int64_t> &extent = *extents;
+  auto hasUnitAxis = [&](char wanted) {
+    for (auto [type, axes] : llvm::zip(types, letters->operands))
+      for (auto [dim, letter] : llvm::zip(type.getShape(), axes))
+        if (letter == wanted && dim == 1)
+          return true;
+    return false;
+  };
+  // The result type can name an extent the operands leave dynamic. A 1 is
+  // not taken from it when an operand declares the letter as 1 as well:
+  // ONNX shape inference copies a letter's extent from the first operand
+  // that has it, so that 1 can be the broadcast axis and not the extent the
+  // other operand has at run time.
+  for (auto [axis, letter] : llvm::enumerate(outLetters)) {
+    int64_t dim = outType.getDimSize(axis);
+    int64_t &known = extent[letter];
+    if (mlir::ShapedType::isDynamic(dim))
       continue;
-    int64_t named =
-        static_cast<int64_t>(llvm::count_if(term, isEquationLetter));
-    maxEllipsisRank = std::max(maxEllipsisRank, type.getRank() - named);
-  }
-  if (maxEllipsisRank > kMaxEllipsisRank)
-    return rewriter.notifyMatchFailure(op, "ellipsis rank too large");
-
-  llvm::SmallVector<Term> terms;
-  for (auto [term, operand, type] :
-       llvm::zip(inputTerms, op->getOperands(), types)) {
-    mlir::FailureOr<Letters> letters =
-        expandTerm(term, type.getRank(), maxEllipsisRank,
-                   /*allowRepeats=*/true, op, rewriter);
-    if (mlir::failed(letters))
-      return mlir::failure();
-    terms.push_back({operand, *letters});
-  }
-
-  Letters outLetters;
-  if (arrow != std::string::npos) {
-    mlir::FailureOr<Letters> letters = expandTerm(
-        llvm::StringRef(equation).drop_front(arrow + 2), outType.getRank(),
-        maxEllipsisRank, /*allowRepeats=*/false, op, rewriter);
-    if (mlir::failed(letters))
-      return mlir::failure();
-    outLetters = *letters;
-  } else {
-    // Ellipsis axes, then the letters that occur once, a-z before A-Z.
-    for (int64_t i = 0; i < maxEllipsisRank; ++i)
-      outLetters.push_back(static_cast<char>(kFirstEllipsisLetter + i));
-    llvm::DenseMap<char, int> count;
-    for (const Term &term : terms)
-      for (char letter : term.letters)
-        if (isEquationLetter(letter))
-          ++count[letter];
-    for (llvm::StringRef range :
-         {"abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"})
-      for (char letter : range)
-        if (count.lookup(letter) == 1)
-          outLetters.push_back(letter);
-    if (static_cast<int64_t>(outLetters.size()) != outType.getRank())
-      return rewriter.notifyMatchFailure(
-          op, "implicit einsum output does not match the result rank");
-  }
-
-  // Each letter's extent; an extent of 1 broadcasts against a longer one.
-  llvm::DenseMap<char, int64_t> extent;
-  for (const Term &term : terms) {
-    auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-    for (auto [axis, letter] : llvm::enumerate(term.letters)) {
-      int64_t dim = type.getDimSize(axis);
-      auto [it, inserted] = extent.try_emplace(letter, dim);
-      if (inserted || it->second == dim || dim == 1)
-        continue;
-      if (it->second != 1)
-        return rewriter.notifyMatchFailure(op,
-                                           "einsum letter extents disagree");
-      it->second = dim;
+    if (mlir::ShapedType::isDynamic(known)) {
+      if (dim == 1 && hasUnitAxis(letter))
+        return rewriter.notifyMatchFailure(
+            op, "the result type fixes a broadcast einsum letter to 1");
+      known = dim;
+    } else if (known != dim) {
+      return rewriter.notifyMatchFailure(op, "einsum result shape mismatch");
     }
   }
-  for (auto [axis, letter] : llvm::enumerate(outLetters)) {
-    auto it = extent.find(letter);
-    if (it == extent.end())
-      return rewriter.notifyMatchFailure(
-          op, "output letter is not present on an input");
-    if (it->second != outType.getDimSize(axis))
-      return rewriter.notifyMatchFailure(op, "einsum result shape mismatch");
+
+  // The operand shapes with each dynamic axis given its letter's extent.
+  llvm::SmallVector<llvm::SmallVector<int64_t>> shapes;
+  for (auto [type, axes] : llvm::zip(types, letters->operands)) {
+    llvm::SmallVector<int64_t> &shape = shapes.emplace_back(type.getShape());
+    for (auto [dim, letter] : llvm::zip(shape, axes))
+      if (mlir::ShapedType::isDynamic(dim))
+        dim = extent.lookup(letter);
   }
+
   // The repeated letters of a term must agree too, which the map does not
-  // see when one copy has extent 1.
-  for (const Term &term : terms) {
-    auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-    for (auto [i, a] : llvm::enumerate(term.letters))
-      for (auto [j, b] : llvm::enumerate(term.letters))
-        if (i < j && a == b && type.getDimSize(i) != type.getDimSize(j))
+  // see when one copy has extent 1. Their diagonal needs a static extent.
+  for (auto [shape, axes] : llvm::zip(shapes, letters->operands))
+    for (auto [i, a] : llvm::enumerate(axes))
+      for (auto [j, b] : llvm::enumerate(axes)) {
+        if (i >= j || a != b)
+          continue;
+        if (mlir::ShapedType::isDynamic(shape[i]) ||
+            mlir::ShapedType::isDynamic(shape[j]))
+          return rewriter.notifyMatchFailure(
+              op, "a repeated einsum letter needs a static extent");
+        if (shape[i] != shape[j])
           return rewriter.notifyMatchFailure(
               op, "repeated einsum letter extents disagree");
-  }
+      }
 
   // The letters each operand keeps after its diagonals and broadcast axes,
   // and the ones it sums out because no other operand or the output has them.
   llvm::SmallVector<Letters> plain;
-  for (const Term &term : terms) {
+  for (auto [shape, axes] : llvm::zip(shapes, letters->operands)) {
     Letters unique;
-    auto type = mlir::cast<mlir::RankedTensorType>(term.value.getType());
-    for (auto [axis, letter] : llvm::enumerate(term.letters))
+    for (auto [axis, letter] : llvm::enumerate(axes))
       if (!hasLetter(unique, letter) &&
-          !(type.getDimSize(axis) == 1 && extent.lookup(letter) != 1))
+          !(shape[axis] == 1 && extent.lookup(letter) != 1))
         unique.push_back(letter);
     plain.push_back(unique);
   }
   llvm::SmallVector<Letters> unused(plain.size());
-  for (auto [index, letters] : llvm::enumerate(plain))
-    for (char letter : letters) {
+  for (auto [index, axes] : llvm::enumerate(plain))
+    for (char letter : axes) {
       bool elsewhere = hasLetter(outLetters, letter);
       for (auto [other, otherLetters] : llvm::enumerate(plain))
         if (other != index && hasLetter(otherLetters, letter))
@@ -604,8 +715,8 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
       llvm::any_of(unused, [](const Letters &l) { return !l.empty(); });
   bool needsBroadcastProduct = false;
   {
-    for (auto [letters, sum] : llvm::zip(plain, unused))
-      llvm::erase_if(letters, [&](char c) { return hasLetter(sum, c); });
+    for (auto [axes, sum] : llvm::zip(plain, unused))
+      llvm::erase_if(axes, [&](char c) { return hasLetter(sum, c); });
     // A contraction with no shared letter left to sum is a broadcast multiply.
     Letters acc = plain.front();
     for (size_t i = 1; i < plain.size(); ++i) {
@@ -642,7 +753,25 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
   auto ctxOrFailure = getContextArg(op, rewriter);
   if (mlir::failed(ctxOrFailure))
     return rewriter.notifyMatchFailure(op, "missing context argument");
-  EinsumBuilder builder(rewriter, op->getLoc(), *ctxOrFailure, elem, extent);
+
+  // Nothing below fails. Give each dynamic axis the static extent its letter
+  // has, and remember where each remaining dynamic extent can be read.
+  mlir::Location loc = op->getLoc();
+  llvm::SmallVector<Term> terms;
+  llvm::DenseMap<char, DynamicAxis> dynamicAxis;
+  for (auto [operand, type, shape, axes] :
+       llvm::zip(op->getOperands(), types, shapes, letters->operands)) {
+    mlir::Value value = operand;
+    if (type.getShape() != llvm::ArrayRef<int64_t>(shape))
+      value = mlir::tensor::CastOp::create(
+          rewriter, loc, mlir::RankedTensorType::get(shape, elem), operand);
+    for (auto [axis, letter] : llvm::enumerate(axes))
+      if (mlir::ShapedType::isDynamic(shape[axis]))
+        dynamicAxis.try_emplace(letter, DynamicAxis{operand, (int64_t)axis});
+    terms.push_back({value, axes});
+  }
+  EinsumBuilder builder(rewriter, loc, *ctxOrFailure, elem, extent,
+                        dynamicAxis);
 
   for (auto [term, sum] : llvm::zip(terms, unused))
     term = builder.sumOut(
@@ -660,7 +789,13 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
                                 : llvm::ArrayRef<char>());
   }
   mlir::Value result = builder.permute(acc.value, acc.letters, outLetters);
-  assert(result.getType() == outType && "einsum lowering changed the type");
+  // The lowering's type has every extent the operands give; the stored result
+  // type may leave some of them dynamic.
+  if (result.getType() != outType) {
+    assert(mlir::tensor::CastOp::areCastCompatible(result.getType(), outType) &&
+           "einsum lowering changed the result shape");
+    result = mlir::tensor::CastOp::create(rewriter, loc, outType, result);
+  }
   rewriter.replaceOp(op, result);
   return mlir::success();
 }

@@ -59,7 +59,7 @@ existing `--convert-hip-to-llvm` pipeline.
 |---|---|---|
 | `MatMul`, `Gemm` | `hip.hipblaslt.matmul` | hipBLASLt |
 | `NhwcConv` (`com.microsoft`) | transpose + `hip.conv` | rank-4 NHWC; static weights `[M, kH, kW, C/group]` are permuted at compile time |
-| `Einsum` | transpose / reshape / strided slice + `hip.reduce_sum` + `hip.matmul` or `hip.mul` | static shapes; any operand count, implicit outputs, ellipsis, repeated letters; hipBLASLt |
+| `Einsum` | transpose / reshape / strided slice + `hip.reduce_sum` + `hip.matmul` or `hip.mul` | static and run-time extents (a repeated letter needs a static one; only an axis declared as 1 broadcasts); any operand count, implicit outputs, ellipsis, repeated letters; hipBLASLt |
 
 ### Normalization
 

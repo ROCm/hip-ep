@@ -99,9 +99,11 @@ ort-bridge): preserve unranked tensors at the ORT boundary`).
 - **`--hip-infer-loop-body-shapes`**
   (`lib/Dialect/Hip/Transforms/InferLoopBodyShapesPass.cpp`) runs before
   ONNX-to-HIP conversion. It seeds outlined-loop carried arguments from
-  `v_init`, forward-infers supported unranked ONNX results (currently
-  `onnx.Concat`), and applies the ONNX loop-carried type contract as a
-  backstop. This is the EP's narrow rank-establishment stage.
+  `v_init`, forward-infers supported unranked ONNX results, and applies
+  the ONNX loop-carried type contract as a backstop. The forward rules
+  also run on the main graph (see
+  [`hip-shape-inference.md`](hip-shape-inference.md#pre-conversion-loop-body-rank-inference)).
+  This is the EP's narrow rank-establishment stage.
 - **`--hip-infer-shapes`** (lib/Dialect/Hip/Transforms/InferShapesPass.cpp)
   narrows dynamic dimensions (`?`) on already-ranked HIP DPS result
   types from shapes reified by `ReifyRankedShapedTypeOpInterface`.

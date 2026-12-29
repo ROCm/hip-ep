@@ -11,8 +11,10 @@
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <optional>
 
@@ -50,6 +52,41 @@ inferMatmulShape(ArrayRef<int64_t> aShape, ArrayRef<int64_t> bShape,
 FailureOr<SmallVector<OpFoldResult>>
 reifyMatmulShape(OpBuilder &b, Location loc, Value A, Value B, int64_t transA,
                  int64_t transB, function_ref<InFlightDiagnostic()> emitError);
+
+/// An ellipsis axis of an einsum gets a letter of its own, which no equation
+/// letter can be: kEinsumFirstEllipsisLetter + i for the i-th of
+/// kEinsumMaxEllipsisRank axes.
+inline constexpr char kEinsumFirstEllipsisLetter = '0';
+inline constexpr int64_t kEinsumMaxEllipsisRank = 10;
+
+/// The letter of every axis of an einsum: one list per operand, and the
+/// result's.
+struct EinsumLetters {
+  SmallVector<SmallVector<char, 8>, 2> operands;
+  SmallVector<char, 8> result;
+};
+
+/// Parse an einsum equation against the operand ranks.
+/// - `...` stands for the leading axes an operand has beyond its letters;
+///   those of different operands align at the right.
+/// - Without `->` the result is the ellipsis axes, then the letters that
+///   occur once, a-z before A-Z, as ONNX Runtime orders them.
+/// Fails for a malformed equation, a term whose letters do not match its
+/// operand's rank, or a result letter no operand has. `reason` then names the
+/// cause.
+FailureOr<EinsumLetters> parseEinsumEquation(StringRef equation,
+                                             ArrayRef<int64_t> operandRanks,
+                                             StringRef *reason = nullptr);
+
+/// The extent of every letter of `letters` over operands of `operandShapes`,
+/// kDynamic when it is only known at run time.
+/// - An axis of extent 1 broadcasts against a longer one of the same letter.
+/// - A dynamic axis takes the static extent another axis gives its letter:
+///   dynamic extents must match at run time and do not broadcast.
+/// Fails when two static extents of one letter differ and neither is 1.
+FailureOr<llvm::DenseMap<char, int64_t>>
+inferEinsumExtents(const EinsumLetters &letters,
+                   ArrayRef<ArrayRef<int64_t>> operandShapes);
 
 /// Verify one DPS destination against the shape returned by inferShape.
 /// The operation must implement DestinationStyleOpInterface.

@@ -50,6 +50,11 @@
 // Static pads, kernel, stride, and scales become static extents; anything
 // still unknown stays dynamic.
 //
+// Some rules leave extents to run time, each only in the form the op's
+// lowering can size: `Einsum` gets one axis per output letter, and a `Slice`
+// whose bounds are not constants keeps the data rank with the sliced axes
+// dynamic.
+//
 // Scope. This pass only ESTABLISHES rank so conversion can proceed; all
 // `?`-dim narrowing on the resulting HIP-dialect ops remains the job of the
 // post-conversion `--hip-infer-shapes`. See
@@ -75,6 +80,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -623,6 +629,34 @@ static bool readIntArrayAttr(Operation *op, StringRef name,
   return true;
 }
 
+/// An integer-list parameter as the ONNX-to-HIP lowering of the op reads it:
+/// the `hipdnn.*` attribute named \p attrName, or a 1-D i32/i64
+/// `onnx.Constant` operand. `readConstInt1D` folds through more producers
+/// than the lowerings do, so it would accept a parameter that a lowering
+/// then treats as unknown.
+static bool readInlineIntParam(Operation *op, StringRef attrName, Value operand,
+                               SmallVectorImpl<int64_t> &out) {
+  if (auto attr = op->getAttrOfType<DenseI64ArrayAttr>(attrName)) {
+    out.assign(attr.asArrayRef().begin(), attr.asArrayRef().end());
+    return true;
+  }
+  Operation *def = operand.getDefiningOp();
+  if (!def || def->getName().getStringRef() != "onnx.Constant")
+    return false;
+  auto dense = def->getAttrOfType<DenseElementsAttr>("value");
+  auto type =
+      dense ? dyn_cast<RankedTensorType>(dense.getType()) : RankedTensorType();
+  if (!type || type.getRank() != 1)
+    return false;
+  Type elementType = type.getElementType();
+  if (!elementType.isInteger(64) && !elementType.isInteger(32))
+    return false;
+  out.clear();
+  for (APInt entry : dense.getValues<APInt>())
+    out.push_back(entry.getSExtValue());
+  return true;
+}
+
 static int64_t floorDiv(int64_t n, int64_t d) {
   int64_t q = n / d;
   int64_t r = n % d;
@@ -936,13 +970,80 @@ static RankedTensorType inferUnsqueezeResult(Operation *op) {
   return rankedLike(op->getResult(0).getType(), shape);
 }
 
+/// `onnx.Slice` whose starts or ends are only known at run time. The rank is
+/// the input's, an axis that is not sliced keeps its extent, and a sliced
+/// axis is dynamic:
+///
+///   %y = "onnx.Slice"(%x, %starts, %ends, %axes)    // axes = [1]
+///       : (tensor<?x70x70x8xf32>, tensor<1xi64>, tensor<1xi64>,
+///          tensor<1xi64>) -> tensor<*xf32>
+///   ->                        tensor<?x?x70x8xf32>
+///
+/// This is the type the slice lowering gives an unranked result, and it is
+/// established only in the form that lowering sizes exactly by reading the
+/// bounds: axes and steps are inline constants with positive steps, and
+/// starts and ends are integer vectors with one entry per axis. In any other
+/// form the lowering sizes a ranked result from the input extent, which is
+/// the wrong shape, so the result stays unranked and the lowering declines
+/// it. One value for both bounds stays unranked too: the lowering makes
+/// that an exact empty tensor, but for a ranked result it keeps the input
+/// extent as the capacity of a loop accumulator seed.
+static RankedTensorType inferRuntimeBoundSliceResult(Operation *op,
+                                                     RankedTensorType input) {
+  if (op->getNumOperands() < 3 || op->getNumOperands() > 5)
+    return {};
+  Value starts = op->getOperand(1), ends = op->getOperand(2);
+  if (starts == ends)
+    return {};
+  int64_t rank = input.getRank();
+  SmallVector<int64_t> axes, steps;
+  if (op->getNumOperands() >= 4 && !isOnnxNone(op->getOperand(3)) &&
+      !readInlineIntParam(op, "hipdnn.slice_axes", op->getOperand(3), axes))
+    return {};
+  // Omitted axes are the leading len(starts) axes.
+  if (axes.empty()) {
+    auto startsType = dyn_cast<RankedTensorType>(starts.getType());
+    if (!startsType || startsType.getRank() != 1 ||
+        startsType.isDynamicDim(0) || startsType.getDimSize(0) > rank)
+      return {};
+    for (int64_t axis : llvm::seq<int64_t>(startsType.getDimSize(0)))
+      axes.push_back(axis);
+  }
+  if (op->getNumOperands() == 5 && !isOnnxNone(op->getOperand(4)) &&
+      !readInlineIntParam(op, "hipdnn.slice_steps", op->getOperand(4), steps))
+    return {};
+  if (steps.empty())
+    steps.assign(axes.size(), 1);
+  if (steps.size() != axes.size() ||
+      llvm::any_of(steps, [](int64_t step) { return step <= 0; }))
+    return {};
+  auto isBoundVector = [&](Value bound) {
+    auto type = dyn_cast<RankedTensorType>(bound.getType());
+    return type && type.getRank() == 1 &&
+           type.getDimSize(0) == static_cast<int64_t>(axes.size()) &&
+           type.getElementType().isSignlessInteger();
+  };
+  if (!isBoundVector(starts) || !isBoundVector(ends))
+    return {};
+  SmallVector<int64_t> shape(input.getShape());
+  SmallVector<bool> sliced(rank, false);
+  for (int64_t axis : axes) {
+    if (axis < 0)
+      axis += rank;
+    if (axis < 0 || axis >= rank || sliced[axis])
+      return {};
+    sliced[axis] = true;
+    shape[axis] = ShapedType::kDynamic;
+  }
+  return rankedLike(op->getResult(0).getType(), shape);
+}
+
 /// `onnx.Slice`. Rank is unchanged. A static axis extent becomes the number
 /// of elements from start to end. Bounds come from attributes, or from
-/// constant inputs. A bound that is not a constant does not establish a
-/// rank. The slice lowering uses the input extent when it cannot compute
-/// the length, so a runtime bound would publish that extent as the result
-/// shape. A shape already stored on the result is kept by
-/// `mergeInferredType`.
+/// constant inputs. A bound that is not a constant makes the sliced axes
+/// dynamic, in the form `inferRuntimeBoundSliceResult` accepts, and
+/// otherwise does not establish a rank. A shape already stored on the
+/// result is kept by `mergeInferredType`.
 static RankedTensorType inferSliceResult(Operation *op) {
   if (op->getNumOperands() < 1 || op->getNumResults() != 1)
     return {};
@@ -957,7 +1058,7 @@ static RankedTensorType inferSliceResult(Operation *op) {
     auto startValues = readConstInt1D(op->getOperand(1));
     auto endValues = readConstInt1D(op->getOperand(2));
     if (!startValues || !endValues)
-      return {};
+      return inferRuntimeBoundSliceResult(op, inputType);
     starts = std::move(*startValues);
     ends = std::move(*endValues);
   }
@@ -1104,6 +1205,40 @@ static RankedTensorType inferFlattenResult(Operation *op) {
   };
   return rankedLike(op->getResult(0).getType(),
                     {product(0, axis), product(axis, rank)});
+}
+
+/// `onnx.Einsum`: one result axis per letter of the equation's output term
+/// (or of the implicit output), with the extent the operands give that
+/// letter. Every operand must be ranked, because `...` stands for the axes an
+/// operand has beyond its letters. Example:
+/// `Einsum("bhwc,hkc->bhwk", ?x14x14x64, 14x27x64)` -> `?x14x14x27`.
+static RankedTensorType inferEinsumResult(Operation *op) {
+  if (op->getNumOperands() < 1 || op->getNumResults() != 1)
+    return {};
+  auto equation = op->getAttrOfType<StringAttr>("equation");
+  if (!equation)
+    return {};
+  SmallVector<int64_t> ranks;
+  SmallVector<ArrayRef<int64_t>> shapes;
+  for (Value operand : op->getOperands()) {
+    auto type = dyn_cast<RankedTensorType>(operand.getType());
+    if (!type)
+      return {};
+    ranks.push_back(type.getRank());
+    shapes.push_back(type.getShape());
+  }
+  FailureOr<EinsumLetters> letters =
+      parseEinsumEquation(equation.getValue(), ranks);
+  if (failed(letters))
+    return {};
+  FailureOr<llvm::DenseMap<char, int64_t>> extent =
+      inferEinsumExtents(*letters, shapes);
+  if (failed(extent))
+    return {};
+  SmallVector<int64_t> shape;
+  for (char letter : letters->result)
+    shape.push_back(extent->lookup(letter));
+  return rankedLike(op->getResult(0).getType(), shape);
 }
 
 /// `onnx.TopK`: values and indices keep the input shape, with `k` on `axis`.
@@ -1673,6 +1808,8 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferFlattenResult(op));
   if (name == "onnx.TopK")
     return inferTopKResults(op, out);
+  if (name == "onnx.Einsum")
+    return pushSingle(inferEinsumResult(op));
   return failure();
 }
 

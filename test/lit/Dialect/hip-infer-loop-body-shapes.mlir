@@ -34,8 +34,18 @@
 //     the dropped axis is dynamic (`squeeze_unit_axis`,
 //     `squeeze_dynamic_axis_feeds_reshape`). Negative and repeated axes are
 //     normalized first (`squeeze_negative_and_multiple`,
-//     `squeeze_duplicate_axes`). A Slice whose bounds are not
-//     constants stays unranked (`slice_runtime_bounds_stays_unranked`).
+//     `squeeze_duplicate_axes`).
+//   - A Slice whose bounds are not constants keeps the input rank with
+//     each sliced axis dynamic, and the ops after it get their rank
+//     (`slice_runtime_bounds`, `slice_runtime_ends_feed_add`). It stays
+//     unranked in the forms slice lowering cannot size exactly
+//     (`slice_runtime_bounds_stay_unranked`).
+//   - Einsum gets one axis per output letter, explicit or implicit, with
+//     the extent the operands give the letter (`einsum_explicit_output`,
+//     `einsum_extent_from_other_operand`, `einsum_implicit_output`,
+//     `einsum_ellipsis_broadcast`). An unranked operand or an equation
+//     that does not fit the operands leaves the result alone
+//     (`einsum_stays_unranked`).
 
 // -----------------------------------------------------------------------
 // Forward Concat rule: Concat((1x?x1152, ?x?x?), axis=1) -> 1x?x1152.
@@ -448,17 +458,81 @@ func.func @squeeze_dynamic_axis_feeds_reshape(%x: tensor<?x?x?x?xf32>,
   return %reshaped : tensor<*xf32>
 }
 
-// Runtime starts and ends do not establish a rank. Ranking the result would
-// let slice lowering allocate the input extent: tensor<10xf32> sliced from
-// 2 to 5 would become a length-10 tensor.
-// CHECK-LABEL: func.func @slice_runtime_bounds_stays_unranked
-// CHECK:         "onnx.Slice"{{.*}} -> tensor<*xf32>
-func.func @slice_runtime_bounds_stays_unranked(%x: tensor<10xf32>,
-                                              %starts: tensor<1xi64>,
-                                              %ends: tensor<1xi64>) -> tensor<*xf32> {
+// Runtime starts and ends keep the input rank and make each sliced axis
+// dynamic, which is the type slice lowering gives an unranked result. The
+// lowering reads the bounds to size it, so tensor<10xf32> sliced from 2 to
+// 5 is a length-3 tensor. Omitted axes are the leading len(starts) axes.
+// CHECK-LABEL: func.func @slice_runtime_bounds
+// CHECK:         "onnx.Slice"{{.*}} -> tensor<?xf32>
+func.func @slice_runtime_bounds(%x: tensor<10xf32>,
+                                %starts: tensor<1xi64>,
+                                %ends: tensor<1xi64>) -> tensor<*xf32> {
   %y = "onnx.Slice"(%x, %starts, %ends)
       : (tensor<10xf32>, tensor<1xi64>, tensor<1xi64>) -> tensor<*xf32>
   return %y : tensor<*xf32>
+}
+
+// Two slices that trim a padded grid back to a runtime height and width.
+// Only the sliced axis of each becomes dynamic, and the Add after them gets
+// its rank.
+// CHECK-LABEL: func.func @slice_runtime_ends_feed_add
+// CHECK:         "onnx.Slice"{{.*}} -> tensor<?x?x70x8xf32>
+// CHECK:         "onnx.Slice"{{.*}} -> tensor<?x?x?x8xf32>
+// CHECK:         "onnx.Add"{{.*}} -> tensor<?x?x?x8xf32>
+func.func @slice_runtime_ends_feed_add(%x: tensor<?x70x70x8xf32>,
+                                       %skip: tensor<?x64x64x8xf32>,
+                                       %height: tensor<1xi64>,
+                                       %width: tensor<1xi64>) -> tensor<*xf32> {
+  %zero = "onnx.Constant"() {value = dense<0> : tensor<1xi64>} : () -> tensor<1xi64>
+  %one = "onnx.Constant"() {value = dense<1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %two = "onnx.Constant"() {value = dense<2> : tensor<1xi64>} : () -> tensor<1xi64>
+  %rows = "onnx.Slice"(%x, %zero, %height, %one, %one)
+      : (tensor<?x70x70x8xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>,
+         tensor<1xi64>) -> tensor<*xf32>
+  %cols = "onnx.Slice"(%rows, %zero, %width, %two, %one)
+      : (tensor<*xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>,
+         tensor<1xi64>) -> tensor<*xf32>
+  %y = "onnx.Add"(%skip, %cols)
+      : (tensor<?x64x64x8xf32>, tensor<*xf32>) -> tensor<*xf32>
+  return %y : tensor<*xf32>
+}
+
+// Forms slice lowering cannot size exactly stay unranked, so it declines
+// them instead of sizing a ranked result from the input extent: runtime
+// axes, a negative step, axes that are constant only after folding a Cast,
+// and bounds without one entry per axis. One value for both bounds stays
+// unranked as well: the lowering makes that an exact empty tensor, while a
+// ranked result would keep the input extent as capacity.
+// CHECK-LABEL: func.func @slice_runtime_bounds_stay_unranked
+// CHECK-COUNT-5: "onnx.Slice"{{.*}} -> tensor<*xf32>
+func.func @slice_runtime_bounds_stay_unranked(%x: tensor<8x10xf32>,
+                                              %starts: tensor<1xi64>,
+                                              %ends: tensor<1xi64>,
+                                              %axes: tensor<1xi64>,
+                                              %open: tensor<?xi64>,
+                                              %open_ends: tensor<?xi64>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>,
+        tensor<*xf32>) {
+  %one = "onnx.Constant"() {value = dense<1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %back = "onnx.Constant"() {value = dense<-1> : tensor<1xi64>} : () -> tensor<1xi64>
+  %runtime_axes = "onnx.Slice"(%x, %starts, %ends, %axes)
+      : (tensor<8x10xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<*xf32>
+  %negative_step = "onnx.Slice"(%x, %starts, %ends, %one, %back)
+      : (tensor<8x10xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>,
+         tensor<1xi64>) -> tensor<*xf32>
+  %cast_axes = "onnx.Cast"(%one) {to = 7 : si64} : (tensor<1xi64>) -> tensor<1xi64>
+  %folded_axes = "onnx.Slice"(%x, %starts, %ends, %cast_axes)
+      : (tensor<8x10xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<*xf32>
+  %open_bounds = "onnx.Slice"(%x, %open, %open_ends, %one)
+      : (tensor<8x10xf32>, tensor<?xi64>, tensor<?xi64>, tensor<1xi64>)
+        -> tensor<*xf32>
+  %same_bounds = "onnx.Slice"(%x, %starts, %starts, %one)
+      : (tensor<8x10xf32>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>)
+        -> tensor<*xf32>
+  return %runtime_axes, %negative_step, %folded_axes, %open_bounds, %same_bounds
+      : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
 }
 
 // Negative axes are normalized, then both are dropped. A repeated axis is
@@ -543,4 +617,72 @@ func.func @clip_and_where(%x: tensor<?x4xf32>, %c: tensor<?x1xi1>,
   %y = "onnx.Clip"(%x, %none, %none) : (tensor<?x4xf32>, none, none) -> tensor<*xf32>
   %w = "onnx.Where"(%c, %a, %b) : (tensor<?x1xi1>, tensor<1x4xf32>, tensor<f32>) -> tensor<*xf32>
   return %y, %w : tensor<*xf32>, tensor<*xf32>
+}
+
+// Einsum: one result axis per output letter, with the extent the operands
+// give that letter. `b` is dynamic, and `k` comes from the second operand.
+// The op after it then gets its rank too.
+// CHECK-LABEL: func.func @einsum_explicit_output
+// CHECK:         "onnx.Einsum"{{.*}} -> tensor<?x14x14x27xf16>
+// CHECK:         "onnx.Relu"{{.*}} -> tensor<?x14x14x27xf16>
+func.func @einsum_explicit_output(%x: tensor<?x14x14x64xf16>,
+                                  %r: tensor<14x27x64xf16>) -> tensor<*xf16> {
+  %y = "onnx.Einsum"(%x, %r) {equation = "bhwc,hkc->bhwk"}
+      : (tensor<?x14x14x64xf16>, tensor<14x27x64xf16>) -> tensor<*xf16>
+  %z = "onnx.Relu"(%y) : (tensor<*xf16>) -> tensor<*xf16>
+  return %z : tensor<*xf16>
+}
+
+// A letter that is dynamic on one operand takes the static extent another
+// operand gives it (`c` and `h`); one that is dynamic everywhere stays
+// dynamic (`b`, `w`, `k`).
+// CHECK-LABEL: func.func @einsum_extent_from_other_operand
+// CHECK:         "onnx.Einsum"{{.*}} -> tensor<?x14x?x?xf16>
+func.func @einsum_extent_from_other_operand(%x: tensor<?x?x?x?xf16>,
+                                            %r: tensor<14x?x64xf16>)
+    -> tensor<*xf16> {
+  %y = "onnx.Einsum"(%x, %r) {equation = "bhwc,hkc->bhwk"}
+      : (tensor<?x?x?x?xf16>, tensor<14x?x64xf16>) -> tensor<*xf16>
+  return %y : tensor<*xf16>
+}
+
+// Without `->` the result is the letters that occur once, in alphabetical
+// order: `j` is contracted, and `k` comes before `z`.
+// CHECK-LABEL: func.func @einsum_implicit_output
+// CHECK:         "onnx.Einsum"{{.*}} -> tensor<5x?xf32>
+func.func @einsum_implicit_output(%a: tensor<?x3xf32>, %b: tensor<3x5xf32>)
+    -> tensor<*xf32> {
+  %y = "onnx.Einsum"(%a, %b) {equation = "zj,jk"}
+      : (tensor<?x3xf32>, tensor<3x5xf32>) -> tensor<*xf32>
+  return %y : tensor<*xf32>
+}
+
+// `...` is the axes an operand has beyond its letters, aligned at the right.
+// A unit axis broadcasts against the other operand's extent.
+// CHECK-LABEL: func.func @einsum_ellipsis_broadcast
+// CHECK:         "onnx.Einsum"{{.*}} -> tensor<2x?x4x6xf32>
+func.func @einsum_ellipsis_broadcast(%a: tensor<2x1x4x5xf32>,
+                                     %b: tensor<2x?x5x6xf32>) -> tensor<*xf32> {
+  %y = "onnx.Einsum"(%a, %b) {equation = "...ij,...jk->...ik"}
+      : (tensor<2x1x4x5xf32>, tensor<2x?x5x6xf32>) -> tensor<*xf32>
+  return %y : tensor<*xf32>
+}
+
+// The ellipsis rank needs every operand's rank, so an unranked operand
+// leaves the result alone. So does an equation that does not fit the
+// operands: two terms for one operand, and three letters for a matrix.
+// CHECK-LABEL: func.func @einsum_stays_unranked
+// CHECK:         "onnx.Einsum"(%{{.*}}, %{{.*}}) {equation = "...ij,...jk->...ik"}{{.*}} -> tensor<*xf32>
+// CHECK:         "onnx.Einsum"(%{{.*}}) {equation = "ij,jk->ik"}{{.*}} -> tensor<*xf32>
+// CHECK:         "onnx.Einsum"(%{{.*}}) {equation = "ijk->i"}{{.*}} -> tensor<*xf32>
+func.func @einsum_stays_unranked(%a: tensor<*xf32>, %b: tensor<2x3x5x6xf32>,
+                                 %c: tensor<4x5xf32>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+  %x = "onnx.Einsum"(%a, %b) {equation = "...ij,...jk->...ik"}
+      : (tensor<*xf32>, tensor<2x3x5x6xf32>) -> tensor<*xf32>
+  %y = "onnx.Einsum"(%c) {equation = "ij,jk->ik"}
+      : (tensor<4x5xf32>) -> tensor<*xf32>
+  %z = "onnx.Einsum"(%c) {equation = "ijk->i"}
+      : (tensor<4x5xf32>) -> tensor<*xf32>
+  return %x, %y, %z : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
 }
