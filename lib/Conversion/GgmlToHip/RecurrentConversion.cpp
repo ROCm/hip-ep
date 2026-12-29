@@ -933,6 +933,46 @@ struct SingleRowCacheSelfMove final : OpRewritePattern<ggml::CpyOp> {
   }
 };
 
+/// The first row of a GET_ROWS of a tensor of one row: that row, whatever the
+/// ids (each valid id is 0) - llama.cpp's read of a speculative step's pending
+/// inputs of a single sequence. The view reads the tensor itself; no gather.
+struct SingleRowGetRowsView final : OpRewritePattern<ggml::ViewOp> {
+  SingleRowGetRowsView(MLIRContext *context)
+      : OpRewritePattern(context, /*benefit=*/5) {}
+
+  LogicalResult matchAndRewrite(ggml::ViewOp view,
+                                PatternRewriter &rewriter) const override {
+    auto rows = view.getInput().getDefiningOp<ggml::GetRowsOp>();
+    if (!rows)
+      return failure();
+    auto viewType = dyn_cast<RankedTensorType>(view.getResult().getType());
+    auto dataType = dyn_cast<RankedTensorType>(rows.getData().getType());
+    Attribute viewOffset = getConvertedGgmlOffset(view.getResult());
+    if (!viewType || !viewType.hasStaticShape() || !dataType ||
+        !dataType.hasStaticShape() ||
+        dataType.getNumElements() != dataType.getShape().back() ||
+        viewType.getElementType() != dataType.getElementType() ||
+        viewType.getNumElements() != dataType.getNumElements() || !viewOffset ||
+        constantShapeExpr(viewOffset) != 0 ||
+        deriveConvertedContiguity(view.getResult()) !=
+            ggml::Contiguity::Dense ||
+        deriveConvertedContiguity(rows.getData()) != ggml::Contiguity::Dense)
+      return failure();
+    if (viewType == dataType) {
+      rewriter.replaceOp(view, rows.getData());
+    } else {
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t extent : viewType.getShape())
+        sizes.push_back(rewriter.getIndexAttr(extent));
+      rewriter.replaceOp(view, reshapeTensor(rewriter, view.getLoc(),
+                                             rows.getData(), viewType, sizes));
+    }
+    if (rows->use_empty())
+      rewriter.eraseOp(rows);
+    return success();
+  }
+};
+
 /// Erases `op` and what made its input, while nothing else reads them.
 static void eraseUnusedChain(PatternRewriter &rewriter, Operation *op) {
   while (op && op->use_empty() &&
@@ -1372,9 +1412,8 @@ void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns) {
-  patterns
-      .add<SingleRowCacheSelfMove, SsmConvStateInPlace, GatedDeltaNetPacked>(
-          patterns.getContext());
+  patterns.add<SingleRowCacheSelfMove, SingleRowGetRowsView,
+               SsmConvStateInPlace, GatedDeltaNetPacked>(patterns.getContext());
 }
 
 } // namespace mlir::hip
