@@ -60,12 +60,12 @@ bool allEqual(ArrayAttr values, int64_t expected) {
   });
 }
 
-// Whether the runtime runs `conv` on its depthwise window kernel
-// (tryLaunchDepthwiseWindow in conv_kernel.hip): one input and one output
+// Whether the runtime's depthwise window kernel (tryLaunchDepthwiseWindow in
+// conv_kernel.hip) runs `anchor` faster than rocMLIR: one input and one output
 // channel per group and a filter that depthwiseWindowCovers, on gfx1151.
 // rocMLIR lowers such a conv to one GEMM row per channel and reads the input
-// again for each tap.
-bool hasDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
+// again for each tap. In f32 it is still the faster one below 7x7.
+bool prefersDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
   auto conv = dyn_cast<ConvOp>(anchor);
   if (!conv || arch.split(':').first != "gfx1151")
     return false;
@@ -74,6 +74,8 @@ bool hasDepthwiseWindowKernel(Operation *anchor, StringRef arch) {
   if (!input || !weights || input.getRank() != 4 || weights.getRank() != 4 ||
       input.getElementType() != weights.getElementType() ||
       !(input.getElementType().isF16() || input.getElementType().isF32()))
+    return false;
+  if (input.getElementType().isF32() && weights.getDimSize(2) < 7)
     return false;
   int64_t group = static_cast<int64_t>(conv.getGroup());
   auto at = [](ArrayAttr values, unsigned i) {
@@ -904,16 +906,25 @@ private:
   // Fusion saves the other op's kernel and a pass over memory, so a conv that
   // fuses an elementwise op, on its result or its input, stays with rocMLIR.
   // KernelRegion also takes a lone pointwise producer that is in no module, and
-  // a nearest upsample.
+  // a nearest upsample. A view other than a reshape becomes a launch of its own
+  // when the conv is left out, so the conv then needs enough taps to earn that
+  // back. Measured on gfx1151 with a transpose on both sides: 1.1x to 13x
+  // faster from this limit on, down to 0.7x below it.
   bool runsOnDepthwiseWindowKernel(const KernelPlan &plan) const {
     if (plan.kind != Decomposition::None ||
-        !hasDepthwiseWindowKernel(plan.anchor, arch) ||
+        !prefersDepthwiseWindowKernel(plan.anchor, arch) ||
         !plan.prologue.empty() ||
         !llvm::all_of(plan.epilogue, allowsForwardView))
       return false;
-    Value input = cast<ConvOp>(plan.anchor).getInput();
+    auto conv = cast<ConvOp>(plan.anchor);
+    auto launches = [](Operation *view) {
+      return getFusableViewKind(view) != ViewKind::Reshape;
+    };
+    bool addsLaunch = llvm::any_of(plan.epilogue, launches);
+    Value input = conv.getInput();
     Operation *producer = input.getDefiningOp();
     while (producer && inputViews.contains(producer)) {
+      addsLaunch |= launches(producer);
       std::optional<SmallVector<Value>> inputs =
           getDataInputs(producer, Value());
       input = Value();
@@ -922,6 +933,13 @@ private:
           input = v;
       producer = input ? input.getDefiningOp() : nullptr;
     }
+    constexpr int64_t kMinTaps = int64_t(3) << 20;
+    auto filter = cast<RankedTensorType>(conv.getWeights().getType());
+    auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+    if (addsLaunch &&
+        output.getNumElements() * filter.getDimSize(2) * filter.getDimSize(3) <
+            kMinTaps)
+      return false;
     if (!producer || !input.hasOneUse() || taken.contains(producer) ||
         allowsInputView(producer))
       return true;
