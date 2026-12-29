@@ -289,16 +289,12 @@ def extract_planner_symbols(header_path: str) -> set[str]:
                     symbols.add(f"hipep_native_kquant_mmq_moe_{fname}{jsuf}")
                 for jsuf in ("_j16", "_j32"):
                     symbols.add(f"hipep_native_kquant_mmq_glu_{fname}{jsuf}")
-                    symbols.add(
-                        f"hipep_native_kquant_mmq_moe_glu_{fname}{jsuf}"
-                    )
+                    symbols.add(f"hipep_native_kquant_mmq_moe_glu_{fname}{jsuf}")
                 if fid in (0, 1, 2, 3, 4):
                     symbols.add(f"hipep_native_kquant_mmq_{fname}_j64")
                     symbols.add(f"hipep_native_kquant_mmq_glu_{fname}_j64")
                     symbols.add(f"hipep_native_kquant_mmq_moe_{fname}_j64")
-                    symbols.add(
-                        f"hipep_native_kquant_mmq_moe_glu_{fname}_j64"
-                    )
+                    symbols.add(f"hipep_native_kquant_mmq_moe_glu_{fname}_j64")
         for cross in ("q4_k_q6_k", "q6_k_q4_k"):
             symbols.add(f"hipep_native_kquant_swiglu_{cross}")
             symbols.add(f"hipep_native_kquant_swiglu_{cross}_r1")

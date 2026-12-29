@@ -292,7 +292,8 @@ void testKQuantMoeTokenMajorGqaAndScatterNdPlanners() {
 void testVisionDiffusionPlanners() {
   hip_ep::KernelLaunchPlan p;
 
-  // 16B-widened YOLO C2f channel slice: [1, 64, 80, 80] -> [1, 32, 80, 80] fp16.
+  // 16B-widened YOLO C2f channel slice: [1, 64, 80, 80] -> [1, 32, 80, 80]
+  // fp16.
   const int64_t slIn[4] = {1, 64, 80, 80};
   const int64_t slOut[4] = {1, 32, 80, 80};
   const int64_t slStart[4] = {0, 32, 0, 0};
@@ -306,21 +307,19 @@ void testVisionDiffusionPlanners() {
   CHECK(hip_ep::plan_grid_sample(1, 64, 32, 32, 64, 64, /*mode=*/1,
                                  /*padding_mode=*/1, /*align_corners=*/0,
                                  HIP_DTYPE_FLOAT16, p));
-  CHECK(std::strcmp(p.symbol,
-                    "hipep_native_grid_sample_bilinear_border_f16") == 0);
+  CHECK(std::strcmp(p.symbol, "hipep_native_grid_sample_bilinear_border_f16") ==
+        0);
 
   // GroupNorm register row path (NCHW aligned) + fused NHWC fallback.
-  CHECK(hip_ep::plan_group_norm(1, 320, 32 * 32, 32, /*channels_last=*/0,
-                                HIP_GROUP_NORM_ACT_SILU, 0.0f, 1e-5f,
-                                HIP_DTYPE_FLOAT16, /*has_residual=*/false, 256,
-                                p));
+  CHECK(hip_ep::plan_group_norm(
+      1, 320, 32 * 32, 32, /*channels_last=*/0, HIP_GROUP_NORM_ACT_SILU, 0.0f,
+      1e-5f, HIP_DTYPE_FLOAT16, /*has_residual=*/false, 256, p));
   CHECK(std::strcmp(p.symbol, "hipep_native_group_norm_row_f16_b512_c4") == 0);
   CHECK(p.grid_x == 32u && p.block_x == 512u);
 
-  CHECK(hip_ep::plan_group_norm(1, 32, 17, 8, /*channels_last=*/1,
-                                HIP_GROUP_NORM_ACT_NONE, 0.0f, 1e-5f,
-                                HIP_DTYPE_FLOAT32, /*has_residual=*/true, 256,
-                                p));
+  CHECK(hip_ep::plan_group_norm(
+      1, 32, 17, 8, /*channels_last=*/1, HIP_GROUP_NORM_ACT_NONE, 0.0f, 1e-5f,
+      HIP_DTYPE_FLOAT32, /*has_residual=*/true, 256, p));
   CHECK(std::strcmp(p.symbol, "hipep_native_group_norm_fused_res_f32") == 0);
 
   // MultiHeadAttention BSND flash prefill.
@@ -333,8 +332,8 @@ void testVisionDiffusionPlanners() {
   // Conv depthwise + direct.
   CHECK(hip_ep::plan_conv(HIP_DTYPE_FLOAT16, 2, 1, 96, 96, 56, 56, 1, 56, 56, 1,
                           7, 7, 1, 1, 1, 1, 3, 3, 0, 1, 1, 1, 96, true, p));
-  CHECK(std::strcmp(p.symbol,
-                    "hipep_native_conv_depthwise_bias_b256_t4_f16") == 0);
+  CHECK(std::strcmp(p.symbol, "hipep_native_conv_depthwise_bias_b256_t4_f16") ==
+        0);
 
   // Multi-input 16B-coalesced Concat8.
   const int64_t catW[4] = {32 * 80 * 80, 32 * 80 * 80, 32 * 80 * 80,
