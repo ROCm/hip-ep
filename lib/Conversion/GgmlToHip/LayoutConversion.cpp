@@ -160,11 +160,11 @@ static bool hasDenseByteStrides(ArrayRef<Attribute> strides,
   return true;
 }
 
-/// How many times the result's varying extent the input's is, when both are
-/// one symbol's multiples.
-static std::optional<int64_t> dynamicExtentFactor(Operation *op,
-                                                  int64_t inputDimension,
-                                                  int64_t resultDimension) {
+/// The multiples of one symbol the input's and the result's varying extents
+/// are, when they are.
+static std::optional<std::pair<int64_t, int64_t>>
+dynamicExtentMultiples(Operation *op, int64_t inputDimension,
+                       int64_t resultDimension) {
   std::optional<mlir::ggml::ShapeExprView> input = mlir::ggml::getShapeExprView(
       getGgmlDimensionExpression(op->getOperand(0), inputDimension, kGgmlRank));
   std::optional<mlir::ggml::ShapeExprView> result =
@@ -177,17 +177,17 @@ static std::optional<int64_t> dynamicExtentFactor(Operation *op,
   std::optional<std::pair<StringRef, int64_t>> resultTerm =
       result->getSingleTerm();
   if (!inputTerm || !resultTerm || inputTerm->first != resultTerm->first ||
-      resultTerm->second <= 0 || inputTerm->second % resultTerm->second != 0)
+      inputTerm->second <= 0 || resultTerm->second <= 0)
     return std::nullopt;
-  return inputTerm->second / resultTerm->second;
+  return std::make_pair(inputTerm->second, resultTerm->second);
 }
 
 /// Materialize a rank-4 shape tensor for a cardinality-preserving reshape.
 ///
 /// Supported dynamic shapes contain one varying dimension on each side and
 /// equal static products.  In that case the output dynamic extent is exactly
-/// the input dynamic extent - or, where the input's is a multiple of the
-/// output's (one symbol's both), that part of it.  More general multi-dynamic
+/// the input dynamic extent - or, where one is a multiple of the other (one
+/// symbol's both), that part or multiple of it.  More general multi-dynamic
 /// factorizations are left illegal until the frontend carries explicit
 /// dimension SSA values; guessing them from anonymous `?` dimensions would be
 /// unsound.
@@ -268,13 +268,16 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
     }
   } else if (!resultDynamic.empty() && matchVarying()) {
     // Read below, dimension by dimension.
-  } else if (std::optional<int64_t> factor =
+  } else if (std::optional<std::pair<int64_t, int64_t>> multiples =
                  inputDynamic.size() == 1 && resultDynamic.size() == 1
-                     ? dynamicExtentFactor(op, inputDynamic.front(),
-                                           resultDynamic.front())
+                     ? dynamicExtentMultiples(op, inputDynamic.front(),
+                                              resultDynamic.front())
                      : std::nullopt;
-             factor && *factor > 1 && *inputStaticProduct != 0 &&
-             checkedMultiply(*inputStaticProduct, *factor,
+             multiples && multiples->first > multiples->second &&
+             multiples->first % multiples->second == 0 &&
+             *inputStaticProduct != 0 &&
+             checkedMultiply(*inputStaticProduct,
+                             multiples->first / multiples->second,
                              scaledStaticProduct) &&
              scaledStaticProduct == *resultStaticProduct) {
     // A varying extent split in two, a number of its elements a row (a run
@@ -284,7 +287,23 @@ buildSafeReshapeShape(Operation *op, Value input, RankedTensorType inputType,
                                          inputDynamic.front());
     resultDynamicExtent = arith::DivUIOp::create(
         rewriter, op->getLoc(), extent,
-        arith::ConstantIndexOp::create(rewriter, op->getLoc(), *factor));
+        arith::ConstantIndexOp::create(rewriter, op->getLoc(),
+                                       multiples->first / multiples->second));
+  } else if (multiples && multiples->second > multiples->first &&
+             multiples->second % multiples->first == 0 &&
+             *resultStaticProduct != 0 &&
+             checkedMultiply(*resultStaticProduct,
+                             multiples->second / multiples->first,
+                             scaledStaticProduct) &&
+             scaledStaticProduct == *inputStaticProduct) {
+    // Two extents merged into a varying one (blocks of rows run together
+    // into rows): the varying part is the input's times the factor.
+    Value extent = tensor::DimOp::create(rewriter, op->getLoc(), input,
+                                         inputDynamic.front());
+    resultDynamicExtent = arith::MulIOp::create(
+        rewriter, op->getLoc(), extent,
+        arith::ConstantIndexOp::create(rewriter, op->getLoc(),
+                                       multiples->second / multiples->first));
   } else if (resultDynamic.empty() ||
              (inputDynamic.size() == 1 && resultDynamic.size() == 1) ||
              !stateVarying()) {
@@ -934,9 +953,24 @@ static bool isGatherInBounds(const StridedRead &read,
         arithmetic.multiply(arithmetic.add(extent, constant(-1)), stride));
   }
   std::optional<Expr> total = getProduct(symbols, read.rootExtents);
-  return total && !arithmetic.hasFailure() &&
-         symbols.isNonNegative(read.offset) &&
-         symbols.isAtMost(arithmetic.add(last, constant(1)), *total);
+  if (arithmetic.hasFailure() || !symbols.isNonNegative(read.offset))
+    return false;
+  const Expr end = arithmetic.add(last, constant(1));
+  if (total && symbols.isAtMost(end, *total))
+    return true;
+  // The source's elements are at least the product of each extent's least
+  // value, and of one where that is less: GGML builds a view only inside a
+  // source it has elements of (a window's columns, `ggml_view_4d`), so every
+  // extent of it is at least one whatever the request.
+  int64_t least = 1;
+  for (const Expr &extent : read.rootExtents) {
+    std::optional<std::pair<int64_t, int64_t>> bounds = symbols.range(extent);
+    if (llvm::MulOverflow(
+            least, std::max<int64_t>(1, bounds ? bounds->first : 1), least))
+      return false;
+  }
+  std::optional<std::pair<int64_t, int64_t>> reach = symbols.range(end);
+  return reach && reach->second <= least;
 }
 
 static Value emitGather(mlir::ggml::ViewOp op, const StridedRead &read,

@@ -19,16 +19,24 @@ using namespace mlir::ggml::shared;
 /// How far a constant extent is repeated is the builder's choice, which what
 /// consumes the result decides (a row repeated as many times as the step has
 /// tokens); one that varies with the request is repeated once (GGML tiles
-/// what a step has to a fixed count only through constants).
+/// what a step has to a fixed count only through constants) - unless the
+/// capture saw it repeated (one row of a step of one, tiled into a block).
 LogicalResult RepeatOp::deriveResultShape(ShapeDerivation &derivation) {
   if (!derivation.hasOperand(0))
     return emitOpError() << "expects an operand";
   const Shape &input = derivation.operandShape(0);
+  std::optional<SmallVector<int64_t, 4>> seen =
+      derivation.observedOperandExtents(0);
+  ArrayRef<int64_t> observed = derivation.observedResultExtents();
   Shape result;
-  for (unsigned axis : llvm::seq<unsigned>(kShapeRank))
-    result.push_back(shape_expr::isConstant(input[axis])
+  for (unsigned axis : llvm::seq<unsigned>(kShapeRank)) {
+    const bool repeated = seen && axis < seen->size() &&
+                          axis < observed.size() &&
+                          (*seen)[axis] != observed[axis];
+    result.push_back(shape_expr::isConstant(input[axis]) || repeated
                          ? derivation.chosenExtent(axis)
                          : input[axis]);
+  }
   derivation.setResultShape(std::move(result));
   return success();
 }

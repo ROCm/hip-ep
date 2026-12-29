@@ -1264,8 +1264,8 @@ static SmallVector<int64_t> dynamicDimensions(RankedTensorType type) {
 
 /// The result's extents of a dense reshape, where the two sides hold the same
 /// elements: both static, one varying extent of the same symbol on each side
-/// with equal static factors, or a static input and one varying result
-/// extent.
+/// with equal static factors, a static input and one varying result extent,
+/// or else the result's varying extents as its layout states them.
 static FailureOr<Value> contResultShape(ggml::ContOp op, Value input,
                                         RankedTensorType inputType,
                                         RankedTensorType resultType,
@@ -1281,11 +1281,10 @@ static FailureOr<Value> contResultShape(ggml::ContOp op, Value input,
   if (inputDynamic.empty() && resultDynamic.empty()) {
     if (*inputProduct != *resultProduct)
       return failure();
-  } else if (inputDynamic.size() == 1 && resultDynamic.size() == 1) {
-    if (*inputProduct != *resultProduct ||
-        !haveEquivalentGgmlDynamicExtent(op, op.getInput(), inputType,
-                                         resultType))
-      return failure();
+  } else if (inputDynamic.size() == 1 && resultDynamic.size() == 1 &&
+             *inputProduct == *resultProduct &&
+             haveEquivalentGgmlDynamicExtent(op, op.getInput(), inputType,
+                                             resultType)) {
     dynamicExtent =
         tensor::DimOp::create(rewriter, loc, input, inputDynamic.front());
   } else if (inputDynamic.empty() && resultDynamic.size() == 1) {
