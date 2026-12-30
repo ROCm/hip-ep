@@ -318,6 +318,58 @@ def test_policy_reminder_cannot_push_or_run_pr_content():
     assert "hip-ep-policy-reminder" in text
 
 
+@pytest.mark.parametrize(
+    ("permission", "gh_status", "expected_allowed"),
+    [
+        ("admin", 0, "true"),
+        ("write", 0, "true"),
+        ("read", 0, "false"),
+        ("none", 0, "false"),
+        ("", 1, None),
+        ("", 0, None),
+    ],
+    ids=["admin", "write", "read", "none", "api-error", "empty-response"],
+)
+def test_fork_gpu_permission_lookup(tmp_path, permission, gh_status, expected_allowed):
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if os.name == "nt" or bash is None:
+        pytest.skip("requires a POSIX Bash")
+
+    gh = tmp_path / "gh"
+    gh.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$STUB_GH_PERMISSION"\nexit "$STUB_GH_STATUS"\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    output = tmp_path / "github_output"
+    output.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        "EVENT": "pull_request",
+        "REPO": "upstream/project",
+        "HEAD_REPO": "contributor/project",
+        "AUTHOR": "contributor",
+        "GITHUB_OUTPUT": str(output),
+        "STUB_GH_PERMISSION": permission,
+        "STUB_GH_STATUS": str(gh_status),
+    }
+    jobs = _load(WORKFLOWS / "windows-build.yml")["jobs"]
+    script = jobs["board_access"]["steps"][0]["run"]
+    result = subprocess.run(
+        [bash, "-c", script], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert (result.returncode == 0) == (expected_allowed is not None), result.stderr
+    expected_output = (
+        "" if expected_allowed is None else f"allowed={expected_allowed}\n"
+    )
+    assert output.read_text(encoding="utf-8") == expected_output
+
+
 def test_external_fork_pull_requests_stay_off_the_gpu_runners():
     jobs = _load(WORKFLOWS / "windows-build.yml")["jobs"]
     access = jobs["board_access"]
