@@ -275,6 +275,7 @@ struct Pool {
   // Non-zero while the pool is freed by reclaim: the slot count its rebuild
   // tries first.
   int64_t rebuild_slots = 0;
+  bool above_minimum_before_reclaim = false;
   // Previous size when another session borrowed this pool's space.
   int64_t restore_slots = 0;
 };
@@ -505,6 +506,7 @@ void discardPool(Cache *c, int p) {
   pool.base = nullptr;
   pool.bytes = 0;
   pool.slots = 0;
+  pool.above_minimum_before_reclaim = false;
   std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
   pool.owner.clear();
   pool.free_slots.clear();
@@ -660,6 +662,7 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
     c->last_reclaimed = victim;
   }
   discardPool(c, victim);
+  pool.above_minimum_before_reclaim = slots > c->num_experts;
   pool.rebuild_slots = std::max(c->num_experts, slots - taken);
   fprintf(stderr,
           "[QMoE offload] reclaimed %zu bytes, %zu were missing: pool %d drops "
@@ -697,6 +700,17 @@ bool rebuildPool(Cache *c, int p) {
     if (allocPool(c, pool, slots)) {
       pool.rebuild_slots = 0;
       setHookSlots(c, p);
+      // discardPool cleared all of p's key slots and eviction lists. Change
+      // ownership now, before the first bind locks a pool or fills any slot.
+      if (pool.above_minimum_before_reclaim && c->locked_pool < 0 &&
+          !c->state->igpu_usage_query && c->restore_mapping.empty() &&
+          !c->retry_growth) {
+        hipdnn_ep::balanceQMoEShrink(c->pools, c->node_pool, p, c->num_experts,
+                                     [c](int64_t node, int64_t capacity) {
+                                       c->node_hook[node].num_slots = capacity;
+                                     });
+      }
+      pool.above_minimum_before_reclaim = false;
       fprintf(stderr, "[QMoE offload] pool %d rebuilt with %lld slots\n", p,
               (long long)slots);
       return true;
@@ -723,6 +737,7 @@ bool rebuildPool(Cache *c, int p) {
     c->node_hook[n].num_slots = c->pools[dest].slots;
   }
   pool.rebuild_slots = 0;
+  pool.above_minimum_before_reclaim = false;
   if (plan.left == plan.right) {
     fprintf(stderr, "[QMoE offload] pool %d merged into pool %d (%lld slots)\n",
             p, plan.left, (long long)c->pools[plan.left].slots);

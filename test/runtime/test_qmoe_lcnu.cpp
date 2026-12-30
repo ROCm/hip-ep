@@ -244,6 +244,55 @@ static void testPoolMerge() {
         "an edge merge can leave just one pool");
 }
 
+static void testPoolShrink() {
+  struct Pool {
+    int64_t slots, rebuild_slots = 0, restore_slots = 0;
+  };
+  auto run = [](const std::vector<Pool> &pools, std::vector<int> nodes, int p,
+                int64_t minimum) {
+    const auto before = nodes;
+    std::vector<int64_t> hooks;
+    for (int owner : nodes)
+      hooks.push_back(pools[owner].slots);
+    hipdnn_ep::balanceQMoEShrink(
+        pools, nodes, p, minimum, [&](int64_t node, int64_t slots) {
+          check(before[node] == p && nodes[node] != p, "only move cold layers");
+          hooks[node] = slots;
+        });
+    for (size_t i = 0; i < nodes.size(); ++i)
+      check(hooks[i] == pools[nodes[i]].slots, "keep hook capacities in sync");
+    check(hipdnn_ep::countQMoEPoolLayers(nodes, p) > 0, "retain a live layer");
+    return nodes;
+  };
+
+  // Six layers drop from 883 slots to 256. Leave both neighbors' warm
+  // layers where they are and transfer two cold layers to each neighbor.
+  std::vector<int> nodes(6, 0);
+  nodes.insert(nodes.end(), 6, 1);
+  nodes.insert(nodes.end(), 5, 2);
+  const std::vector<Pool> pools{{883}, {256}, {863}};
+  auto result = run(pools, nodes, 1, 256);
+  for (int i = 0; i < 17; ++i)
+    check(result[i] == (i < 8 ? 0 : i < 10 ? 1 : 2), "balance severe shrink");
+  check(run(pools, result, 1, 256) == result, "stable after balancing");
+  check(run({{883}, {422}, {863}}, nodes, 1, 256) == nodes,
+        "ordinary shrink keeps the mapping");
+  check(run({{883, 0, 920}, {256}, {863}}, nodes, 1, 256) == nodes,
+        "leave vision lenders alone");
+  check(run({{0, 883}, {256}, {863}}, nodes, 1, 256) == nodes,
+        "wait for adjacent rebuilds");
+  const std::vector<int> split{0, 1, 1, 2, 1, 1};
+  check(run(pools, split, 1, 256) == split, "avoid a fragmented range");
+  check(run({{256}, {256}}, {0, 0, 1}, 0, 256) == std::vector<int>({0, 0, 1}),
+        "no move on an equal ratio");
+  check(run({{512}, {1024}}, {0, 0, 0, 1}, 0, 512) ==
+            std::vector<int>({0, 1, 1, 1}),
+        "rebalance at the left edge without emptying the donor");
+  check(run({{1024}, {512}}, {0, 1, 1, 1}, 1, 512) ==
+            std::vector<int>({0, 0, 0, 1}),
+        "rebalance at the right edge");
+}
+
 static void testPoolRecovery() {
   struct Pool {
     std::vector<int64_t> owner;
@@ -301,6 +350,7 @@ int main() {
   testSlotChangesBetweenVisits();
   testClassLRU();
   testPoolMerge();
+  testPoolShrink();
   testPoolRecovery();
   return failures != 0;
 }

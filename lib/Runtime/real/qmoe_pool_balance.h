@@ -79,6 +79,52 @@ QMoEPoolMerge planQMoEPoolMerge(const std::vector<Pool> &pools,
   return {left, right, cut};
 }
 
+// A pool rebuilt at the minimum can still have many layers. Only its own
+// layers are cold. Shift a boundary toward the neighbor with the most room
+// after the move, while strictly improving the smaller slots/layer ratio.
+template <class Pool, class Update>
+void balanceQMoEShrink(const std::vector<Pool> &pools,
+                       std::vector<int> &mapping, int p, int64_t minimum,
+                       Update update) {
+  if (pools[p].slots != minimum)
+    return;
+  for (const auto &pool : pools)
+    if (pool.rebuild_slots || pool.restore_slots)
+      return;
+
+  const auto n = static_cast<int64_t>(mapping.size());
+  int64_t first = 0;
+  while (first < n && mapping[first] != p)
+    ++first;
+  int64_t end = first;
+  while (end < n && mapping[end] == p)
+    ++end;
+  // An earlier merge may have given this pool disjoint ranges.
+  if (end - first < 2 || countQMoEPoolLayers(mapping, p) != end - first)
+    return;
+  const int left = first > 0 ? mapping[first - 1] : -1;
+  const int right = end < n ? mapping[end] : -1;
+  while (end - first > 1) {
+    int dest = -1;
+    int64_t slots = minimum, layers = end - first;
+    for (int neighbor : {left, right}) {
+      if (neighbor < 0)
+        continue;
+      const int64_t after = countQMoEPoolLayers(mapping, neighbor) + 1;
+      if (pools[neighbor].slots * layers > slots * after) {
+        dest = neighbor;
+        slots = pools[neighbor].slots;
+        layers = after;
+      }
+    }
+    if (dest < 0)
+      break;
+    const int64_t node = dest == left ? first++ : --end;
+    mapping[node] = dest;
+    update(node, slots);
+  }
+}
+
 // Allocate before changing ownership. A failed optional allocation must
 // leave the working merged layout and all its warm experts untouched.
 // key_slot stores pool-local indices, so a moved layer must drop its old
