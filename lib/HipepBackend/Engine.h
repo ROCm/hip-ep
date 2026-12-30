@@ -77,6 +77,11 @@ namespace hipep_backend {
 void prepareRuntime();
 /// Waits for a preparation under way; nothing when none was started.
 void waitForRuntime();
+/// The runtime's libraries loaded on the calling thread, once. Their loading
+/// runs constructors that call HIP under the loader's lock (Windows), which
+/// must not race a HIP call on a thread of the library's own (a hipBLASLt
+/// warm-up): every context opens with them loaded, before it starts any.
+void loadRuntimeLibraries();
 
 class Engine {
 public:
