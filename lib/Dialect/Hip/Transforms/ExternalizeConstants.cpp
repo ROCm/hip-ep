@@ -57,8 +57,6 @@
 #include <utility>
 #include <vector>
 
-#define DEBUG_TYPE "hip-externalize-constants"
-
 namespace mlir {
 namespace hip {
 
