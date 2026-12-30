@@ -784,15 +784,24 @@ struct SsmConvGgmlCacheOpLowering
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     auto xType = cast<MemRefType>(op.getX().getType());
+    const int64_t channels = xType.getDimSize(3);
+    // A window's cache rows (0 without one).
+    const int64_t stateRows =
+        op.getWindow()
+            ? cast<MemRefType>(op.getState().getType()).getNumElements() /
+                  channels
+            : 0;
     return callWrapper(
         op, kWrapSsmConvGgmlCache, adaptor.getCtx(),
         {adaptor.getX(), adaptor.getWeights(), adaptor.getState(),
-         adaptor.getOutputs()[0], adaptor.getOutputs()[1]},
+         adaptor.getOutputs()[0], adaptor.getOutputs()[1],
+         optionalPointer(op.getWindow(), adaptor.getWindow(), rewriter, loc)},
         {getMemRefDimSize(xType, 2, adaptor.getX(), rewriter, loc),
-         createI64(rewriter, loc, xType.getDimSize(3)),
+         createI64(rewriter, loc, channels),
          createI64(rewriter, loc, op.getKernelSize()),
          createI64(rewriter, loc, op.getActivation() == "silu" ? 1 : 0),
-         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc)},
+         optionalPointer(op.getBias(), adaptor.getBias(), rewriter, loc),
+         createI64(rewriter, loc, stateRows)},
         rewriter);
   }
 };

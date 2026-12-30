@@ -247,3 +247,18 @@ func.func @sigmoid_routing(%ctx: !hip.context, %logits: memref<1x1x?x256xf32, 1>
      scale = 2.5 : f32}
   return
 }
+
+// A convolution whose window is rows of a token-major cache: the window's
+// pointer after the outputs, the cache's rows last.
+// CHECK-LABEL: llvm.func @window_rows
+// CHECK: %[[ROWS:.*]] = llvm.mlir.constant(6 : i64) : i64
+// CHECK: llvm.call @wrap_ssm_conv_ggml_cache({{.*}}, %[[ROWS]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, !llvm.ptr, i64) -> i32
+func.func @window_rows(%ctx: !hip.context, %x: memref<1x1x?x16xf32, 1>,
+    %weights: memref<16x4xf32, 1>, %cache: memref<96xf32, 1>,
+    %window: memref<3xi32, 1>, %y: memref<1x1x?x16xf32, 1>,
+    %next: memref<96xf32, 1>) {
+  hip.ssm_conv_ggml_cache(%ctx) ins(%x, %weights, %cache : memref<1x1x?x16xf32, 1>, memref<16x4xf32, 1>, memref<96xf32, 1>)
+      window(%window : memref<3xi32, 1>)
+      outs(%y, %next : memref<1x1x?x16xf32, 1>, memref<96xf32, 1>) {kernel_size = 4 : i64, activation = "silu"}
+  return
+}
