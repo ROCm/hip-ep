@@ -401,8 +401,8 @@ COSINE_THRESHOLD = 0.90
 def compare_outputs(ref_outputs, test_outputs, output_names, label, valid_seq=None):
     """Compare test EP outputs against CPU reference. Returns (passed, report_str).
 
-    `valid_seq` (optional): when set, slice `present.*.{key,value}` outputs
-    along their sequence axis to `[0, valid_seq)` before comparing. The KV
+    Check full output shapes before slicing or flattening. When set, `valid_seq`
+    limits the value comparison of `present.*.{key,value}` to `[0, valid_seq)`. The KV
     cache buffer is pre-allocated to max_seq_len but only the first
     `past_len + sq` slots are semantically defined (ONNX `GroupQueryAttention`
     spec); ORT CPU returns a zero-initialized OrtValue so its unused tail is
@@ -415,6 +415,13 @@ def compare_outputs(ref_outputs, test_outputs, output_names, label, valid_seq=No
     for i, name in enumerate(output_names):
         ref_arr = ref_outputs[i]
         test_arr = test_outputs[i]
+
+        if ref_arr.shape != test_arr.shape:
+            lines.append(
+                f"  {name}: SHAPE MISMATCH {ref_arr.shape} vs {test_arr.shape}"
+            )
+            all_ok = False
+            continue
 
         # Slice present_key/present_value to the semantically-defined region.
         # Layout is (batch, num_kv_heads, max_seq_len, head_dim) -- axis 2.
@@ -429,11 +436,6 @@ def compare_outputs(ref_outputs, test_outputs, output_names, label, valid_seq=No
 
         ref = ref_arr.astype(np.float32).flatten()
         test = test_arr.astype(np.float32).flatten()
-
-        if ref.shape != test.shape:
-            lines.append(f"  {name}: SHAPE MISMATCH {ref.shape} vs {test.shape}")
-            all_ok = False
-            continue
 
         finite = np.isfinite(ref) & np.isfinite(test)
         ref_f, test_f = ref[finite], test[finite]

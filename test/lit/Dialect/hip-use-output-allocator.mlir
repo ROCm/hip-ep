@@ -482,6 +482,42 @@ func.func @reshape_rank_increase(%ctx: !hip.context, %n: index,
   return %ret : memref<?x?x4xf32>
 }
 
+// A dynamic rank reduction needs the extents from the final view.
+// CHECK-LABEL: func.func @reshape_dynamic_reduce
+// CHECK: %[[DATA:.*]] = memref.alloc(
+// CHECK: %[[VIEW:.*]] = memref.reshape %[[DATA]](
+// CHECK: %[[ROWS:.*]] = memref.dim %[[VIEW]], %c0
+// CHECK: %[[OUT:.*]] = hip.alloc_output(%{{.*}}, %[[ROWS]]) {out_idx = 0 : i64} : memref<?x4xf32>
+// CHECK: memref.copy %[[VIEW]], %[[OUT]]
+// CHECK: return %[[OUT]]
+func.func @reshape_dynamic_reduce(%ctx: !hip.context, %n: index,
+                                  %shape: memref<2xi64>) -> memref<?x4xf32> {
+  %data = memref.alloc(%n) : memref<?x2x4xf32>
+  %ret = memref.reshape %data(%shape)
+      : (memref<?x2x4xf32>, memref<2xi64>) -> memref<?x4xf32>
+  return %ret : memref<?x4xf32>
+}
+
+// A zero product cannot establish that both runtime extents are nonnegative.
+// CHECK-LABEL: func.func @reshape_empty_same_rank
+// CHECK: %[[OK0:.*]] = arith.cmpi sge,
+// CHECK: %[[ACC:.*]] = arith.andi %{{.*}}, %[[OK0]]
+// CHECK: %[[OK1:.*]] = arith.cmpi sge,
+// CHECK: %[[DIMS:.*]] = arith.andi %[[ACC]], %[[OK1]]
+// CHECK: %[[VALID:.*]] = arith.andi %{{.*}}, %[[DIMS]]
+// CHECK: cf.assert %[[VALID]]
+// CHECK: hip.alloc_output
+// CHECK-SAME: hipdnn.abi_shape = array<i64: 0, 4>
+// CHECK-NOT: memref.copy
+// CHECK: return
+func.func @reshape_empty_same_rank(%ctx: !hip.context, %m: index, %n: index,
+                                   %shape: memref<2xi64>) -> memref<0x4xf32> {
+  %data = memref.alloc(%m, %n) : memref<?x?xf32>
+  %ret = memref.reshape %data(%shape)
+      : (memref<?x?xf32>, memref<2xi64>) -> memref<0x4xf32>
+  return %ret : memref<0x4xf32>
+}
+
 // --- A view of an output returned in a second slot. The alloc is requested for
 //     slot 0 only; slot 1 (a different shape) gets its own hip.alloc_output
 //     and a copy, so the callback sees each slot's returned shape. ---

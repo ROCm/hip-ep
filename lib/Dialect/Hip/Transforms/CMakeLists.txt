@@ -120,6 +120,7 @@ target_link_libraries(HipDialectTransforms PUBLIC
   MLIRFuncDialect
   MLIRMemRefDialect
   MLIRArithDialect
+  MLIRControlFlowDialect
   MLIRSCFDialect
   MLIRAffineDialect
   MLIRLLVMDialect
