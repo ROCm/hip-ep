@@ -275,7 +275,7 @@ endif()
 
 # Host-only tests link real wrappers against counted native/HIP boundaries.
 # They test validation and routing, not GPU arithmetic or model execution.
-foreach(_op IN ITEMS paged_attention floor)
+foreach(_op IN ITEMS paged_attention floor gemm)
   string(REPLACE "_" "-" _target "${_op}")
   add_executable(test-${_target}-runtime
       test_${_op}_runtime.cpp
@@ -291,6 +291,9 @@ foreach(_op IN ITEMS paged_attention floor)
 endforeach()
 add_test(NAME PagedAttentionRuntimeUnitTest COMMAND test-paged-attention-runtime)
 add_test(NAME FloorRuntimeUnitTest COMMAND test-floor-runtime)
+target_sources(test-gemm-runtime PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/matmul.cpp)
+add_test(NAME GemmRuntimeUnitTest COMMAND test-gemm-runtime)
 
 # Header-only Sparse Page capacity/config contracts need no GPU or HIP SDK.
 add_executable(test-sparse-paged-attention-config test_sparse_paged_attention_config.cpp)

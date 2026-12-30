@@ -40,6 +40,7 @@ endif
 # Keep in sync with unit_test/CMakeLists.txt and kernel_ut_main.cpp.
 LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
 	conv/Xfp16_Wfp16_Yfp16 \
+	gemm/Xfp16_Wfp16_Yfp16 gemm/Xbf16_Wbf16_Ybf16 gemm/Xfp32_Wfp32_Yfp32 gemm/Xfp16_Wfp16_Yfp32 gemm/Xbf16_Wbf16_Yfp32 \
 	div/Xbf16_Wbf16_Ybf16 \
 	elementwise_binary/Xfp64_Wfp64_Yfp64 \
 	gather_block_quantized/Xi64_Wfp8_Yfp16 \

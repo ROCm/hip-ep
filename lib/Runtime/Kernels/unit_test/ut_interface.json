@@ -77,7 +77,8 @@
       "HIPDNN_MATMUL_AUTOTUNE_MODE",
       "HIPDNN_GQA_AUTOTUNE_MODE",
       "HIPDNN_KERNEL_UT_STDERR",
-      "HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE"
+      "HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE",
+      "HIPDNN_GEMM_AUTOTUNE_MODE"
     ],
     "exit_codes": {
       "0": "Every leaf passed.",
@@ -213,6 +214,14 @@
         "description": "The GQA kernel's own config source."
       },
       {
+        "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+        "values": [
+          "lookup",
+          "online"
+        ],
+        "description": "The GEMM kernel's own config source; online never selects the general family."
+      },
+      {
         "name": "HIPDNN_KERNEL_UT_MODE",
         "values": [
           "lookup",
@@ -255,7 +264,7 @@
       },
       {
         "name": "HIPDNN_UT_GPU_ADMISSION",
-        "description": "Optional per-case launcher handshake prefix (FP16 W4 MatMulNBits and FP16 KV GQA decode/prefill); see common/README.md."
+        "description": "Optional per-case launcher handshake prefix (GEMM, FP16 W4 and both u2 MatMulNBits, and FP16 KV GQA decode/prefill); see common/README.md."
       }
     ],
     "leaf_outputs": [
@@ -2654,24 +2663,100 @@
         "rank": false
       },
       "suite": {
-        "args": ["--coverage"],
+        "args": [
+          "--coverage"
+        ],
         "coverage_default": "3"
       },
       "custom": {
         "selected_by": "any of --n --cin --cout --h --w --k --stride --pad --group --bias --align; the five geometry flags --n --cin --cout --h --w are then required",
         "make_args": "ARGS",
         "params": [
-          {"name": "n", "flag": "--n", "type": "int", "required": true, "description": "Batch, >= 1."},
-          {"name": "cin", "flag": "--cin", "type": "int", "required": true, "description": "Input channels, >= 1 and a multiple of group."},
-          {"name": "cout", "flag": "--cout", "type": "int", "required": true, "description": "Output channels, >= 1 and a multiple of group."},
-          {"name": "h", "flag": "--h", "type": "int", "required": true, "description": "Input height, >= 1."},
-          {"name": "w", "flag": "--w", "type": "int", "required": true, "description": "Input width, >= 1."},
-          {"name": "k", "flag": "--k", "type": "int", "exe_default": 3, "description": "Square kernel extent, >= 1."},
-          {"name": "stride", "flag": "--stride", "type": "int", "exe_default": 1, "description": "Stride on both axes, >= 1."},
-          {"name": "pad", "flag": "--pad", "type": "int", "exe_default": 1, "description": "Padding on both sides of both axes, >= 0."},
-          {"name": "group", "flag": "--group", "type": "int", "exe_default": 1, "description": "Groups, >= 1; divides cin and cout."},
-          {"name": "bias", "flag": "--bias", "type": "int", "choices": [0, 1], "exe_default": 1, "description": "Per-channel bias."},
-          {"name": "align", "flag": "--align", "type": "enum", "choices": ["aligned", "misaligned"], "exe_default": "aligned", "description": "misaligned: input and weights one element off a 256-byte boundary."}
+          {
+            "name": "n",
+            "flag": "--n",
+            "type": "int",
+            "required": true,
+            "description": "Batch, >= 1."
+          },
+          {
+            "name": "cin",
+            "flag": "--cin",
+            "type": "int",
+            "required": true,
+            "description": "Input channels, >= 1 and a multiple of group."
+          },
+          {
+            "name": "cout",
+            "flag": "--cout",
+            "type": "int",
+            "required": true,
+            "description": "Output channels, >= 1 and a multiple of group."
+          },
+          {
+            "name": "h",
+            "flag": "--h",
+            "type": "int",
+            "required": true,
+            "description": "Input height, >= 1."
+          },
+          {
+            "name": "w",
+            "flag": "--w",
+            "type": "int",
+            "required": true,
+            "description": "Input width, >= 1."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "type": "int",
+            "exe_default": 3,
+            "description": "Square kernel extent, >= 1."
+          },
+          {
+            "name": "stride",
+            "flag": "--stride",
+            "type": "int",
+            "exe_default": 1,
+            "description": "Stride on both axes, >= 1."
+          },
+          {
+            "name": "pad",
+            "flag": "--pad",
+            "type": "int",
+            "exe_default": 1,
+            "description": "Padding on both sides of both axes, >= 0."
+          },
+          {
+            "name": "group",
+            "flag": "--group",
+            "type": "int",
+            "exe_default": 1,
+            "description": "Groups, >= 1; divides cin and cout."
+          },
+          {
+            "name": "bias",
+            "flag": "--bias",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 1,
+            "description": "Per-channel bias."
+          },
+          {
+            "name": "align",
+            "flag": "--align",
+            "type": "enum",
+            "choices": [
+              "aligned",
+              "misaligned"
+            ],
+            "exe_default": "aligned",
+            "description": "misaligned: input and weights one element off a 256-byte boundary."
+          }
         ],
         "constraints": [
           "cin and cout are multiples of group",
@@ -2686,11 +2771,35 @@
         ]
       },
       "examples": [
-        {"name": "suite_tier1", "coverage": 1},
-        {"name": "sd15_unet_8x8", "values": {"n": 2, "cin": 1280, "cout": 1280, "h": 8, "w": 8}},
-        {"name": "yolov5lu_40x40", "values": {"n": 1, "cin": 512, "cout": 64, "h": 40, "w": 40}}
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "sd15_unet_8x8",
+          "values": {
+            "n": 2,
+            "cin": 1280,
+            "cout": 1280,
+            "h": 8,
+            "w": 8
+          }
+        },
+        {
+          "name": "yolov5lu_40x40",
+          "values": {
+            "n": 1,
+            "cin": 512,
+            "cout": 64,
+            "h": 40,
+            "w": 40
+          }
+        }
       ],
-      "devices": ["gfx1150", "gfx1151"],
+      "devices": [
+        "gfx1150",
+        "gfx1151"
+      ],
       "gaps": []
     },
     {
@@ -5627,6 +5736,1275 @@
         "FLATBUFFERS_INC": "Matching headers.",
         "BASELINE_SOURCE": "Exact old production TU for development positive unconfigured comparisons only."
       }
+    },
+    {
+      "leaf": "gemm/Xfp16_Wfp16_Yfp16",
+      "package_executable": "hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp16.exe",
+      "source": "test_gemm.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag; legacy M N K TA TB positional form also supported",
+        "params": [
+          {
+            "name": "m",
+            "flag": "--m",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Output rows."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "required": false,
+            "exe_default": 512,
+            "make_default": 512,
+            "description": "Output columns."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Reduction extent."
+          },
+          {
+            "name": "ta",
+            "flag": "--ta",
+            "make": "TA",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Transpose A.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "tb",
+            "flag": "--tb",
+            "make": "TB",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Transpose B; 0 is NN and 1 is NT.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Logical batch count; 1..65535."
+          },
+          {
+            "name": "a_group",
+            "flag": "--a-group",
+            "make": "A_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical A; divides batch."
+          },
+          {
+            "name": "b_group",
+            "flag": "--b-group",
+            "make": "B_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical B; divides batch."
+          },
+          {
+            "name": "stride_a",
+            "flag": "--stride-a",
+            "make": "STRIDE_A",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "A batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_b",
+            "flag": "--stride-b",
+            "make": "STRIDE_B",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "B batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_c",
+            "flag": "--stride-c",
+            "make": "STRIDE_C",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C batch stride in output elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_y",
+            "flag": "--stride-y",
+            "make": "STRIDE_Y",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "Output batch stride in elements; -1 tight; batches must not overlap."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "make": "ALPHA",
+            "type": "float",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Finite product scale."
+          },
+          {
+            "name": "beta",
+            "flag": "--beta",
+            "make": "BETA",
+            "type": "float",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Finite C scale; zero omits C."
+          },
+          {
+            "name": "crows",
+            "flag": "--crows",
+            "make": "CROWS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "C rows: 1 or M."
+          },
+          {
+            "name": "ccols",
+            "flag": "--ccols",
+            "make": "CCOLS",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C columns: 1 or N; -1 selects N."
+          }
+        ],
+        "constraints": [
+          "M/N positive, K nonnegative, TA/TB in {0,1}.",
+          "Batch <=65535 and positive input groups divide batch.",
+          "Strides are -1 for tight or nonnegative element strides; output batches do not overlap.",
+          "C is scalar, row, column or full matrix; alpha/beta are finite."
+        ],
+        "checks": [
+          "m > 0 and n > 0 and k >= 0",
+          "ta == 0 or ta == 1",
+          "tb == 0 or tb == 1",
+          "batch > 0 and batch <= 65535",
+          "a_group > 0 and b_group > 0",
+          "batch % a_group == 0 and batch % b_group == 0",
+          "stride_a >= -1 and stride_b >= -1 and stride_c >= -1 and stride_y >= -1",
+          "batch == 1 or stride_y == -1 or stride_y >= m * n",
+          "crows == 1 or crows == m",
+          "ccols == -1 or ccols == 1 or ccols == n"
+        ]
+      },
+      "examples": [
+        {
+          "name": "step35_router_decode_nn",
+          "values": {
+            "m": 1,
+            "n": 288,
+            "k": 4096,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gptoss_router_prefill_nn",
+          "values": {
+            "m": 125,
+            "n": 128,
+            "k": 2880,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "flashnext_vision_nn_bias",
+          "values": {
+            "m": 1824,
+            "n": 2560,
+            "k": 4608,
+            "ta": 0,
+            "tb": 0,
+            "beta": 1,
+            "crows": 1
+          }
+        }
+      ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
+      "gaps": []
+    },
+    {
+      "leaf": "gemm/Xbf16_Wbf16_Ybf16",
+      "package_executable": "hipdnn-kernel-ut-gemm-xbf16-wbf16-ybf16.exe",
+      "source": "test_gemm.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag; legacy M N K TA TB positional form also supported",
+        "params": [
+          {
+            "name": "m",
+            "flag": "--m",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Output rows."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "required": false,
+            "exe_default": 512,
+            "make_default": 512,
+            "description": "Output columns."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Reduction extent."
+          },
+          {
+            "name": "ta",
+            "flag": "--ta",
+            "make": "TA",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Transpose A.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "tb",
+            "flag": "--tb",
+            "make": "TB",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Transpose B; 0 is NN and 1 is NT.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Logical batch count; 1..65535."
+          },
+          {
+            "name": "a_group",
+            "flag": "--a-group",
+            "make": "A_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical A; divides batch."
+          },
+          {
+            "name": "b_group",
+            "flag": "--b-group",
+            "make": "B_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical B; divides batch."
+          },
+          {
+            "name": "stride_a",
+            "flag": "--stride-a",
+            "make": "STRIDE_A",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "A batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_b",
+            "flag": "--stride-b",
+            "make": "STRIDE_B",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "B batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_c",
+            "flag": "--stride-c",
+            "make": "STRIDE_C",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C batch stride in output elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_y",
+            "flag": "--stride-y",
+            "make": "STRIDE_Y",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "Output batch stride in elements; -1 tight; batches must not overlap."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "make": "ALPHA",
+            "type": "float",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Finite product scale."
+          },
+          {
+            "name": "beta",
+            "flag": "--beta",
+            "make": "BETA",
+            "type": "float",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Finite C scale; zero omits C."
+          },
+          {
+            "name": "crows",
+            "flag": "--crows",
+            "make": "CROWS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "C rows: 1 or M."
+          },
+          {
+            "name": "ccols",
+            "flag": "--ccols",
+            "make": "CCOLS",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C columns: 1 or N; -1 selects N."
+          }
+        ],
+        "constraints": [
+          "M/N positive, K nonnegative, TA/TB in {0,1}.",
+          "Batch <=65535 and positive input groups divide batch.",
+          "Strides are -1 for tight or nonnegative element strides; output batches do not overlap.",
+          "C is scalar, row, column or full matrix; alpha/beta are finite."
+        ],
+        "checks": [
+          "m > 0 and n > 0 and k >= 0",
+          "ta == 0 or ta == 1",
+          "tb == 0 or tb == 1",
+          "batch > 0 and batch <= 65535",
+          "a_group > 0 and b_group > 0",
+          "batch % a_group == 0 and batch % b_group == 0",
+          "stride_a >= -1 and stride_b >= -1 and stride_c >= -1 and stride_y >= -1",
+          "batch == 1 or stride_y == -1 or stride_y >= m * n",
+          "crows == 1 or crows == m",
+          "ccols == -1 or ccols == 1 or ccols == n"
+        ]
+      },
+      "examples": [
+        {
+          "name": "step35_router_decode_nn",
+          "values": {
+            "m": 1,
+            "n": 288,
+            "k": 4096,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gptoss_router_prefill_nn",
+          "values": {
+            "m": 125,
+            "n": 128,
+            "k": 2880,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gemma3_vision_nt_bias",
+          "values": {
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
+            "ta": 0,
+            "tb": 1,
+            "beta": 1,
+            "crows": 1
+          }
+        }
+      ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
+      "gaps": []
+    },
+    {
+      "leaf": "gemm/Xfp32_Wfp32_Yfp32",
+      "package_executable": "hipdnn-kernel-ut-gemm-xfp32-wfp32-yfp32.exe",
+      "source": "test_gemm.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag; legacy M N K TA TB positional form also supported",
+        "params": [
+          {
+            "name": "m",
+            "flag": "--m",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Output rows."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "required": false,
+            "exe_default": 512,
+            "make_default": 512,
+            "description": "Output columns."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Reduction extent."
+          },
+          {
+            "name": "ta",
+            "flag": "--ta",
+            "make": "TA",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Transpose A.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "tb",
+            "flag": "--tb",
+            "make": "TB",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Transpose B; 0 is NN and 1 is NT.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Logical batch count; 1..65535."
+          },
+          {
+            "name": "a_group",
+            "flag": "--a-group",
+            "make": "A_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical A; divides batch."
+          },
+          {
+            "name": "b_group",
+            "flag": "--b-group",
+            "make": "B_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical B; divides batch."
+          },
+          {
+            "name": "stride_a",
+            "flag": "--stride-a",
+            "make": "STRIDE_A",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "A batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_b",
+            "flag": "--stride-b",
+            "make": "STRIDE_B",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "B batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_c",
+            "flag": "--stride-c",
+            "make": "STRIDE_C",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C batch stride in output elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_y",
+            "flag": "--stride-y",
+            "make": "STRIDE_Y",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "Output batch stride in elements; -1 tight; batches must not overlap."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "make": "ALPHA",
+            "type": "float",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Finite product scale."
+          },
+          {
+            "name": "beta",
+            "flag": "--beta",
+            "make": "BETA",
+            "type": "float",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Finite C scale; zero omits C."
+          },
+          {
+            "name": "crows",
+            "flag": "--crows",
+            "make": "CROWS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "C rows: 1 or M."
+          },
+          {
+            "name": "ccols",
+            "flag": "--ccols",
+            "make": "CCOLS",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C columns: 1 or N; -1 selects N."
+          }
+        ],
+        "constraints": [
+          "M/N positive, K nonnegative, TA/TB in {0,1}.",
+          "Batch <=65535 and positive input groups divide batch.",
+          "Strides are -1 for tight or nonnegative element strides; output batches do not overlap.",
+          "C is scalar, row, column or full matrix; alpha/beta are finite."
+        ],
+        "checks": [
+          "m > 0 and n > 0 and k >= 0",
+          "ta == 0 or ta == 1",
+          "tb == 0 or tb == 1",
+          "batch > 0 and batch <= 65535",
+          "a_group > 0 and b_group > 0",
+          "batch % a_group == 0 and batch % b_group == 0",
+          "stride_a >= -1 and stride_b >= -1 and stride_c >= -1 and stride_y >= -1",
+          "batch == 1 or stride_y == -1 or stride_y >= m * n",
+          "crows == 1 or crows == m",
+          "ccols == -1 or ccols == 1 or ccols == n"
+        ]
+      },
+      "examples": [
+        {
+          "name": "laguna_xs_router_prefill_nn",
+          "values": {
+            "m": 121,
+            "n": 256,
+            "k": 2048,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "mistral_small4_router_prefill_nn",
+          "values": {
+            "m": 2955,
+            "n": 128,
+            "k": 4096,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gemma4_e4b_audio_batched_nn",
+          "values": {
+            "m": 5,
+            "n": 5,
+            "k": 128,
+            "ta": 0,
+            "tb": 0,
+            "batch": 8
+          }
+        }
+      ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
+      "gaps": []
+    },
+    {
+      "leaf": "gemm/Xfp16_Wfp16_Yfp32",
+      "package_executable": "hipdnn-kernel-ut-gemm-xfp16-wfp16-yfp32.exe",
+      "source": "test_gemm.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag; legacy M N K TA TB positional form also supported",
+        "params": [
+          {
+            "name": "m",
+            "flag": "--m",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Output rows."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "required": false,
+            "exe_default": 512,
+            "make_default": 512,
+            "description": "Output columns."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Reduction extent."
+          },
+          {
+            "name": "ta",
+            "flag": "--ta",
+            "make": "TA",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Transpose A.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "tb",
+            "flag": "--tb",
+            "make": "TB",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Transpose B; 0 is NN and 1 is NT.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Logical batch count; 1..65535."
+          },
+          {
+            "name": "a_group",
+            "flag": "--a-group",
+            "make": "A_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical A; divides batch."
+          },
+          {
+            "name": "b_group",
+            "flag": "--b-group",
+            "make": "B_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical B; divides batch."
+          },
+          {
+            "name": "stride_a",
+            "flag": "--stride-a",
+            "make": "STRIDE_A",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "A batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_b",
+            "flag": "--stride-b",
+            "make": "STRIDE_B",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "B batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_c",
+            "flag": "--stride-c",
+            "make": "STRIDE_C",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C batch stride in output elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_y",
+            "flag": "--stride-y",
+            "make": "STRIDE_Y",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "Output batch stride in elements; -1 tight; batches must not overlap."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "make": "ALPHA",
+            "type": "float",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Finite product scale."
+          },
+          {
+            "name": "beta",
+            "flag": "--beta",
+            "make": "BETA",
+            "type": "float",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Finite C scale; zero omits C."
+          },
+          {
+            "name": "crows",
+            "flag": "--crows",
+            "make": "CROWS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "C rows: 1 or M."
+          },
+          {
+            "name": "ccols",
+            "flag": "--ccols",
+            "make": "CCOLS",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C columns: 1 or N; -1 selects N."
+          }
+        ],
+        "constraints": [
+          "M/N positive, K nonnegative, TA/TB in {0,1}.",
+          "Batch <=65535 and positive input groups divide batch.",
+          "Strides are -1 for tight or nonnegative element strides; output batches do not overlap.",
+          "C is scalar, row, column or full matrix; alpha/beta are finite."
+        ],
+        "checks": [
+          "m > 0 and n > 0 and k >= 0",
+          "ta == 0 or ta == 1",
+          "tb == 0 or tb == 1",
+          "batch > 0 and batch <= 65535",
+          "a_group > 0 and b_group > 0",
+          "batch % a_group == 0 and batch % b_group == 0",
+          "stride_a >= -1 and stride_b >= -1 and stride_c >= -1 and stride_y >= -1",
+          "batch == 1 or stride_y == -1 or stride_y >= m * n",
+          "crows == 1 or crows == m",
+          "ccols == -1 or ccols == 1 or ccols == n"
+        ]
+      },
+      "examples": [
+        {
+          "name": "step35_router_decode_nn",
+          "values": {
+            "m": 1,
+            "n": 288,
+            "k": 4096,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gptoss_router_prefill_nn",
+          "values": {
+            "m": 125,
+            "n": 128,
+            "k": 2880,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gemma3_vision_nt_bias",
+          "values": {
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
+            "ta": 0,
+            "tb": 1,
+            "beta": 1,
+            "crows": 1
+          }
+        }
+      ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
+      "gaps": []
+    },
+    {
+      "leaf": "gemm/Xbf16_Wbf16_Yfp32",
+      "package_executable": "hipdnn-kernel-ut-gemm-xbf16-wbf16-yfp32.exe",
+      "source": "test_gemm.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "lookup",
+        "rank": true
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "HIPDNN_UT_COVERAGE, else 3"
+      },
+      "custom": {
+        "selected_by": "any custom flag; legacy M N K TA TB positional form also supported",
+        "params": [
+          {
+            "name": "m",
+            "flag": "--m",
+            "make": "M",
+            "type": "int",
+            "required": false,
+            "exe_default": 128,
+            "make_default": 128,
+            "description": "Output rows."
+          },
+          {
+            "name": "n",
+            "flag": "--n",
+            "make": "N",
+            "type": "int",
+            "required": false,
+            "exe_default": 512,
+            "make_default": 512,
+            "description": "Output columns."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "make": "K",
+            "type": "int",
+            "required": false,
+            "exe_default": 256,
+            "make_default": 256,
+            "description": "Reduction extent."
+          },
+          {
+            "name": "ta",
+            "flag": "--ta",
+            "make": "TA",
+            "type": "int",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Transpose A.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "tb",
+            "flag": "--tb",
+            "make": "TB",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Transpose B; 0 is NN and 1 is NT.",
+            "choices": [
+              0,
+              1
+            ]
+          },
+          {
+            "name": "batch",
+            "flag": "--batch",
+            "make": "BATCH",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Logical batch count; 1..65535."
+          },
+          {
+            "name": "a_group",
+            "flag": "--a-group",
+            "make": "A_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical A; divides batch."
+          },
+          {
+            "name": "b_group",
+            "flag": "--b-group",
+            "make": "B_GROUP",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Consecutive logical batches sharing one physical B; divides batch."
+          },
+          {
+            "name": "stride_a",
+            "flag": "--stride-a",
+            "make": "STRIDE_A",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "A batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_b",
+            "flag": "--stride-b",
+            "make": "STRIDE_B",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "B batch stride in elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_c",
+            "flag": "--stride-c",
+            "make": "STRIDE_C",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C batch stride in output elements; -1 tight, 0 broadcast."
+          },
+          {
+            "name": "stride_y",
+            "flag": "--stride-y",
+            "make": "STRIDE_Y",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "Output batch stride in elements; -1 tight; batches must not overlap."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "make": "ALPHA",
+            "type": "float",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "Finite product scale."
+          },
+          {
+            "name": "beta",
+            "flag": "--beta",
+            "make": "BETA",
+            "type": "float",
+            "required": false,
+            "exe_default": 0,
+            "make_default": 0,
+            "description": "Finite C scale; zero omits C."
+          },
+          {
+            "name": "crows",
+            "flag": "--crows",
+            "make": "CROWS",
+            "type": "int",
+            "required": false,
+            "exe_default": 1,
+            "make_default": 1,
+            "description": "C rows: 1 or M."
+          },
+          {
+            "name": "ccols",
+            "flag": "--ccols",
+            "make": "CCOLS",
+            "type": "int",
+            "required": false,
+            "exe_default": -1,
+            "make_default": -1,
+            "description": "C columns: 1 or N; -1 selects N."
+          }
+        ],
+        "constraints": [
+          "M/N positive, K nonnegative, TA/TB in {0,1}.",
+          "Batch <=65535 and positive input groups divide batch.",
+          "Strides are -1 for tight or nonnegative element strides; output batches do not overlap.",
+          "C is scalar, row, column or full matrix; alpha/beta are finite."
+        ],
+        "checks": [
+          "m > 0 and n > 0 and k >= 0",
+          "ta == 0 or ta == 1",
+          "tb == 0 or tb == 1",
+          "batch > 0 and batch <= 65535",
+          "a_group > 0 and b_group > 0",
+          "batch % a_group == 0 and batch % b_group == 0",
+          "stride_a >= -1 and stride_b >= -1 and stride_c >= -1 and stride_y >= -1",
+          "batch == 1 or stride_y == -1 or stride_y >= m * n",
+          "crows == 1 or crows == m",
+          "ccols == -1 or ccols == 1 or ccols == n"
+        ]
+      },
+      "examples": [
+        {
+          "name": "step35_router_decode_nn",
+          "values": {
+            "m": 1,
+            "n": 288,
+            "k": 4096,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gptoss_router_prefill_nn",
+          "values": {
+            "m": 125,
+            "n": 128,
+            "k": 2880,
+            "ta": 0,
+            "tb": 0
+          }
+        },
+        {
+          "name": "gemma3_vision_nt_bias",
+          "values": {
+            "m": 4096,
+            "n": 1152,
+            "k": 588,
+            "ta": 0,
+            "tb": 1,
+            "beta": 1,
+            "crows": 1
+          }
+        }
+      ],
+      "env": [
+        {
+          "name": "HIPDNN_GEMM_AUTOTUNE_MODE",
+          "values": [
+            "lookup",
+            "online"
+          ],
+          "description": "The GEMM kernel's own config source. Route cases expect their general family under lookup on gfx1151 and the existing routes under online; any HIPDNN_EP_GEMM_* override skips the route check."
+        }
+      ],
+      "devices_note": "Route cases assert the general family (lookup, gfx1151) or the existing routes (online); other chips run them for correctness and print route=skip.",
+      "gaps": []
     }
   ]
 }
