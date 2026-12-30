@@ -4504,6 +4504,27 @@
       "perf_config": "gemm:mPerBlock=32,nPerBlock=128,kPerBlock=24,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=4,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     },
     {
+      "perf_config": "gemm:mPerBlock=32,nPerBlock=32,kPerBlock=64,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=32,nPerBlock=16,kPerBlock=128,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=16,nPerBlock=16,kPerBlock=512,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=3,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=40,nPerBlock=16,kPerBlock=64,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=64,nPerBlock=32,kPerBlock=128,kpack=1,numCTAs=1,numWaves=8,matrixInstrNonkdim=0,splitKFactor=1,numStages=1,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=128,nPerBlock=32,kPerBlock=32,kpack=1,numCTAs=1,numWaves=8,matrixInstrNonkdim=0,splitKFactor=1,numStages=3,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=16,nPerBlock=128,kPerBlock=128,kpack=1,numCTAs=1,numWaves=8,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
       "perf_config": "gemm:mPerBlock=1,nPerBlock=128,kPerBlock=1,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=3,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     },
     {
@@ -69938,7 +69959,504 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 960 -H 64 -W 64 -k 320 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true"
     },
     {
+      "config": 784,
+      "k": 64,
+      "m": 256,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 64 -H 128 -W 128 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 790,
+      "k": 1024,
+      "m": 2048,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 1024 -H 31 -W 31 -k 2048 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 761,
+      "k": 1024,
+      "m": 256,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 1024 -H 32 -W 32 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 941,
+      "k": 128,
+      "m": 512,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 128 -H 64 -W 64 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 790,
+      "k": 256,
+      "m": 512,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 256 -H 127 -W 127 -k 512 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1416,
+      "k": 256,
+      "m": 256,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 256 -H 128 -W 128 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 36,
+      "k": 256,
+      "m": 1024,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 256 -H 32 -W 32 -k 1024 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 37,
+      "k": 512,
+      "m": 2048,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 2048 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 790,
+      "k": 512,
+      "m": 1024,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 63 -W 63 -k 1024 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 795,
+      "k": 512,
+      "m": 256,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 64 -W 64 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 38,
+      "k": 64,
+      "m": 256,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 64 -H 128 -W 128 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 753,
+      "k": 576,
+      "m": 1,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\t-t i8 -out_datatype i32 -transA false -transB false -transO false -g 1 -m 1 -n 1024 -k 576 -inputFusions=mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,uitofp,subf,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 733,
+      "k": 24,
+      "m": 96,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 24 -H 28 -W 28 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 566,
+      "k": 40,
+      "m": 120,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 40 -H 14 -W 14 -k 120 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 547,
+      "k": 40,
+      "m": 240,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 40 -H 14 -W 14 -k 240 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 552,
+      "k": 88,
+      "m": 24,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 88 -H 28 -W 28 -k 24 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 619,
+      "k": 27,
+      "m": 16,
+      "n": 12544,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 3 -H 224 -W 224 -k 16 -y 3 -x 3 -p 1 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
       "config": 1501,
+      "k": 48,
+      "m": 144,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 48 -H 14 -W 14 -k 144 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 547,
+      "k": 48,
+      "m": 288,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 48 -H 14 -W 14 -k 288 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,subf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 1502,
+      "k": 120,
+      "m": 48,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 120 -H 14 -W 14 -k 48 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 573,
+      "k": 144,
+      "m": 48,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 144 -H 14 -W 14 -k 48 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 884,
+      "k": 240,
+      "m": 40,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 240 -H 14 -W 14 -k 40 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 1503,
+      "k": 288,
+      "m": 96,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 288 -H 7 -W 7 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 453,
+      "k": 576,
+      "m": 96,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 576 -H 7 -W 7 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1504,
+      "k": 96,
+      "m": 40,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 96 -H 14 -W 14 -k 40 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=uitofp,subf,mulf,mulf,addf,maximumf,minimumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 11,
+      "k": 1440,
+      "m": 240,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 1440 -H 8 -W 8 -k 240 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 11,
+      "k": 1440,
+      "m": 240,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 1440 -H 8 -W 8 -k 240 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 741,
+      "k": 240,
+      "m": 40,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 240 -H 64 -W 64 -k 40 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 553,
+      "k": 288,
+      "m": 48,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 288 -H 32 -W 32 -k 48 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 553,
+      "k": 288,
+      "m": 48,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 288 -H 32 -W 32 -k 48 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 875,
+      "k": 40,
+      "m": 24,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 40 -H 64 -W 64 -k 24 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 11,
+      "k": 576,
+      "m": 96,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 576 -H 16 -W 16 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 11,
+      "k": 576,
+      "m": 96,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 576 -H 16 -W 16 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 11,
+      "k": 864,
+      "m": 144,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 864 -H 16 -W 16 -k 144 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 11,
+      "k": 864,
+      "m": 144,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 864 -H 16 -W 16 -k 144 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 894,
+      "k": 48,
+      "m": 32,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 48 -H 32 -W 32 -k 32 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 566,
+      "k": 96,
+      "m": 64,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 96 -H 16 -W 16 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 18,
+      "k": 64,
+      "m": 256,
+      "n": 3136,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 64 -H 56 -W 56 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 14,
+      "k": 1024,
+      "m": 2048,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 1024 -H 13 -W 13 -k 2048 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 759,
+      "k": 128,
+      "m": 512,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 128 -H 28 -W 28 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1505,
+      "k": 256,
+      "m": 1024,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 256 -H 14 -W 14 -k 1024 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 21,
+      "k": 256,
+      "m": 512,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 256 -H 55 -W 55 -k 512 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 771,
+      "k": 512,
+      "m": 1024,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 27 -W 27 -k 1024 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 16,
+      "k": 512,
+      "m": 2048,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 7 -W 7 -k 2048 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 1,
+      "k": 512,
+      "m": 2048,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 512 -H 7 -W 7 -k 2048 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 910,
+      "k": 64,
+      "m": 256,
+      "n": 3136,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 64 -H 56 -W 56 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1506,
+      "k": 64,
+      "m": 256,
+      "n": 3136,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 64 -H 56 -W 56 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 17,
+      "k": 120,
+      "m": 40,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 120 -H 28 -W 28 -k 40 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 649,
+      "k": 16,
+      "m": 16,
+      "n": 12544,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 16 -H 112 -W 112 -k 16 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 231,
+      "k": 184,
+      "m": 80,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 184 -H 14 -W 14 -k 80 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 552,
+      "k": 200,
+      "m": 80,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 200 -H 14 -W 14 -k 80 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 554,
+      "k": 672,
+      "m": 112,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 672 -H 14 -W 14 -k 112 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 558,
+      "k": 72,
+      "m": 24,
+      "n": 3136,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 72 -H 56 -W 56 -k 24 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 442,
+      "k": 960,
+      "m": 160,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 960 -H 7 -W 7 -k 160 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 37,
+      "k": 1152,
+      "m": 256,
+      "n": 2704,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 128 -H 52 -W 52 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 3,
+      "k": 1152,
+      "m": 256,
+      "n": 2704,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 128 -H 52 -W 52 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 796,
+      "k": 2304,
+      "m": 512,
+      "n": 676,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 256 -H 26 -W 26 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 796,
+      "k": 2304,
+      "m": 512,
+      "n": 676,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 256 -H 26 -W 26 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 16,
+      "k": 288,
+      "m": 64,
+      "n": 43264,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 32 -H 208 -W 208 -k 64 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 739,
+      "k": 4608,
+      "m": 1024,
+      "n": 169,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 13 -W 13 -k 1024 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 799,
+      "k": 576,
+      "m": 128,
+      "n": 10816,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 64 -H 104 -W 104 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subi,addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,maxnumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1507,
+      "k": 144,
+      "m": 24,
+      "n": 3136,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 144 -H 56 -W 56 -k 24 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 858,
+      "k": 192,
+      "m": 32,
+      "n": 784,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 192 -H 28 -W 28 -k 32 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 453,
+      "k": 384,
+      "m": 64,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 384 -H 14 -W 14 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 554,
+      "k": 576,
+      "m": 96,
+      "n": 196,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 576 -H 14 -W 14 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 442,
+      "k": 960,
+      "m": 160,
+      "n": 49,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 960 -H 7 -W 7 -k 160 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 890,
+      "k": 144,
+      "m": 24,
+      "n": 16641,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 144 -H 129 -W 129 -k 24 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 757,
+      "k": 192,
+      "m": 32,
+      "n": 4225,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 192 -H 65 -W 65 -k 32 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 251,
+      "k": 384,
+      "m": 64,
+      "n": 4225,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 384 -H 65 -W 65 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 953,
+      "k": 576,
+      "m": 96,
+      "n": 4225,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 576 -H 65 -W 65 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 952,
+      "k": 960,
+      "m": 160,
+      "n": 4225,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 960 -H 65 -W 65 -k 160 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addi,sitofp,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1508,
       "k": 1,
       "m": 1,
       "n": 256,
@@ -69952,14 +70470,14 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I G0NC1 -O NGC01 -n 1 -c 256 -H 32 -W 32 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 256 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1502,
+      "config": 1509,
       "k": 1,
       "m": 1,
       "n": 4096,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I G0NC1 -O NGC01 -n 1 -c 256 -H 64 -W 64 -k 256 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 256 -outputFusions=sitofp,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1502,
+      "config": 1509,
       "k": 1,
       "m": 1,
       "n": 256,
@@ -69973,21 +70491,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I G0NC1 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 512 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1503,
+      "config": 1510,
       "k": 1,
       "m": 1,
       "n": 4,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I G0NC1 -O NGC01 -n 1 -c 512 -H 2 -W 2 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 512 -outputFusions=sitofp,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1504,
+      "config": 1511,
       "k": 1,
       "m": 1,
       "n": 16,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I G0NC1 -O NGC01 -n 1 -c 512 -H 4 -W 4 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 512 -outputFusions=sitofp,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1505,
+      "config": 1512,
       "k": 1,
       "m": 1,
       "n": 64,
@@ -70015,7 +70533,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 128 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1506,
+      "config": 1513,
       "k": 512,
       "m": 128,
       "n": 4,
@@ -70064,7 +70582,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 32 -W 32 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,tanh,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
     },
     {
-      "config": 1507,
+      "config": 1514,
       "k": 1792,
       "m": 64,
       "n": 1024,
@@ -70085,21 +70603,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 64 -W 64 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
     },
     {
-      "config": 1508,
+      "config": 1515,
       "k": 27,
       "m": 64,
       "n": 65536,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 3 -H 512 -W 512 -k 64 -y 3 -x 3 -p 1 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
     },
     {
-      "config": 1509,
+      "config": 1516,
       "k": 4608,
       "m": 512,
       "n": 256,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,tanh,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
     },
     {
-      "config": 1507,
+      "config": 1514,
       "k": 3584,
       "m": 64,
       "n": 256,
@@ -70113,21 +70631,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 64 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1510,
+      "config": 1517,
       "k": 448,
       "m": 512,
       "n": 256,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 16 -W 16 -k 512 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1510,
+      "config": 1517,
       "k": 448,
       "m": 512,
       "n": 256,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 16 -W 16 -k 512 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false"
     },
     {
-      "config": 1511,
+      "config": 1518,
       "k": 448,
       "m": 512,
       "n": 256,
@@ -70274,7 +70792,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f NG01C -I 01NGC -O NGC01 -n 1 -c 64 -H 127 -W 127 -k 128 -y 1 -x 1 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,uitofp,subf,mulf,addf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
     },
     {
-      "config": 1512,
+      "config": 1519,
       "k": 512,
       "m": 128,
       "n": 1,
@@ -70302,7 +70820,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 1024 -H 17 -W 17 -k 128 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1513,
+      "config": 1520,
       "k": 1024,
       "m": 128,
       "n": 289,
@@ -70393,14 +70911,14 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 160 -H 73 -W 73 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1514,
+      "config": 1521,
       "k": 384,
       "m": 192,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 384 -H 35 -W 35 -k 192 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1515,
+      "config": 1522,
       "k": 384,
       "m": 192,
       "n": 1225,
@@ -70421,14 +70939,14 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 384 -H 35 -W 35 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1516,
+      "config": 1523,
       "k": 384,
       "m": 96,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 384 -H 35 -W 35 -k 96 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1517,
+      "config": 1524,
       "k": 384,
       "m": 96,
       "n": 1225,
@@ -70442,21 +70960,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 17 -W 17 -k 192 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1518,
+      "config": 1525,
       "k": 1728,
       "m": 192,
       "n": 64,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 17 -W 17 -k 192 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1519,
+      "config": 1526,
       "k": 1344,
       "m": 192,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 17 -W 17 -k 192 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1520,
+      "config": 1527,
       "k": 1344,
       "m": 192,
       "n": 289,
@@ -70470,7 +70988,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 17 -W 17 -k 224 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1521,
+      "config": 1528,
       "k": 1344,
       "m": 224,
       "n": 289,
@@ -70484,35 +71002,35 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 35 -W 35 -k 224 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1522,
+      "config": 1529,
       "k": 1728,
       "m": 224,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 35 -W 35 -k 224 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1523,
+      "config": 1530,
       "k": 1728,
       "m": 192,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 71 -W 71 -k 192 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1524,
+      "config": 1531,
       "k": 1728,
       "m": 192,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 192 -H 71 -W 71 -k 192 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1519,
+      "config": 1526,
       "k": 1568,
       "m": 224,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 224 -H 17 -W 17 -k 224 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1525,
+      "config": 1532,
       "k": 1568,
       "m": 224,
       "n": 289,
@@ -70526,21 +71044,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 224 -H 17 -W 17 -k 256 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1526,
+      "config": 1533,
       "k": 1568,
       "m": 256,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 224 -H 17 -W 17 -k 256 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1519,
+      "config": 1526,
       "k": 1568,
       "m": 256,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 224 -H 17 -W 17 -k 256 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1525,
+      "config": 1532,
       "k": 1568,
       "m": 256,
       "n": 289,
@@ -70568,21 +71086,21 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 17 -W 17 -k 256 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1526,
+      "config": 1533,
       "k": 1792,
       "m": 256,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 17 -W 17 -k 256 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1527,
+      "config": 1534,
       "k": 1792,
       "m": 320,
       "n": 289,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 17 -W 17 -k 320 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1522,
+      "config": 1529,
       "k": 1792,
       "m": 320,
       "n": 289,
@@ -70603,7 +71121,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 3 -H 299 -W 299 -k 32 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1528,
+      "config": 1535,
       "k": 288,
       "m": 64,
       "n": 21609,
@@ -70638,7 +71156,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 320 -H 17 -W 17 -k 320 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1529,
+      "config": 1536,
       "k": 2880,
       "m": 320,
       "n": 64,
@@ -70666,14 +71184,14 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 384 -H 8 -W 8 -k 256 -y 1 -x 3 -p 0 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1530,
+      "config": 1537,
       "k": 1152,
       "m": 256,
       "n": 64,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 384 -H 8 -W 8 -k 256 -y 1 -x 3 -p 0 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1531,
+      "config": 1538,
       "k": 1152,
       "m": 256,
       "n": 64,
@@ -70687,7 +71205,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 384 -H 8 -W 8 -k 256 -y 3 -x 1 -p 1 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1531,
+      "config": 1538,
       "k": 1152,
       "m": 448,
       "n": 64,
@@ -70708,7 +71226,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 448 -H 8 -W 8 -k 512 -y 1 -x 3 -p 0 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1532,
+      "config": 1539,
       "k": 1344,
       "m": 512,
       "n": 64,
@@ -70722,7 +71240,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 8 -W 8 -k 256 -y 1 -x 3 -p 0 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1533,
+      "config": 1540,
       "k": 1536,
       "m": 256,
       "n": 64,
@@ -70743,7 +71261,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 8 -W 8 -k 256 -y 3 -x 1 -p 1 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1534,
+      "config": 1541,
       "k": 576,
       "m": 96,
       "n": 5329,
@@ -70757,28 +71275,28 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 147 -W 147 -k 96 -y 3 -x 3 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1535,
+      "config": 1542,
       "k": 576,
       "m": 96,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 35 -W 35 -k 96 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1536,
+      "config": 1543,
       "k": 576,
       "m": 96,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 35 -W 35 -k 96 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1514,
+      "config": 1521,
       "k": 448,
       "m": 64,
       "n": 5329,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 73 -W 73 -k 64 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1537,
+      "config": 1544,
       "k": 448,
       "m": 64,
       "n": 5329,
@@ -70799,7 +71317,7 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 73 -W 73 -k 64 -y 7 -x 1 -p 3 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1534,
+      "config": 1541,
       "k": 576,
       "m": 96,
       "n": 5041,
@@ -70813,14 +71331,14 @@
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 73 -W 73 -k 96 -y 3 -x 3 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -supportsSplitK true"
     },
     {
-      "config": 1516,
+      "config": 1523,
       "k": 864,
       "m": 96,
       "n": 1225,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 96 -H 35 -W 35 -k 96 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=extui,subi,trunci -outputFusions=subi,subi,addi,sitofp,mulf,addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1538,
+      "config": 1545,
       "k": 864,
       "m": 96,
       "n": 1225,
@@ -70904,7 +71422,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f G0N1C -I G0NC1 -O NGC01 -n 1 -c 672 -H 32 -W 32 -k 672 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 672 -outputFusions=addf,mulf,addf,maximumf,minimumf,mulf -supportsSplitK false"
     },
     {
-      "config": 1539,
+      "config": 1546,
       "k": 25,
       "m": 1,
       "n": 1024,
@@ -70925,7 +71443,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f G0N1C -I G0NC1 -O NGC01 -n 1 -c 72 -H 128 -W 128 -k 72 -y 5 -x 5 -p 2 -q 2 -u 2 -v 2 -l 1 -j 1 -g 72 -outputFusions=addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1540,
+      "config": 1547,
       "k": 25,
       "m": 1,
       "n": 1024,
@@ -70939,14 +71457,14 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 112 -H 32 -W 32 -k 672 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,addf,maximumf,minimumf,mulf -supportsSplitK false"
     },
     {
-      "config": 1541,
+      "config": 1548,
       "k": 16,
       "m": 16,
       "n": 65536,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 16 -H 256 -W 256 -k 16 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true"
     },
     {
-      "config": 1542,
+      "config": 1549,
       "k": 16,
       "m": 64,
       "n": 65536,
@@ -70960,7 +71478,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 16 -H 512 -W 512 -k 16 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1543,
+      "config": 1550,
       "k": 16,
       "m": 4,
       "n": 262144,
@@ -71016,7 +71534,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 240 -H 32 -W 32 -k 80 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
     },
     {
-      "config": 1544,
+      "config": 1551,
       "k": 40,
       "m": 120,
       "n": 4096,
@@ -71058,7 +71576,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 80 -H 32 -W 32 -k 200 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,addf,maximumf,minimumf,mulf -supportsSplitK false"
     },
     {
-      "config": 1545,
+      "config": 1552,
       "k": 80,
       "m": 480,
       "n": 1024,
@@ -71072,7 +71590,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 960 -H 32 -W 32 -k 128 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf,mulf -supportsSplitK false"
     },
     {
-      "config": 1546,
+      "config": 1553,
       "k": 963,
       "m": 40,
       "n": 16384,
@@ -71128,14 +71646,14 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 35 -H 512 -W 512 -k 16 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1547,
+      "config": 1554,
       "k": 360,
       "m": 20,
       "n": 16384,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 40 -H 128 -W 128 -k 20 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,tanh,mulf -supportsSplitK false"
     },
     {
-      "config": 1546,
+      "config": 1553,
       "k": 360,
       "m": 40,
       "n": 16384,
@@ -71149,7 +71667,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 59 -H 256 -W 256 -k 32 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1548,
+      "config": 1555,
       "k": 720,
       "m": 40,
       "n": 4096,
@@ -71170,7 +71688,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NC0G1 -I NGC01 -O NGC01 -n 1 -c 3 -H 512 -W 512 -k 16 -y 3 -x 3 -p 1 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -inputFusions=divf,subf,mulf -outputFusions=addf,mulf,addf,maximumf,minimumf,mulf -supportsSplitK false"
     },
     {
-      "config": 1549,
+      "config": 1556,
       "k": 120,
       "m": 480,
       "n": 1,
@@ -71184,7 +71702,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I N01GC -O N01GC -n 1 -c 168 -H 1 -W 1 -k 672 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,addf,maximumf,minimumf -supportsSplitK false"
     },
     {
-      "config": 1550,
+      "config": 1557,
       "k": 24,
       "m": 72,
       "n": 1,
@@ -71226,14 +71744,14 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I N01GC -O N01GC -n 1 -c 960 -H 1 -W 1 -k 128 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=subf,exp,addf,divf -supportsSplitK false"
     },
     {
-      "config": 1551,
+      "config": 1558,
       "k": 960,
       "m": 240,
       "n": 1,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I N01GC -O N01GC -n 1 -c 960 -H 1 -W 1 -k 240 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,maximumf -supportsSplitK false"
     },
     {
-      "config": 1552,
+      "config": 1559,
       "k": 120,
       "m": 40,
       "n": 4096,
@@ -71254,14 +71772,14 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 672 -H 32 -W 32 -k 112 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf -outputFusions=addf,addf -supportsSplitK true"
     },
     {
-      "config": 1553,
+      "config": 1560,
       "k": 672,
       "m": 160,
       "n": 1024,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 672 -H 32 -W 32 -k 160 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf -outputFusions=addf -supportsSplitK true"
     },
     {
-      "config": 1554,
+      "config": 1561,
       "k": 72,
       "m": 40,
       "n": 4096,
@@ -71289,7 +71807,7 @@
       "problem": "gfx1201\t32\t1\tconv -F 1 -f G0N1C -I G0NC1 -O NGC01 -n 1 -c 256 -H 290 -W 338 -k 256 -y 4 -x 4 -p 0 -q 0 -u 2 -v 2 -l 1 -j 1 -g 256 -outputFusions=addf,mulf,maxnumf -supportsSplitK false"
     },
     {
-      "config": 1555,
+      "config": 1562,
       "k": 16,
       "m": 1,
       "n": 6048,
@@ -71702,14 +72220,14 @@
       "problem": "gfx1201\t32\t1\t-t f16 -out_datatype f16 -transA true -transB false -transO false -g 1 -m 58880 -n 640 -k 640 -inputFusions=truncf -outputFusions=addf -supportsSplitK true"
     },
     {
-      "config": 1556,
+      "config": 1563,
       "k": 64,
       "m": 3680,
       "n": 77,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 160 -seq_len_q 3680 -seq_len_k 77 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1557,
+      "config": 1564,
       "k": 64,
       "m": 260,
       "n": 77,
@@ -71723,14 +72241,14 @@
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 320 -seq_len_q 960 -seq_len_k 77 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -inputFusions=mulf -supportsSplitK false"
     },
     {
-      "config": 1558,
+      "config": 1565,
       "k": 64,
       "m": 14400,
       "n": 77,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK false -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 80 -seq_len_q 14400 -seq_len_k 77 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1559,
+      "config": 1566,
       "k": 64,
       "m": 16,
       "n": 16,
@@ -71744,42 +72262,42 @@
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 160 -seq_len_q 3680 -seq_len_k 3680 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1559,
+      "config": 1566,
       "k": 64,
       "m": 16,
       "n": 16,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 19200 -seq_len_q 16 -seq_len_k 16 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1560,
+      "config": 1567,
       "k": 64,
       "m": 260,
       "n": 260,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 320 -seq_len_q 260 -seq_len_k 260 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1556,
+      "config": 1563,
       "k": 64,
       "m": 960,
       "n": 960,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 320 -seq_len_q 960 -seq_len_k 960 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1559,
+      "config": 1566,
       "k": 64,
       "m": 16,
       "n": 16,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 36800 -seq_len_q 16 -seq_len_k 16 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1557,
+      "config": 1564,
       "k": 64,
       "m": 16,
       "n": 16,
       "problem": "gfx1201\t32\t1\t-t f16 -transQ false -transK true -transV false -transO false -causal false -return_lse false -split_kv 1 -num_heads_q 1 -num_heads_kv 1 -g 5200 -seq_len_q 16 -seq_len_k 16 -head_dim_qk 64 -head_dim_v 64 -with-attn-scale false -with-attn-bias false -transBias false -supportsSplitK false"
     },
     {
-      "config": 1561,
+      "config": 1568,
       "k": 64,
       "m": 16,
       "n": 16,
@@ -71940,7 +72458,7 @@
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f GN01C -I NGC01 -O NGC01 -n 260 -c 1280 -H 1 -W 16 -k 1280 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1562,
+      "config": 1569,
       "k": 640,
       "m": 640,
       "n": 58880,
@@ -71961,7 +72479,7 @@
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f GN01C -I NGC01 -O NGC01 -n 960 -c 1280 -H 1 -W 16 -k 1280 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1563,
+      "config": 1570,
       "k": 11520,
       "m": 1280,
       "n": 4160,
@@ -71996,7 +72514,7 @@
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 16 -c 320 -H 90 -W 160 -k 320 -y 3 -x 3 -p 2 -q 1 -u 2 -v 2 -l 1 -j 1 -g 1 -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1564,
+      "config": 1571,
       "k": 36,
       "m": 320,
       "n": 230400,
@@ -72031,25 +72549,95 @@
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f NCG012 -I N012GC -O N012GC -n 1 -c 320 -H 16 -W 90 -k 320 -y 3 -x 1 -p 1 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf,addf,subf,exp,addf,divf,mulf,truncf -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1563,
+      "config": 1570,
       "k": 320,
       "m": 320,
       "n": 230400,
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f NG01C -I NGC01 -O NGC01 -n 14400 -c 320 -H 1 -W 16 -k 320 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf,addf,truncf -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1565,
+      "config": 1572,
       "k": 320,
       "m": 512,
       "n": 230400,
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f NG01C -I NGC01 -O NGC01 -n 14400 -c 320 -H 1 -W 16 -k 512 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf,addf,truncf -outputFusions=addf,extf -supportsSplitK true"
     },
     {
-      "config": 1563,
+      "config": 1570,
       "k": 640,
       "m": 640,
       "n": 58880,
       "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f NG01C -I NGC01 -O NGC01 -n 3680 -c 640 -H 1 -W 16 -k 640 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=mulf,addf,truncf -outputFusions=addf,extf -supportsSplitK true"
+    },
+    {
+      "config": 11,
+      "k": 512,
+      "m": 128,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GN01C -I NGC01 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 128 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 573,
+      "k": 1152,
+      "m": 128,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 128 -H 16 -W 16 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 550,
+      "k": 2304,
+      "m": 256,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 256 -H 32 -W 32 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,tanh,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1516,
+      "k": 4608,
+      "m": 512,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,tanh,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,subf,uitofp,subf,mulf,mulf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 1517,
+      "k": 448,
+      "m": 512,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 16 -W 16 -k 512 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 1517,
+      "k": 448,
+      "m": 512,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 16 -W 16 -k 512 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 736,
+      "k": 448,
+      "m": 256,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 64 -H 32 -W 32 -k 256 -y 1 -x 7 -p 0 -q 3 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 2,
+      "k": 1152,
+      "m": 128,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 128 -H 64 -W 64 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,uitofp,mulf,sitofp,addf,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,mulf,maximumf,mulf,roundeven,maxnumf,fptosi,cmpf,select,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 739,
+      "k": 2304,
+      "m": 256,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 256 -H 32 -W 32 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false -outputOrder=1,3,2"
+    },
+    {
+      "config": 739,
+      "k": 4608,
+      "m": 512,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
     }
   ],
   "rocm_version": 0,
