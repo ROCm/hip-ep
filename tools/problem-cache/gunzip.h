@@ -5,8 +5,8 @@
 
 // Unpacks one gzip member (RFC 1952, RFC 1951). The shipped problem-cache
 // tables are embedded gzipped: they are repetitive text and shrink about
-// twelvefold. The build has no zlib (LLVM is configured without it), and one
-// small read per process does not need a fast one.
+// twelvefold. hipgpu.dll uses no zlib on Windows, and one small read per
+// process is not worth a new dependency.
 
 #pragma once
 
