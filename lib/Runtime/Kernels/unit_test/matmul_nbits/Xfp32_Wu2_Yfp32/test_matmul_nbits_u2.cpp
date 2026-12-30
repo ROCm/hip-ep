@@ -668,7 +668,8 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
   if (c.zero && c.packed) {
     HIP_CHECK(hipMalloc(&dZPacked, d.zerosPacked.size()));
     HIP_CHECK(hipMemcpy(dZPacked, d.zerosPacked.data(), d.zerosPacked.size(), hipMemcpyHostToDevice));
-    hip_matmul_nbits_unpack_zp_u8_2bit(nullptr, dZPacked, dZ, c.N, (c.K + c.gs - 1) / c.gs);
+    HIP_CHECK(static_cast<hipError_t>(
+        hip_matmul_nbits_unpack_zp_u8_2bit(nullptr, dZPacked, dZ, c.N, (c.K + c.gs - 1) / c.gs)));
     HIP_CHECK(hipDeviceSynchronize());
     std::vector<uint8_t> unpacked(d.zeros.size());
     HIP_CHECK(hipMemcpy(unpacked.data(), dZ, unpacked.size(), hipMemcpyDeviceToHost));

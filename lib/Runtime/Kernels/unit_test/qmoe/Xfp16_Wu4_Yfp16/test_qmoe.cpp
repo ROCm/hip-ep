@@ -649,11 +649,11 @@ const void *unpackForTest(ZpUnpackCache &cache, void *stream,
   void *dst = nullptr;
   if (hipMalloc(&dst, bytes) != hipSuccess)
     return nullptr;
-  if (two_bit)
-    hip_matmul_nbits_unpack_zp_u8_2bit(stream, packed, dst, n, groups);
-  else
-    hip_matmul_nbits_unpack_zp_u8(stream, packed, dst, n, groups);
-  if (hipGetLastError() != hipSuccess) {
+  const int rc =
+      two_bit
+          ? hip_matmul_nbits_unpack_zp_u8_2bit(stream, packed, dst, n, groups)
+          : hip_matmul_nbits_unpack_zp_u8(stream, packed, dst, n, groups);
+  if (rc != 0) {
     HIP_CHECK(hipFree(dst));
     return nullptr;
   }

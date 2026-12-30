@@ -10731,48 +10731,56 @@ static dim3 unpackZpGrid(int N, int cols)
 // unpack/convert kernels run at most once per (zero_points pointer) over
 // the lifetime of a RuntimeState — instead of once per matmul_nbits call,
 // which on 8B asym decode is ~225 redundant launches per Compute().
-extern "C" void hip_matmul_nbits_unpack_zp_u8(
+extern "C" int hip_matmul_nbits_unpack_zp_u8(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k + 1) / 2;
+    (void)hipGetLastError();
     hipLaunchKernelGGL(unpack_zp_nibbles_to_u8_kernel,
                        unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
+    return static_cast<int>(hipGetLastError());
 }
 
-extern "C" void hip_matmul_nbits_unpack_zp_u8_2bit(
+extern "C" int hip_matmul_nbits_unpack_zp_u8_2bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k + 3) / 4;
+    (void)hipGetLastError();
     hipLaunchKernelGGL(unpack_zp_2bit_to_u8_kernel,
                        unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
+    return static_cast<int>(hipGetLastError());
 }
 
-extern "C" void hip_matmul_nbits_unpack_zp_u8_3bit(
+extern "C" int hip_matmul_nbits_unpack_zp_u8_3bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k)
 {
     int packed_cols = (groups_k * 3 + 7) / 8;
+    (void)hipGetLastError();
     hipLaunchKernelGGL(unpack_zp_3bit_to_u8_kernel,
                        unpackZpGrid(N, groups_k), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const uint8_t*>(zp_packed),
                        static_cast<uint8_t*>(dst_u8),
                        N, groups_k, packed_cols);
+    return static_cast<int>(hipGetLastError());
 }
 
-extern "C" void hip_matmul_nbits_convert_zp_fp16(
+extern "C" int hip_matmul_nbits_convert_zp_fp16(
     void* stream, const void* zp_packed, void* dst_fp16, int N, int groups_k)
 {
     int packed_cols = (groups_k + 1) / 2;
+    (void)hipGetLastError();
     hipLaunchKernelGGL(unpack_zp_u8_to_fp16_kernel,
                        unpackZpGrid(N, packed_cols), dim3(kUnpackZpThreads), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned char*>(zp_packed),
                        static_cast<_Float16*>(dst_fp16),
                        N, groups_k, packed_cols);
+    return static_cast<int>(hipGetLastError());
 }
 
 // Full-weight int4 -> fp16 dequantization into a row-major [N, K] buffer, used

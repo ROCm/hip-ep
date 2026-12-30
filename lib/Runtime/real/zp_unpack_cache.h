@@ -45,7 +45,7 @@ struct ZpUnpackCache {
 
 // Returns the cached uint8 zero_points buffer for `zp_packed`, allocating +
 // unpacking on miss. Returns nullptr when `state`'s device budget refuses the
-// buffer or hipMalloc fails.
+// buffer, or hipMalloc or the launch fails.
 const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
                                    void *stream, const void *zp_packed, int N,
                                    int groups_k);

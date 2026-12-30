@@ -571,18 +571,18 @@ static int hipdnn_ep_qmoe_run(
     if (unpack_slot_zp) {
       if (fc1_zero_points) {
         void *dst = scratch_base + off_fc1_zp_u8;
-        hip_matmul_nbits_unpack_zp_u8(
+        HIP_CHECK(hip_matmul_nbits_unpack_zp_u8(
             stream, fc1_zero_points, dst,
             static_cast<int>(num_experts * fusion_inter),
-            static_cast<int>(k_blocks_fc1));
+            static_cast<int>(k_blocks_fc1)));
         fc1_pre_zp_u8 = dst;
       }
       if (fc2_zero_points) {
         void *dst = scratch_base + off_fc2_zp_u8;
-        hip_matmul_nbits_unpack_zp_u8(
+        HIP_CHECK(hip_matmul_nbits_unpack_zp_u8(
             stream, fc2_zero_points, dst,
             static_cast<int>(num_experts * hidden_size),
-            static_cast<int>(k_blocks_fc2));
+            static_cast<int>(k_blocks_fc2)));
         fc2_pre_zp_u8 = dst;
       }
     } else if (!grouped && expert_weight_bits == 4 &&

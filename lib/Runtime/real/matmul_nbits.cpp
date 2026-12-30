@@ -78,6 +78,14 @@ void free_cache_entry(const std::pair<void *, size_t> &entry) {
   hipdnn_ep_state_release_device_bytes(entry.second);
 }
 
+const void *discard_unwritten(void *dst, size_t bytes, const char *what,
+                              int error) {
+  fprintf(stderr, "matmul_nbits: launch for %s failed: %s\n", what,
+          hipGetErrorString(static_cast<hipError_t>(error)));
+  free_cache_entry({dst, bytes});
+  return nullptr;
+}
+
 } // namespace
 
 namespace hipdnn_ep_real {
@@ -103,7 +111,7 @@ ZpUnpackCache *get_or_create_zp_cache(RuntimeState *state) {
 
 // Returns the cached u8 buffer for `zp_packed`, or unpacks into a freshly
 // allocated buffer on miss. Returns nullptr when the device budget refuses the
-// buffer or hipMalloc fails.
+// buffer, or hipMalloc or the launch fails.
 const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
                                    void *stream, const void *zp_packed, int N,
                                    int groups_k) {
@@ -120,7 +128,10 @@ const void *lookup_or_unpack_zp_u8(ZpUnpackCache &cache, RuntimeState *state,
   if (!dst) {
     return nullptr;
   }
-  hip_matmul_nbits_unpack_zp_u8(stream, zp_packed, dst, N, groups_k);
+  if (const int rc =
+          hip_matmul_nbits_unpack_zp_u8(stream, zp_packed, dst, N, groups_k)) {
+    return discard_unwritten(dst, need, "zp_u8 cache", rc);
+  }
 
   if (it != cache.u8.end()) {
     // Replace the undersized entry. Free the stale buffer.
@@ -151,7 +162,10 @@ const void *lookup_or_unpack_zp_u8_2bit(ZpUnpackCache &cache,
   if (!dst) {
     return nullptr;
   }
-  hip_matmul_nbits_unpack_zp_u8_2bit(stream, zp_packed, dst, N, groups_k);
+  if (const int rc = hip_matmul_nbits_unpack_zp_u8_2bit(stream, zp_packed, dst,
+                                                        N, groups_k)) {
+    return discard_unwritten(dst, need, "zp_u8 (2-bit) cache", rc);
+  }
 
   if (it != cache.u8.end()) {
     free_cache_entry(it->second);
@@ -181,7 +195,10 @@ const void *lookup_or_unpack_zp_u8_3bit(ZpUnpackCache &cache,
   if (!dst) {
     return nullptr;
   }
-  hip_matmul_nbits_unpack_zp_u8_3bit(stream, zp_packed, dst, N, groups_k);
+  if (const int rc = hip_matmul_nbits_unpack_zp_u8_3bit(stream, zp_packed, dst,
+                                                        N, groups_k)) {
+    return discard_unwritten(dst, need, "zp_u8 (3-bit) cache", rc);
+  }
 
   if (it != cache.u8.end()) {
     free_cache_entry(it->second);
@@ -207,7 +224,10 @@ const void *lookup_or_convert_zp_fp16(ZpUnpackCache &cache, RuntimeState *state,
   if (!dst) {
     return nullptr;
   }
-  hip_matmul_nbits_convert_zp_fp16(stream, zp_packed, dst, N, groups_k);
+  if (const int rc = hip_matmul_nbits_convert_zp_fp16(stream, zp_packed, dst, N,
+                                                      groups_k)) {
+    return discard_unwritten(dst, need, "zp_fp16 cache", rc);
+  }
 
   if (it != cache.fp16.end()) {
     free_cache_entry(it->second);
