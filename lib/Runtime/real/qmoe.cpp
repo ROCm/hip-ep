@@ -479,8 +479,10 @@ static int hipdnn_ep_qmoe_run(
     void *s_in =
         input_quantized ? const_cast<void *>(input_scale) : d_a_scale_in;
     // dp4a serves the whole burst in one set of launches (T*k slots in
-    // flight instead of k), which keeps more of the GPU busy per launch.
-    if (dp4a_ok && hipdnn_ep_qmoe_burst_enabled()) {
+    // flight instead of k), which keeps more of the GPU busy per launch. One
+    // token has no expert to share, and the per-token call below also spares it
+    // the two activation-quantization launches.
+    if (dp4a_ok && num_tokens > 1 && hipdnn_ep_qmoe_burst_enabled()) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_burst");
       HIP_CHECK(hip_qmoe_decode_fused_dp4a_experts(
           stream, input, d_expert_indices, d_expert_weights, fc1_weights,
@@ -503,10 +505,16 @@ static int hipdnn_ep_qmoe_run(
       const void *wts_t =
           static_cast<const char *>(d_expert_weights) + t * k * elem_size;
       if (dp4a_ok) {
+        // The producer's copy holds a row per token; the scratch holds one row
+        // that every token requantizes.
+        const int64_t q_row = input_quantized ? t : 0;
+        void *q_in_t = static_cast<char *>(q_in) + q_row * hidden_size;
+        void *s_in_t = static_cast<char *>(s_in) +
+                       q_row * (hidden_size / 32) * sizeof(float);
         HIP_CHECK(hip_qmoe_decode_fused_dp4a(
             stream, in_t, idx_t, wts_t, fc1_weights, fc1_scales,
             fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
-            fc2_bias, d_fc2_buf, d_act_buf, out_t, q_in, s_in, d_a_qb_mid,
+            fc2_bias, d_fc2_buf, d_act_buf, out_t, q_in_t, s_in_t, d_a_qb_mid,
             d_a_scale_mid, d_mid_counters, input_quantized, hidden_size,
             inter_size, k, block_size, activation_alpha, activation_beta,
             swiglu_limit, elem_size, 1));

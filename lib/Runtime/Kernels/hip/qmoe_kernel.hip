@@ -3935,7 +3935,17 @@ static int qmoe_decode_fused_dp4a_impl(
   const QmoeCfg c1 = (single || experts)
                          ? QmoeCfg{128, 4}
                          : qmoe_tune_pick(g_qmoe_fc1_dp4a_state, key1, &s1);
-  const auto fc1_rows = !single || !g32 ? nullptr
+  // The row- and slot-major kernels load weights, scales and activations as
+  // vectors of up to 16 bytes. Their row strides keep an aligned base aligned;
+  // any other base takes the kernels above, which load scales and activations
+  // one element or word at a time.
+  auto aligned16 = [](auto... p) {
+    return ((reinterpret_cast<uintptr_t>(p) | ...) & 15) == 0;
+  };
+  const auto fc1_rows = !single || !g32 ||
+                                !aligned16(fc1_weights, fc1_scales, a_qb_in,
+                                           a_scale_in)
+                            ? nullptr
                         : n_blk_in == 64  ? &launch_qmoe_fc1_dp4a_rows<128, 4>
                         : n_blk_in == 128 ? &launch_qmoe_fc1_dp4a_rows<128, 8>
                                           : nullptr;
@@ -4022,10 +4032,13 @@ static int qmoe_decode_fused_dp4a_impl(
     // each lane covers its share of a row in one run. A K walk of at most 16
     // units leaves half of a 32-lane segment idle, so 16-lane segments take
     // one slot each.
+    const bool fc2_slots =
+        single && g32 &&
+        aligned16(fc2_weights, fc2_scales, a_qb_mid, a_scale_mid);
     const auto fc2 =
-        single && g32 && n_blk_mid == 16
+        fc2_slots && n_blk_mid == 16
             ? &launch_qmoe_fc2_reduce_dp4a_slots<64, 2, 8>
-        : single && g32 && n_blk_mid == 32
+        : fc2_slots && n_blk_mid == 32
             ? &launch_qmoe_fc2_reduce_dp4a_slots<64, 4, 8>
         : single && k % 8 == 0 && inter_size <= 512
             ? &launch_qmoe_fc2_reduce_dp4a<128, 2, 16>
