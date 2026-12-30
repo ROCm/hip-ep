@@ -5,6 +5,7 @@
 #include "qmoe_expert_cache.h"
 #include "qmoe_class_lru.h"
 #include "qmoe_lcnu.h"
+#include "qmoe_prefetch.h"
 
 #include "../hipdnn_ep_runtime.h"
 #include "../residency_budget.h"
@@ -48,6 +49,8 @@ constexpr size_t kRingChunkBytes = 8u << 20;
 // for its duration (440 ms for 434 MiB on ROCm 7, against under 1 ms per
 // 32 MiB piece), and a copy may not span two registrations.
 constexpr size_t kPinPiece = 32u << 20;
+constexpr int64_t kDefaultPredictK = 8;
+constexpr size_t kPrefetchEvents = 64;
 
 size_t alignUp(size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
@@ -106,6 +109,38 @@ int64_t optionBytes(RuntimeState *state, const char *name) {
     return 0;
   }
   return static_cast<int64_t>(mib) << 20;
+}
+
+// An integrated GPU copies experts within the memory its kernels are bound
+// by, and prefetching there is unmeasured, so it guesses only when asked to.
+int64_t defaultPredictK() {
+  int device = 0;
+  int integrated = 0;
+  if (hipGetDevice(&device) == hipSuccess &&
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                            device) == hipSuccess &&
+      integrated) {
+    return 0;
+  }
+  return kDefaultPredictK;
+}
+
+// Experts per token guessed for the next node, at most the routing kernel's
+// top-k limit. The provider option qmoe_expert_prefetch_k sets it and 0 turns
+// guessing off.
+int64_t predictK(RuntimeState *state) {
+  const char *name = "qmoe_expert_prefetch_k";
+  const char *v = hipdnn_ep_runtime_get_provider_option(state, name);
+  if (!v || !v[0]) {
+    return defaultPredictK();
+  }
+  char *end = nullptr;
+  const unsigned long long n = strtoull(v, &end, 10);
+  if (end == v || *end != '\0' || n > kQMoEMaxPredictK) {
+    fprintf(stderr, "[QMoE offload] ignoring malformed %s='%s'\n", name, v);
+    return defaultPredictK();
+  }
+  return static_cast<int64_t>(n);
 }
 
 // 0 when unknown.
@@ -271,6 +306,8 @@ struct Pool {
   char *seg[kSegments] = {};
   std::vector<int64_t> owner; // slot -> node * num_experts + expert, or -1
   std::vector<int32_t> free_slots;
+  std::vector<uint64_t> pf_seq;   // last prefetch copy into the slot, 0 if none
+  std::vector<uint8_t> pf_unused; // prefetched, and not routed to since
   // Non-zero while the pool is freed by reclaim: the slot count its rebuild
   // tries first.
   int64_t rebuild_slots = 0;
@@ -355,6 +392,29 @@ struct Cache {
   // Set when a failed call's uploads could not be drained. They may still
   // write slots it released, so every later call fails.
   bool upload_failed = false;
+
+  // Guessed experts per token of the next node (0: no guessing) and the
+  // guesses of the last prepare for node predict_node, made by a call of
+  // predict_rows rows routed to predict_route_k experts each. The cache copies
+  // those it lacks on copy_stream after the call's kernels, one expert at a
+  // time, each followed by an event: copy number q records pf_events[q %
+  // kPrefetchEvents] and marks its slot's Pool::pf_seq with q. A prepare makes
+  // the state stream wait only for the last copy into a slot it reads or
+  // overwrites; the state stream already waits for copies up to pf_waited.
+  int64_t predict_k = 0;
+  int64_t predict_node = -1;
+  int64_t predict_rows = 0;
+  int64_t predict_route_k = 0;
+  std::vector<int32_t> predicted;
+  std::optional<hipdnn_ep::QMoEPrefetchPlanner> planner;
+  std::vector<hipdnn_ep::QMoEPrefetchPlanner::Copy> pf_copies;
+  std::vector<int32_t> pf_busy;
+  std::array<hipEvent_t, kPrefetchEvents> pf_events{};
+  uint64_t pf_last = 0;
+  uint64_t pf_waited = 0;
+  // Gates the guesses of single-row calls. A call would miss on its misses
+  // and on its first routes to prefetched experts.
+  hipdnn_ep::QMoEGuessGate decode_gate;
 };
 
 size_t pieceCount(size_t bytes) { return (bytes + kPinPiece - 1) / kPinPiece; }
@@ -398,6 +458,14 @@ void destroyRing(Cache *c) {
     }
     chunk = {};
   }
+  for (hipEvent_t &event : c->pf_events) {
+    if (event) {
+      (void)hipEventDestroy(event);
+      event = nullptr;
+    }
+  }
+  // The copy stream has drained, so no slot needs a wait.
+  c->pf_waited = c->pf_last;
   if (c->copy_stream) {
     (void)hipStreamDestroy(c->copy_stream);
     c->copy_stream = nullptr;
@@ -476,6 +544,8 @@ bool allocPool(Cache *c, Pool &pool, int64_t slots,
     cursor += alignUp(static_cast<size_t>(slots * c->seg_bytes[j]));
   }
   pool.owner.assign(slots, -1);
+  pool.pf_seq.assign(slots, 0);
+  pool.pf_unused.assign(slots, 0);
   pool.free_slots.clear();
   pool.free_slots.reserve(slots);
   for (int32_t s = static_cast<int32_t>(slots) - 1; s >= 0; --s) {
@@ -548,6 +618,8 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   pool.slots = 0;
   std::fill(std::begin(pool.seg), std::end(pool.seg), nullptr);
   pool.owner.clear();
+  pool.pf_seq.clear();
+  pool.pf_unused.clear();
   pool.free_slots.clear();
   if (c->class_lru) {
     c->class_lru->discardPool(victim);
@@ -876,6 +948,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
   if (!c->resident) {
     c->key_slot.assign(all, -1);
     c->eviction.emplace(num_nodes, num_experts, kQMoEMaxPoolSlots);
+    c->planner.emplace(num_experts);
     c->demand.reserve(num_experts);
     c->demanded.resize(num_experts);
     c->victims.reserve(num_experts);
@@ -932,6 +1005,7 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
       if (!started) {
         fprintf(stderr, "[QMoE offload] pinned copy not started\n");
       }
+      c->predict_k = started ? predictK(state) : 0;
     }
     // Unconditional: decode through the slot cache is much slower than with
     // resident experts, and nothing else tells the user which one ran.
@@ -1120,6 +1194,45 @@ int uploadPiece(RuntimeState *state, Cache *c, int64_t node, Pool &pool, int j,
   return 0;
 }
 
+// Queues the copies of the misses' rows, already in the pinned copy `host`,
+// to their slots on `stream`.
+int copyMisses(Cache *c, const uint8_t *host, Pool &pool, hipStream_t stream) {
+  const auto &misses = c->misses;
+  const size_t nm = misses.size();
+  for (size_t m = 0; m < nm;) {
+    size_t run = 1;
+    while (m + run < nm &&
+           misses[m + run].first ==
+               misses[m].first + static_cast<int32_t>(run) &&
+           misses[m + run].second ==
+               misses[m].second + static_cast<int32_t>(run)) {
+      ++run;
+    }
+    for (int j = 0; j < kSegments; ++j) {
+      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
+      if (sb == 0) {
+        continue;
+      }
+      if (!copyFromHost(
+              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
+              c->host_seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
+              run * sb, stream)) {
+        fprintf(stderr, "[QMoE offload] expert upload failed\n");
+        return -1;
+      }
+    }
+    m += run;
+  }
+  return 0;
+}
+
+// The node's pinned copy, once the pin thread has published it.
+uint8_t *hostTables(const Cache *c, int64_t node) {
+  return node < c->host_nodes
+             ? c->node_host[node].load(std::memory_order_acquire)
+             : nullptr;
+}
+
 // Pinned rows are written once, before their first copy, and never reused for
 // another expert, so in-flight copies need no synchronization.
 int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
@@ -1156,31 +1269,7 @@ int loadFromHost(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   for (const auto &miss : misses) {
     c->host_filled[base + miss.second] = 1;
   }
-  for (size_t m = 0; m < nm;) {
-    size_t run = 1;
-    while (m + run < nm &&
-           misses[m + run].first ==
-               misses[m].first + static_cast<int32_t>(run) &&
-           misses[m + run].second ==
-               misses[m].second + static_cast<int32_t>(run)) {
-      ++run;
-    }
-    for (int j = 0; j < kSegments; ++j) {
-      const size_t sb = static_cast<size_t>(c->seg_bytes[j]);
-      if (sb == 0) {
-        continue;
-      }
-      if (!copyFromHost(
-              pool.seg[j] + static_cast<size_t>(misses[m].first) * sb, host,
-              c->host_seg_off[j] + static_cast<size_t>(misses[m].second) * sb,
-              run * sb, stream)) {
-        fprintf(stderr, "[QMoE offload] expert upload failed\n");
-        return -1;
-      }
-    }
-    m += run;
-  }
-  return 0;
+  return copyMisses(c, host, pool, stream);
 }
 
 // Uploads the misses to their slots and makes `stream` wait for them. The host
@@ -1190,9 +1279,7 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
   // Expert order makes adjacent misses one contiguous read per segment.
   std::sort(c->misses.begin(), c->misses.end(),
             [](const auto &a, const auto &b) { return a.second < b.second; });
-  uint8_t *host = node < c->host_nodes
-                      ? c->node_host[node].load(std::memory_order_acquire)
-                      : nullptr;
+  uint8_t *host = hostTables(c, node);
   if (host) {
     return loadFromHost(state, c, node, pool, stream, host);
   }
@@ -1224,7 +1311,8 @@ int loadMisses(RuntimeState *state, Cache *c, int64_t node, Pool &pool,
 }
 
 int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
-                 int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+                 int64_t num_tokens, int64_t k, int64_t predict_k,
+                 const void *pools_out[6]) {
   RuntimeState *state = ctx->state;
   Cache *c = ctx->cache;
   const int64_t node = ctx->node;
@@ -1232,20 +1320,30 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
   Pool &pool = c->pools[pool_index];
   hipStream_t stream = state->stream;
   const int64_t routes = num_tokens * k;
+  const int64_t guesses = num_tokens * predict_k;
   const size_t idx_bytes = static_cast<size_t>(routes) * sizeof(int32_t);
+  const size_t read_bytes =
+      static_cast<size_t>(routes + guesses) * sizeof(int32_t);
 
   c->misses.clear();
+  c->predict_node = -1;
   // The previous call's slot-id upload may still read host_idx, so it is
   // only replaced after the stream drains.
-  if ((idx_bytes > c->host_idx_cap &&
+  if ((read_bytes > c->host_idx_cap &&
        (hipStreamSynchronize(stream) != hipSuccess ||
         growPinned(reinterpret_cast<void **>(&c->host_idx), &c->host_idx_cap,
-                   idx_bytes) != 0)) ||
-      hipMemcpyAsync(c->host_idx, d_expert_indices, idx_bytes,
+                   read_bytes) != 0)) ||
+      hipMemcpyAsync(c->host_idx, d_expert_indices, read_bytes,
                      hipMemcpyDeviceToHost, stream) != hipSuccess ||
       hipStreamSynchronize(stream) != hipSuccess) {
     fprintf(stderr, "[QMoE offload] expert index readback failed\n");
     return -1;
+  }
+  if (guesses > 0 && node + 1 < c->num_nodes) {
+    c->predicted.assign(c->host_idx + routes, c->host_idx + routes + guesses);
+    c->predict_node = node + 1;
+    c->predict_rows = num_tokens;
+    c->predict_route_k = k;
   }
 
   const int64_t E = c->num_experts;
@@ -1306,6 +1404,7 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     }
     pool.owner[s] = key;
     c->key_slot[key] = s;
+    pool.pf_unused[s] = 0;
     c->misses.push_back({s, e});
   }
   for (int64_t r = 0; r < routes; ++r) {
@@ -1313,6 +1412,27 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     c->host_idx[r] = (e >= 0 && e < E) ? c->key_slot[base + e] : INT32_MAX;
   }
 
+  // A prefetch copy may still be writing a slot this call reads or
+  // overwrites; the copy stream is in order, so the last one covers them all.
+  uint64_t copied = 0;
+  size_t prefetched = 0;
+  for (int32_t e : c->demand) {
+    const int32_t s = c->key_slot[base + e];
+    copied = std::max(copied, pool.pf_seq[s]);
+    prefetched += pool.pf_unused[s];
+    pool.pf_unused[s] = 0;
+  }
+  if (num_tokens == 1) {
+    c->decode_gate.observe(c->misses.size() + prefetched);
+  }
+  if (copied > c->pf_waited) {
+    hipEvent_t event = c->pf_events[copied % kPrefetchEvents];
+    if (event && hipStreamWaitEvent(stream, event, 0) != hipSuccess) {
+      fprintf(stderr, "[QMoE offload] expert prefetch wait failed\n");
+      return -1;
+    }
+    c->pf_waited = copied;
+  }
   if (!c->misses.empty() && loadMisses(state, c, node, pool, stream) != 0) {
     return -1;
   }
@@ -1338,14 +1458,15 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
 // written, so they are released once the uploads it queued have finished;
 // only this call fails.
 int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
-            int64_t num_tokens, int64_t k, const void *pools_out[6]) {
+            int64_t num_tokens, int64_t k, int64_t predict_k,
+            const void *pools_out[6]) {
   auto *ctx = static_cast<PrepareCtx *>(ctx_ptr);
   Cache *c = ctx->cache;
   if (c->upload_failed) {
     return -1;
   }
   const int rc = prepareSlots(ctx, d_expert_indices, d_order_ids, num_tokens, k,
-                              pools_out);
+                              predict_k, pools_out);
   if (rc != 0) {
     if (c->copy_stream && hipStreamSynchronize(c->copy_stream) != hipSuccess) {
       fprintf(stderr, "[QMoE offload] expert uploads could not be drained; "
@@ -1366,6 +1487,102 @@ int prepare(void *ctx_ptr, void *d_expert_indices, void *d_order_ids,
     c->misses.clear();
   }
   return rc;
+}
+
+// Copies the guessed experts of node predict_node that the cache lacks, and
+// whose rows its pinned copy already holds, into slots of the node's pool on
+// the copy stream, after the current call's kernels are queued, in the
+// planner's order: the next call waits only up to the last copy it reads, so
+// it rarely waits behind a wrong guess. Victims come from the eviction policy
+// the current call used. The current call's experts are the only slots that
+// queued kernels still read: the call's readback drained the state stream. A
+// guess is not a use, so the eviction policy does not observe it. A guess is
+// only a hint, so failures fall back to loading on demand.
+void prefetchNext(Cache *c) {
+  const int64_t node = c->predict_node;
+  c->predict_node = -1;
+  uint8_t *host = node >= 0 ? hostTables(c, node) : nullptr;
+  if (!host) {
+    return;
+  }
+  const int pool_index = c->node_pool[node];
+  Pool &pool = c->pools[pool_index];
+  // A pool freed by reclaim is rebuilt by the next bind of one of its nodes.
+  if (!pool.base || ensureRing(c) != 0) {
+    return;
+  }
+  for (hipEvent_t &event : c->pf_events) {
+    if (!event &&
+        hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess) {
+      event = nullptr;
+      return;
+    }
+  }
+  const int64_t E = c->num_experts;
+  const int64_t base = node * E;
+
+  c->pf_busy.clear();
+  if (c->node_pool[node - 1] == pool_index) {
+    for (const int32_t e : c->demand) {
+      const int32_t s = c->key_slot[(node - 1) * E + e];
+      if (s >= 0) {
+        c->pf_busy.push_back(s);
+      }
+    }
+  }
+  const bool use_class_lru = c->class_lru && c->predict_rows > 8;
+  const size_t vacant = c->planner->plan(
+      node, c->predicted,
+      [&](int32_t e) {
+        return c->key_slot[base + e] < 0 && c->host_filled[base + e];
+      },
+      pool.owner, pool.free_slots, c->pf_busy,
+      [&](const std::vector<uint8_t> &guessed, const std::vector<uint8_t> &skip,
+          size_t count, std::vector<int32_t> &victims) {
+        return use_class_lru
+                   ? c->class_lru->selectVictims(pool_index, node, pool.owner,
+                                                 guessed, count, victims, &skip)
+                   : c->eviction->selectVictims(node, pool.slots, c->node_pool,
+                                                c->key_slot, guessed, count,
+                                                victims, &skip);
+      },
+      c->pf_copies);
+
+  for (size_t i = 0; i < c->pf_copies.size(); ++i) {
+    const auto [e, s] = c->pf_copies[i];
+    const int64_t key = base + e;
+    if (i < vacant) {
+      pool.free_slots.pop_back();
+    } else {
+      c->key_slot[pool.owner[s]] = -1;
+    }
+    pool.owner[s] = key;
+    c->key_slot[key] = s;
+    c->misses.assign(1, {s, e});
+    const uint64_t seq = c->pf_last + 1;
+    if (copyMisses(c, host, pool, c->copy_stream) != 0 ||
+        hipEventRecord(c->pf_events[seq % kPrefetchEvents], c->copy_stream) !=
+            hipSuccess) {
+      // Copies already queued may still land, so the slot is released only
+      // after the copy stream drains.
+      (void)hipStreamSynchronize(c->copy_stream);
+      c->pf_waited = c->pf_last;
+      c->key_slot[key] = -1;
+      pool.owner[s] = -1;
+      pool.free_slots.push_back(s);
+      if (c->class_lru) {
+        c->class_lru->discardSlot(pool_index, s);
+      }
+      break;
+    }
+    c->pf_last = seq;
+    pool.pf_seq[s] = seq;
+    pool.pf_unused[s] = 1;
+    if (c->class_lru) {
+      c->class_lru->admit(pool_index, pool.owner, s);
+    }
+  }
+  c->misses.clear();
 }
 
 int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
@@ -1395,7 +1612,7 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
       for (int64_t n = 0; n < num_nodes; ++n) {
         c->node_ctx[n] = {state, c, n};
         c->node_hook[n] = {c->pools[c->node_pool[n]].slots, prepare,
-                           &c->node_ctx[n]};
+                           &c->node_ctx[n], nullptr, 0};
       }
     }
   }
@@ -1456,6 +1673,8 @@ int qmoe_expert_cache_run(RuntimeState *state,
                           void *ctx) {
   if (!state)
     return -1;
+  const bool guessed = state->qmoe_guess_ready;
+  state->qmoe_guess_ready = false;
   int rc = 0;
   for (int attempt = 0; attempt < 2; ++attempt) {
     {
@@ -1464,8 +1683,19 @@ int qmoe_expert_cache_run(RuntimeState *state,
       const QMoEExpertHook *hook = nullptr;
       state->workspace_unmet = 0;
       rc = bindExperts(state, offload, num_experts, tables, &hook);
+      auto *c = static_cast<Cache *>(state->qmoe_expert_cache);
+      QMoEExpertHook guessing;
+      if (rc == 0 && hook && guessed && offload->next_router_probs &&
+          c->predict_k > 0) {
+        guessing = *hook;
+        guessing.next_router_probs = offload->next_router_probs;
+        guessing.predict_k = c->predict_k;
+        hook = &guessing;
+      }
       if (rc == 0)
         rc = run(ctx, tables, hook);
+      if (rc == 0 && hook)
+        prefetchNext(c);
     }
     const size_t unmet = state->workspace_unmet;
     if (rc == 0 || unmet == 0)
@@ -1485,4 +1715,16 @@ int qmoe_expert_cache_run(RuntimeState *state,
 
 bool qmoe_expert_cache_planned(const RuntimeState *state) {
   return !state || state->qmoe_expert_cache || state->qmoe_expert_cache_failed;
+}
+
+bool qmoe_expert_cache_wants_guess(RuntimeState *state, int64_t rows) {
+  if (!state || state->qmoe_expert_cache_failed) {
+    return false;
+  }
+  const auto *c = static_cast<const Cache *>(state->qmoe_expert_cache);
+  if (!c) {
+    return predictK(state) > 0;
+  }
+  return !c->resident && c->predict_k > 0 && !c->upload_failed &&
+         (rows > 1 || c->decode_gate.on());
 }

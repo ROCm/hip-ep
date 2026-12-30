@@ -41,6 +41,10 @@ table CompilationOptions {
   skip_called_value_propagation: bool = false;
   // Diagnostic opt-out only. Independent function-local pool IDs can alias.
   resolve_pool_domain_conflicts: bool = true;
+  // With qmoe_expert_offload, give each offloaded QMoE the next one's router
+  // logits so the runtime can prefetch the next layer's experts. The EP turns
+  // it off when the provider option qmoe_expert_prefetch_k is 0.
+  qmoe_expert_prefetch: bool = true;
 }
 
 root_type CompilationOptions;

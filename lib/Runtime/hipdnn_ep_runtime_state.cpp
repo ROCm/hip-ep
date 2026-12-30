@@ -920,7 +920,7 @@ void gather_rows(const std::vector<const uint8_t *> &rows, size_t row_bytes,
 
 // Forward decl of static helpers defined later in this file.
 static int initialize_state_handles(RuntimeState **out_state,
-                                    bool kv_mirror_stream);
+                                    bool kv_mirror_stream, bool own_queue);
 static int prepare_constants_array(RuntimeState *state,
                                    const mlir::hip::HipModelMetaInfo *meta);
 static size_t
@@ -952,6 +952,24 @@ static bool kv_mirror_requested(const void *config) {
   return false;
 }
 
+// A model with disk-resident constants copies them in on a second stream
+// (real/qmoe_expert_cache.cpp) while its kernels run, and the compute stream
+// waits on that stream's events.
+static bool has_disk_resident_constants(const void *metadata_blob,
+                                        size_t blob_size) {
+  if (!metadata_blob || blob_size == 0)
+    return false;
+  const auto *constants =
+      flatbuffers::GetRoot<mlir::hip::HipModelMetaInfo>(metadata_blob)
+          ->constants();
+  if (!constants)
+    return false;
+  for (const auto *constant : *constants)
+    if (constant->disk_resident())
+      return true;
+  return false;
+}
+
 int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
                                  const void *metadata_blob, size_t blob_size,
                                  const void *config) {
@@ -962,7 +980,9 @@ int hipdnn_ep_state_init_with_fs(RuntimeState **out_state, void *fs,
     return 1;
   }
 
-  if (int rc = initialize_state_handles(out_state, kv_mirror_requested(config));
+  if (int rc = initialize_state_handles(
+          out_state, kv_mirror_requested(config),
+          has_disk_resident_constants(metadata_blob, blob_size));
       rc != 0) {
     return rc;
   }
@@ -1119,8 +1139,36 @@ static bool allocate_host_mapped_error_flag(RuntimeState *state) {
   return true;
 }
 
+// HIP shares a few hardware queues among a process's streams. A compute
+// stream that shares its queue stalls on its waits for another stream's
+// events: with QMoE expert prefetch, that halved decode on gfx1201. A
+// CU-masked stream gets a queue of its own; the mask enables every compute
+// unit, and the stream synchronizes with the null stream like
+// hipStreamCreate's.
+static hipError_t create_compute_stream(hipStream_t *stream, bool own_queue) {
+#if defined(HIPDNN_EP_REAL_RUNTIME)
+  int device = 0;
+  int units = 0;
+  if (own_queue && hipGetDevice(&device) == hipSuccess &&
+      hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount,
+                            device) == hipSuccess &&
+      units > 0) {
+    std::vector<uint32_t> mask((units + 31) / 32, 0);
+    for (int i = 0; i < units; ++i)
+      mask[i / 32] |= 1u << (i % 32);
+    if (hipExtStreamCreateWithCUMask(stream, static_cast<uint32_t>(mask.size()),
+                                     mask.data()) == hipSuccess)
+      return hipSuccess;
+    (void)hipGetLastError();
+  }
+#else
+  (void)own_queue;
+#endif
+  return hipStreamCreate(stream);
+}
+
 static int initialize_state_handles(RuntimeState **out_state,
-                                    bool kv_mirror_stream) {
+                                    bool kv_mirror_stream, bool own_queue) {
   auto t_prev = timing_now();
 
   RuntimeState *state = (RuntimeState *)malloc(sizeof(RuntimeState));
@@ -1173,6 +1221,7 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->qmoe_expert_cache_failed = false;
   state->qmoe_expert_cache_resident_oom = false;
   state->qmoe_expert_cache_reclaim = nullptr;
+  state->qmoe_guess_ready = false;
   state->qmoe_expert_cache_busy = false;
   state->kv_mirror_table = nullptr;
   state->kv_mirror = nullptr;
@@ -1254,7 +1303,7 @@ static int initialize_state_handles(RuntimeState **out_state,
 
   TIMING_LOG("[Session] HIP device init: %.3fs\n", record_elapsed(t_prev));
 
-  if (hipStreamCreate(&state->stream) != hipSuccess) {
+  if (create_compute_stream(&state->stream, own_queue) != hipSuccess) {
     fprintf(stderr, "Failed to create HIP stream\n");
     free(state);
     return 6;

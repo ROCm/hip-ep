@@ -70,6 +70,7 @@ add_library(HipDialectTransforms STATIC
   HoistAllocSizeArith.cpp
   InferLoopBodyShapesPass.cpp
   InferShapesPass.cpp
+  QMoENextRouter.cpp
   LoopBodyToOutParams.cpp
   LowerAllocs.cpp
   HoistPointwiseOverUpsample.cpp

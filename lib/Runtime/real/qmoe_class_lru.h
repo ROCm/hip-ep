@@ -147,10 +147,12 @@ public:
     }
   }
 
+  // Slots with a nonzero `skip` entry are never victims.
   bool selectVictims(size_t pool, int64_t layer,
                      const std::vector<int64_t> &owners,
                      const std::vector<uint8_t> &demanded, size_t count,
-                     std::vector<int32_t> &victims) const {
+                     std::vector<int32_t> &victims,
+                     const std::vector<uint8_t> *skip = nullptr) const {
     victims.clear();
     const Lists &lists = pools_[pool];
     // A reserved victim leaves its list for this plan. Newly admitted
@@ -164,7 +166,8 @@ public:
         while (slot >= 0) {
           const int64_t key = owners[slot];
           const bool protected_expert =
-              key / experts_ == layer && demanded[key % experts_];
+              (skip && (*skip)[slot]) ||
+              (key / experts_ == layer && demanded[key % experts_]);
           if (!protected_expert) {
             break;
           }
@@ -202,7 +205,21 @@ public:
     clocks_[layer] += rows;
   }
 
-  void discardSlot(size_t pool, int32_t slot) { pools_[pool].remove(slot); }
+  // A slot filled without a use, such as by a prefetch, joins its class so
+  // that it can be evicted. Lists not built yet pick it up when observe
+  // builds them.
+  void admit(size_t pool, const std::vector<int64_t> &owners, int32_t slot) {
+    Lists &lists = pools_[pool];
+    if (lists.slots.size() == owners.size()) {
+      lists.touch(slot, frequencyClass(owners[slot]));
+    }
+  }
+
+  void discardSlot(size_t pool, int32_t slot) {
+    if (static_cast<size_t>(slot) < pools_[pool].slots.size()) {
+      pools_[pool].remove(slot);
+    }
+  }
 
   void discardPool(size_t pool) { pools_[pool] = Lists{}; }
 };

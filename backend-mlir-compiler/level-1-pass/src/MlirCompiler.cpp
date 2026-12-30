@@ -84,6 +84,8 @@ std::string build_compiler_options_json(const CompilationConfig &config) {
        << (config.qmoeExpertOffload ? "true" : "false");
   json << ", \"resolve_pool_domain_conflicts\": "
        << (config.resolvePoolDomainConflicts ? "true" : "false");
+  json << ", \"qmoe_expert_prefetch\": "
+       << (config.qmoeExpertPrefetch ? "true" : "false");
   json << "}";
   return json.str();
 }

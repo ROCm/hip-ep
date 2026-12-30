@@ -203,7 +203,14 @@ static int hipdnn_ep_qmoe_run(
 
   // Pack all live temporaries into one 64-byte-aligned workspace request.
   auto align_up_64 = [](size_t s) -> size_t { return (s + 63) & ~size_t(63); };
-  size_t sz_expert_indices = align_up_64(num_tokens * k * sizeof(int32_t));
+  // The guessed experts of the next offloaded node follow the routed ones, so
+  // the hook reads both back at once.
+  const int64_t predict_k = hook && hook->next_router_probs && !sigmoid_bias
+                                ? std::min(hook->predict_k, routing_experts)
+                                : 0;
+  size_t sz_expert_indices =
+      align_up_64(num_tokens * (k + predict_k) * sizeof(int32_t));
+  size_t sz_predict_weights = align_up_64(num_tokens * predict_k * elem_size);
   size_t sz_expert_weights = align_up_64(num_tokens * k * elem_size);
   size_t sz_fc1_buf = align_up_64(routed_rows * fusion_inter * elem_size);
   // Fused decode (num_tokens == 1) reuses act_buf and fc2_buf as the [k,
@@ -305,7 +312,8 @@ static int hipdnn_ep_qmoe_run(
   size_t sz_order_ids =
       hook && !fused_decode ? align_up_64(routed_rows * sizeof(int32_t)) : 0;
   size_t off_order_ids = off_expert_lists + sz_expert_lists;
-  size_t total_scratch = off_order_ids + sz_order_ids;
+  size_t off_predict_weights = off_order_ids + sz_order_ids;
+  size_t total_scratch = off_predict_weights + sz_predict_weights;
   if (scratch_bytes) {
     *scratch_bytes = total_scratch;
     return 0;
@@ -383,6 +391,14 @@ static int hipdnn_ep_qmoe_run(
         d_expert_weights, num_tokens, routing_experts, k,
         normalize_routing_weights, routed_scaling_factor, routing_norm_eps,
         elem_size));
+  } else if (predict_k > 0) {
+    OP_ROCTX_MARK("hip_ep.op.qmoe.route.topk_predict");
+    HIP_CHECK(hip_qmoe_topk_routing_with_guess(
+        stream, router_probs, router_weights, d_expert_indices,
+        d_expert_weights, num_tokens, routing_experts, k,
+        normalize_routing_weights, hook->next_router_probs,
+        static_cast<int32_t *>(d_expert_indices) + num_tokens * k,
+        scratch_base + off_predict_weights, predict_k, elem_size));
   } else {
     OP_ROCTX_MARK("hip_ep.op.qmoe.route.topk");
     HIP_CHECK(hip_qmoe_topk_routing(stream, router_probs, router_weights,
@@ -394,7 +410,7 @@ static int hipdnn_ep_qmoe_run(
   if (hook) {
     const void *pools[6] = {};
     if (hook->prepare(hook->ctx, d_expert_indices, d_order_ids, num_tokens, k,
-                      pools) != 0) {
+                      predict_k, pools) != 0) {
       fprintf(stderr, "wrap_qmoe: expert offload prepare failed\n");
       return -1;
     }
@@ -734,7 +750,8 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     // workspace is allocated before it. No pool holds more slot rows than
     // the largest hook, whose workspace bounds the one the call will ask for.
     const QMoEExpertHook largest = {
-        std::max<int64_t>(num_experts, kQMoEMaxPoolSlots), nullptr, nullptr};
+        std::max<int64_t>(num_experts, kQMoEMaxPoolSlots), nullptr, nullptr,
+        offload->next_router_probs, kQMoEMaxPredictK};
     size_t scratch = 0;
     if (run(operands, &largest, &scratch) == 0 &&
         hipdnn_ep_state_ensure_workspace(state, scratch) != 0) {

@@ -3,10 +3,11 @@
 
 // RUN: split-file %s %t
 // RUN: hip-mlir-opt --convert-hip-to-llvm %t/offload.mlir | FileCheck %s
+// RUN: hip-mlir-opt --convert-hip-to-llvm %t/next.mlir | FileCheck %s --check-prefix=NEXT
 // RUN: not hip-mlir-opt --convert-hip-to-llvm %t/mixed.mlir 2>&1 | FileCheck %s --check-prefix=ERR
 
 // CHECK-LABEL: llvm.func @offload
-// CHECK:      %[[INFO:.*]] = llvm.alloca %{{.*}} x !llvm.array<8 x i64> {alignment = 8 : i64} : (i64) -> !llvm.ptr
+// CHECK:      %[[INFO:.*]] = llvm.alloca %{{.*}} x !llvm.array<9 x i64> {alignment = 8 : i64} : (i64) -> !llvm.ptr
 // CHECK-NEXT: %[[P0:.*]] = llvm.getelementptr %[[INFO]][0] : (!llvm.ptr) -> !llvm.ptr, i64
 // CHECK-NEXT: %[[V0:.*]] = llvm.mlir.constant(101 : i64) : i64
 // CHECK-NEXT: llvm.store %[[V0]], %[[P0]] : i64, !llvm.ptr
@@ -31,6 +32,9 @@
 // CHECK-NEXT: %[[P7:.*]] = llvm.getelementptr %[[INFO]][7] : (!llvm.ptr) -> !llvm.ptr, i64
 // CHECK-NEXT: %[[V7:.*]] = llvm.mlir.constant(13 : i64) : i64
 // CHECK-NEXT: llvm.store %[[V7]], %[[P7]] : i64, !llvm.ptr
+// CHECK-NEXT: %[[NONE:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK-NEXT: %[[P8:.*]] = llvm.getelementptr %[[INFO]][8] : (!llvm.ptr) -> !llvm.ptr, i64
+// CHECK-NEXT: llvm.store %[[NONE]], %[[P8]] : !llvm.ptr, !llvm.ptr
 // CHECK-NEXT: %[[W1:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: %[[S1:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: %[[B1:.*]] = llvm.mlir.zero : !llvm.ptr
@@ -38,6 +42,15 @@
 // CHECK-NEXT: %[[S2:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: %[[B2:.*]] = llvm.mlir.zero : !llvm.ptr
 // CHECK-NEXT: llvm.call @wrap_qmoe(%arg0, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[W1]], %[[S1]], %[[B1]], %[[W2]], %[[S2]], %[[B2]], {{.*}}, %[[INFO]]) : (!llvm.ptr, {{.*}}, f32, f32, !llvm.ptr) -> i32
+
+// The next node's router logits go in the ninth slot.
+// NEXT-LABEL: llvm.func @next
+// NEXT:      %[[INFO:.*]] = llvm.alloca %{{.*}} x !llvm.array<9 x i64>
+// NEXT:      %[[N:.*]] = llvm.extractvalue %{{.*}}[1] : !llvm.struct<(ptr<1>, ptr<1>, i64, array<2 x i64>, array<2 x i64>)>
+// NEXT-NEXT: %[[NP:.*]] = llvm.addrspacecast %[[N]] : !llvm.ptr<1> to !llvm.ptr
+// NEXT-NEXT: %[[P8:.*]] = llvm.getelementptr %[[INFO]][8] : (!llvm.ptr) -> !llvm.ptr, i64
+// NEXT-NEXT: llvm.store %[[NP]], %[[P8]] : !llvm.ptr, !llvm.ptr
+// NEXT:      llvm.call @wrap_qmoe({{.*}}, %[[INFO]])
 
 // ERR: error: 'hip.qmoe' op expert offload needs every fc1/fc2 weight, scale, and bias disk-resident and a hip.expert_offload_node attribute
 
@@ -60,6 +73,25 @@ func.func @offload(%ctx: !hip.context, %x: memref<1x2x64xf16, 1>,
       fc1_bias(%b1 : memref<4x64xf16, 1>) fc2_bias(%b2 : memref<4x64xf16, 1>)
       outs(%out : memref<1x2x64xf16, 1>)
       {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, hip.expert_offload_node = array<i64: 7, 13>, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64}
+  return
+}
+
+//--- next.mlir
+func.func @next(%ctx: !hip.context, %x: memref<1x2x64xf16, 1>,
+                %r: memref<2x4xf16, 1>, %n: memref<2x4xf16, 1>,
+                %out: memref<1x2x64xf16, 1>) {
+  %i1 = arith.constant 101 : i64
+  %i2 = arith.constant 102 : i64
+  %i4 = arith.constant 104 : i64
+  %i5 = arith.constant 105 : i64
+  %w1 = hip.get_constant(%ctx, %i1) {hip.disk_resident} : memref<4x64x16xui8, 1>
+  %s1 = hip.get_constant(%ctx, %i2) {hip.disk_resident} : memref<4x64x2xf16, 1>
+  %w2 = hip.get_constant(%ctx, %i4) {hip.disk_resident} : memref<4x64x8xui8, 1>
+  %s2 = hip.get_constant(%ctx, %i5) {hip.disk_resident} : memref<4x64x1xf16, 1>
+  hip.qmoe(%ctx) ins(%x, %r, %w1, %s1, %w2, %s2 : memref<1x2x64xf16, 1>, memref<2x4xf16, 1>, memref<4x64x16xui8, 1>, memref<4x64x2xf16, 1>, memref<4x64x8xui8, 1>, memref<4x64x1xf16, 1>)
+      next_router_probs(%n : memref<2x4xf16, 1>)
+      outs(%out : memref<1x2x64xf16, 1>)
+      {activation_alpha = 1.0 : f32, activation_beta = 0.0 : f32, activation_type = "swiglu", block_size = 32 : i64, expert_weight_bits = 2 : i64, hip.expert_offload_node = array<i64: 0, 2>, k = 2 : i64, normalize_routing_weights = 1 : i64, swiglu_fusion = 1 : i64, swiglu_limit = 7.0 : f32, use_sparse_mixer = 0 : i64}
   return
 }
 

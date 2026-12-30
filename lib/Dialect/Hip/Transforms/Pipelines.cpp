@@ -217,6 +217,14 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   pm.addPass(mlir::hip::createResolveIfResultDimsPass(
       options.allowMemoryShapeConstants));
 
+  // Each offloaded hip.qmoe gets the next one's router logits on its own
+  // input, so the expert cache can start copying the next layer's experts
+  // early. Before the fusion transform, which keeps the cloned router out of
+  // MatMulNBits groups so that the runtime can skip it.
+  if (options.skipConstantData && options.qmoeExpertOffload &&
+      options.qmoeExpertPrefetch)
+    pm.addNestedPass<func::FuncOp>(mlir::hip::createQMoENextRouterPass());
+
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
 

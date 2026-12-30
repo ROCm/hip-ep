@@ -319,6 +319,28 @@ __global__ void topk_routing_wave_kernel(
       num_experts, k, normalize, MoeRouteWeights{});
 }
 
+// topk_routing_wave_kernel over two routers of the same tokens and experts:
+// block row 0 routes router_probs, block row 1 the unweighted, unnormalized
+// guess.
+template <int EPL>
+__global__ void topk_routing_guess_wave_kernel(
+    const __half* __restrict__ router_probs,
+    const __half* __restrict__ router_weights,
+    int32_t* __restrict__ expert_indices,
+    __half* __restrict__ expert_weights, int k, int normalize,
+    const __half* __restrict__ guess_probs,
+    int32_t* __restrict__ guess_indices, __half* __restrict__ guess_weights,
+    int guess_k, int num_experts) {
+  if (blockIdx.y == 0)
+    topk_routing_wave<EPL, __half, /*kSoftmax=*/true, /*kMoeRoute=*/false>(
+        router_probs, router_weights, expert_indices, expert_weights,
+        num_experts, k, normalize, MoeRouteWeights{});
+  else
+    topk_routing_wave<EPL, __half, /*kSoftmax=*/true, /*kMoeRoute=*/false>(
+        guess_probs, nullptr, guess_indices, guess_weights, num_experts,
+        guess_k, 0, MoeRouteWeights{});
+}
+
 template <int EPL, bool kSoftmax>
 __global__ void moe_route_wave_kernel(const float* __restrict__ logits,
                                       int32_t* __restrict__ expert_ids,
@@ -941,6 +963,22 @@ __global__ void __launch_bounds__(kBucketBlock) bucket_tokens_kernel(
 
 // ===== Host launchers (extern "C") — pure kernel launches, no alloc/sync ====
 
+// Calls launch(std::integral_constant<int, EPL>{}) with the fewest experts per
+// lane of a 32-lane group that hold num_experts <= 512.
+template <typename Launch>
+static void launch_by_experts_per_lane(int64_t num_experts, Launch&& launch) {
+  if (num_experts <= 32)
+    launch(std::integral_constant<int, 1>{});
+  else if (num_experts <= 64)
+    launch(std::integral_constant<int, 2>{});
+  else if (num_experts <= 128)
+    launch(std::integral_constant<int, 4>{});
+  else if (num_experts <= 256)
+    launch(std::integral_constant<int, 8>{});
+  else
+    launch(std::integral_constant<int, 16>{});
+}
+
 extern "C" int hip_qmoe_topk_routing(
     void* stream,
     const void* router_probs,
@@ -985,21 +1023,11 @@ extern "C" int hip_qmoe_topk_routing(
     const int ne = static_cast<int>(num_experts), ik = static_cast<int>(k);
     const int nz = normalize ? 1 : 0;
     const dim3 grid(static_cast<unsigned>(num_tokens)), block(32);
-    if (num_experts <= 32)
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<1>), grid,
-                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
-    else if (num_experts <= 64)
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<2>), grid,
-                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
-    else if (num_experts <= 128)
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<4>), grid,
-                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
-    else if (num_experts <= 256)
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<8>), grid,
-                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
-    else
-      hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_routing_wave_kernel<16>), grid,
-                         block, 0, s, probs, rw, idx, w, ne, ik, nz);
+    launch_by_experts_per_lane(num_experts, [&](auto epl) {
+      hipLaunchKernelGGL(
+          HIP_KERNEL_NAME(topk_routing_wave_kernel<decltype(epl)::value>),
+          grid, block, 0, s, probs, rw, idx, w, ne, ik, nz);
+    });
   } else {
     // One block per token, kRoutingBlock threads cooperating over experts.
     // Dynamic shared memory holds num_experts fp32 exp values (no expert cap).
@@ -1017,6 +1045,63 @@ extern "C" int hip_qmoe_topk_routing(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess)
     fprintf(stderr, "[custom_kernels] hip_qmoe_topk_routing failed: %s\n",
+            hipGetErrorString(err));
+  return static_cast<int>(err);
+}
+
+extern "C" int hip_qmoe_topk_routing_with_guess(
+    void* stream,
+    const void* router_probs,
+    const void* router_weights,
+    void* expert_indices,
+    void* expert_weights,
+    int64_t num_tokens,
+    int64_t num_experts,
+    int64_t k,
+    int64_t normalize,
+    const void* guess_probs,
+    void* guess_indices,
+    void* guess_weights,
+    int64_t guess_k,
+    int64_t element_size_bytes) {
+  if (num_tokens <= 0) return 0;
+  if (num_experts > 512 || k > num_experts || guess_k > num_experts ||
+      element_size_bytes != 2 || k > HIP_QMOE_MAX_TOP_K ||
+      guess_k > HIP_QMOE_MAX_TOP_K) {
+    // The block kernel, or hip_qmoe_topk_routing's refusal.
+    const int rc = hip_qmoe_topk_routing(
+        stream, router_probs, router_weights, expert_indices, expert_weights,
+        num_tokens, num_experts, k, normalize, element_size_bytes);
+    if (rc != 0) return rc;
+    return hip_qmoe_topk_routing(stream, guess_probs, nullptr, guess_indices,
+                                 guess_weights, num_tokens, num_experts,
+                                 guess_k, 0, element_size_bytes);
+  }
+
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  (void)hipGetLastError();
+  const auto* probs = static_cast<const __half*>(router_probs);
+  const auto* rw = static_cast<const __half*>(router_weights);
+  auto* idx = static_cast<int32_t*>(expert_indices);
+  auto* w = static_cast<__half*>(expert_weights);
+  const auto* gprobs = static_cast<const __half*>(guess_probs);
+  auto* gidx = static_cast<int32_t*>(guess_indices);
+  auto* gw = static_cast<__half*>(guess_weights);
+  const int ne = static_cast<int>(num_experts), ik = static_cast<int>(k),
+            gk = static_cast<int>(guess_k);
+  const int nz = normalize ? 1 : 0;
+  const dim3 grid(static_cast<unsigned>(num_tokens), 2), block(32);
+  launch_by_experts_per_lane(num_experts, [&](auto epl) {
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(topk_routing_guess_wave_kernel<decltype(epl)::value>),
+        grid, block, 0, s, probs, rw, idx, w, ik, nz, gprobs, gidx, gw, gk,
+        ne);
+  });
+
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    fprintf(stderr,
+            "[custom_kernels] hip_qmoe_topk_routing_with_guess failed: %s\n",
             hipGetErrorString(err));
   return static_cast<int>(err);
 }
