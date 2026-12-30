@@ -38,6 +38,8 @@ on:
       - .github/workflows/approval-current.yml
       - .github/workflows/pr-review-tools-test.yml
       - .github/workflows/windows-build.yml
+      - .github/workflows/windows-gpu-test.yml
+      - .github/workflows/windows-rmt-test.yml
       - .github/copilot-instructions.md
 
 concurrency:
