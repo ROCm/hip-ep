@@ -40,13 +40,24 @@ sibling convolutions.
 
 `HIPDNN_EP_WINOGRAD_GATE=default` (also when unset) keeps direct convolution
 when both channel counts are at least 1024 and
-`N * ceil(H / 2) * ceil(W / 2) < 128`. `none` skips profitability only.
+`N * ceil(H / 2) * ceil(W / 2) < 128`. It also keeps direct convolution for
+`N = 2`, `C = 2560`, `K = 1280` at exactly `16x16` and `32x32`. The same
+sizes with `C = 1920` still use Winograd. `none` skips profitability only.
 Other values, including `rocmlir`, fail compilation before the default
 pipeline is built. The standalone pass also rejects invalid gates.
 The fit requests eight waves at `N * C * K >= 1500000`, four otherwise,
 subject to residual instance availability. `HIPDNN_EP_WINOGRAD_VERBOSE=1`
 logs distinct configurations per function. The target includes the gate
 and fit even with `none`, since the instance choice still depends on the fit.
+
+The original fp16 3x3 filter stays in memory. On each Winograd op's first
+execution, the runtime allocates an additional linear `[4, 3, K, C]` fp16
+buffer for the partial filter transform: `24 * K * C + 16` bytes including
+the trailing guard (see [Guard bytes](#guard-bytes)). It reuses the buffer
+across steps and inferences to avoid recomputing the transform and frees it
+when the runtime state is destroyed. The measured increase in dedicated GPU
+memory depends on the shapes, which ops run Winograd and allocator reuse,
+so it need not match the sum of the buffer sizes.
 
 ## rocMLIR pipeline
 

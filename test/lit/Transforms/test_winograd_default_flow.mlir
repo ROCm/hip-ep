@@ -146,6 +146,94 @@ func.func @tiles_128(%ctx: !hip.context, %x: tensor<2x1280x16x16xf16>)
 
 // -----
 
+// At the same batch and spatial size, only the 2560 -> 1280 convolution
+// stays direct. Bypassing profitability still configures the input guard.
+// DEFGATE-LABEL: func.func @channels_16x16
+// DEFGATE: hip.conv(
+// DEFGATE-SAME: tensor<2x2560x16x16xf16>
+// DEFGATE: hip.winograd_conv(
+// DEFGATE-SAME: tensor<2x1920x16x16xf16>
+// DEFGATE: return
+// NONE-LABEL: func.func @channels_16x16
+// NONE: hip.winograd_conv(
+// NONE-SAME: input_guard_bytes = 16 : i64
+// NONE: hip.winograd_conv(
+// NONE: return
+func.func @channels_16x16(%ctx: !hip.context, %x: tensor<2x2560x16x16xf16>,
+                          %y: tensor<2x1920x16x16xf16>)
+    -> (tensor<2x1280x16x16xf16>, tensor<2x1280x16x16xf16>) {
+  %wx = hip.constant {memory_address = 4096 : i64, size = 58982400 : i64} : tensor<1280x2560x3x3xf16>
+  %wy = hip.constant {memory_address = 58986496 : i64, size = 44236800 : i64} : tensor<1280x1920x3x3xf16>
+  %i = tensor.empty() : tensor<2x1280x16x16xf16>
+  %a = hip.conv(%ctx) ins(%x, %wx : tensor<2x2560x16x16xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i : tensor<2x1280x16x16xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x16x16xf16>
+  %b = hip.conv(%ctx) ins(%y, %wy : tensor<2x1920x16x16xf16>,
+      tensor<1280x1920x3x3xf16>) outs(%i : tensor<2x1280x16x16xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x16x16xf16>
+  return %a, %b : tensor<2x1280x16x16xf16>, tensor<2x1280x16x16xf16>
+}
+
+// -----
+
+// DEFGATE-LABEL: func.func @channels_32x32
+// DEFGATE: hip.conv(
+// DEFGATE-SAME: tensor<2x2560x32x32xf16>
+// DEFGATE: hip.winograd_conv(
+// DEFGATE-SAME: tensor<2x1920x32x32xf16>
+// DEFGATE: return
+// NONE-LABEL: func.func @channels_32x32
+// NONE: hip.winograd_conv(
+// NONE-SAME: input_guard_bytes = 16 : i64
+// NONE: hip.winograd_conv(
+// NONE: return
+func.func @channels_32x32(%ctx: !hip.context, %x: tensor<2x2560x32x32xf16>,
+                          %y: tensor<2x1920x32x32xf16>)
+    -> (tensor<2x1280x32x32xf16>, tensor<2x1280x32x32xf16>) {
+  %wx = hip.constant {memory_address = 4096 : i64, size = 58982400 : i64} : tensor<1280x2560x3x3xf16>
+  %wy = hip.constant {memory_address = 58986496 : i64, size = 44236800 : i64} : tensor<1280x1920x3x3xf16>
+  %i = tensor.empty() : tensor<2x1280x32x32xf16>
+  %a = hip.conv(%ctx) ins(%x, %wx : tensor<2x2560x32x32xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i : tensor<2x1280x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x32x32xf16>
+  %b = hip.conv(%ctx) ins(%y, %wy : tensor<2x1920x32x32xf16>,
+      tensor<1280x1920x3x3xf16>) outs(%i : tensor<2x1280x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x32x32xf16>
+  return %a, %b : tensor<2x1280x32x32xf16>, tensor<2x1280x32x32xf16>
+}
+
+// -----
+
+// Same pixel and tile counts as 16x16, or the same 32x32 with another batch.
+// DEFGATE-LABEL: func.func @other_spatial_or_batch
+// DEFGATE-COUNT-2: hip.winograd_conv(
+// DEFGATE: return
+// NONE-LABEL: func.func @other_spatial_or_batch
+// NONE-COUNT-2: hip.winograd_conv(
+// NONE: return
+func.func @other_spatial_or_batch(%ctx: !hip.context, %x: tensor<2x2560x8x32xf16>,
+                                  %y: tensor<1x2560x32x32xf16>)
+    -> (tensor<2x1280x8x32xf16>, tensor<1x1280x32x32xf16>) {
+  %w = hip.constant {memory_address = 4096 : i64, size = 58982400 : i64} : tensor<1280x2560x3x3xf16>
+  %i = tensor.empty() : tensor<2x1280x8x32xf16>
+  %a = hip.conv(%ctx) ins(%x, %w : tensor<2x2560x8x32xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%i : tensor<2x1280x8x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x1280x8x32xf16>
+  %j = tensor.empty() : tensor<1x1280x32x32xf16>
+  %b = hip.conv(%ctx) ins(%y, %w : tensor<1x2560x32x32xf16>,
+      tensor<1280x2560x3x3xf16>) outs(%j : tensor<1x1280x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x1280x32x32xf16>
+  return %a, %b : tensor<2x1280x8x32xf16>, tensor<1x1280x32x32xf16>
+}
+
+// -----
+
 // One tile short: 127 * 1 = 127 output tiles at 254x2. The default flow's
 // gate keeps it on hip.conv.
 // DEFGATE-LABEL: func.func @tiles_127

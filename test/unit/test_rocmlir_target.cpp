@@ -262,15 +262,15 @@ void testDefaultFlowWinogradTarget() {
   expectEq(rocMlirArtifactTarget(), "",
            "default flow with HIPDNN_EP_WINOGRAD=0: empty target");
   setEnv("HIPDNN_EP_WINOGRAD", "1");
-  expectEq(rocMlirArtifactTarget(), "hip+winograd=default+fit=default-v2",
+  expectEq(rocMlirArtifactTarget(), "hip+winograd=default+fit=default-v3",
            "default flow with HIPDNN_EP_WINOGRAD=1: the default gate");
   setEnv("HIPDNN_EP_WINOGRAD_GATE", "none");
-  expectEq(rocMlirArtifactTarget(), "hip+winograd=none+fit=default-v2",
+  expectEq(rocMlirArtifactTarget(), "hip+winograd=none+fit=default-v3",
            "HIPDNN_EP_WINOGRAD_GATE is recorded in the target");
   setEnv("HIPDNN_EP_WINOGRAD_GATE", nullptr);
   setEnv("HIPDNN_EP_DEMOTE_F64", "0");
   expectEq(rocMlirArtifactTarget(),
-           "hip+winograd=default+fit=default-v2+no-demote-f64",
+           "hip+winograd=default+fit=default-v3+no-demote-f64",
            "+no-demote-f64 follows the Winograd gate");
   setEnv("HIPDNN_EP_DEMOTE_F64", nullptr);
 
