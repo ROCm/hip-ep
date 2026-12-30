@@ -30,6 +30,19 @@ func.func @row_updates(%ctx: !hip.context, %rows: memref<2x16xf32, 1>,
   return
 }
 
+// Rows into columns of wider state rows: the state's width, then the first
+// column, after the head transform's knobs.
+// CHECK-LABEL: llvm.func @row_part
+// CHECK: %[[WIDTH:.*]] = llvm.mlir.constant(24 : i64) : i64
+// CHECK-NEXT: %[[OFFSET:.*]] = llvm.mlir.constant(16 : i64) : i64
+// CHECK: llvm.call @wrap_set_rows({{.*}}, %[[WIDTH]], %[[OFFSET]])
+func.func @row_part(%ctx: !hip.context, %rows: memref<2x8xf32, 1>,
+    %ids: memref<2xi64, 1>, %table: memref<64x24xf16, 1>) {
+  hip.set_rows(%ctx) ins(%rows, %ids, %table : memref<2x8xf32, 1>, memref<2xi64, 1>, memref<64x24xf16, 1>)
+      outs(%table : memref<64x24xf16, 1>) {column_offset = 16 : i64}
+  return
+}
+
 // CHECK-LABEL: llvm.func @projections
 // CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32

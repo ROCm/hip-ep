@@ -9732,6 +9732,10 @@ def Hip_SetRowsOp : Hip_DpsOp_AutoReify<"set_rows", [AttrSizedOperandSegments]> 
     otherwise). A row index out of `[0, C)` writes nothing. Each row is first
     made ready as hip.head_norm_rope makes it (scale one): its heads
     RMS-normalized by `norm` and rotated by `cos` and `sin`, when given.
+    With `column_offset`, the state's rows are wider than the rows written
+    (`[C, S]`, `column_offset + W <= S`): row t goes into columns
+    `[column_offset, column_offset + W)`, the row's other columns kept - a
+    part of a row the state's row concatenates.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9745,7 +9749,8 @@ def Hip_SetRowsOp : Hip_DpsOp_AutoReify<"set_rows", [AttrSizedOperandSegments]> 
     DefaultValuedAttr<I64Attr, "0">:$interleaved,
     DefaultValuedAttr<I64Attr, "1">:$rope_heads,
     DefaultValuedAttr<I64Attr, "0">:$rotary_dim,
-    DefaultValuedAttr<F32Attr, "0.0f">:$epsilon
+    DefaultValuedAttr<F32Attr, "0.0f">:$epsilon,
+    DefaultValuedAttr<I64Attr, "0">:$column_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $rows `,` $indices `,` $destination `:`

@@ -1196,10 +1196,11 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
                   int64_t width, int64_t capacity, int64_t state_bytes,
                   int64_t index_bytes, const float *cos, const float *sin,
                   const float *norm, int64_t norm_width, float epsilon,
-                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim) {
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim,
+                  int64_t state_width, int64_t column_offset) {
   (void)state_bytes, (void)index_bytes, (void)cos, (void)sin, (void)norm,
       (void)norm_width, (void)epsilon, (void)interleaved, (void)rope_heads,
-      (void)rotary_dim;
+      (void)rotary_dim, (void)state_width, (void)column_offset;
   if (!state || !rows || !indices || !destination || !output)
     return -1;
   MOCK_PRINT("[MOCK] wrap_set_rows(tokens=%lld, width=%lld, capacity=%lld)\n",

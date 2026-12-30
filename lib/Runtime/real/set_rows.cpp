@@ -19,13 +19,15 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
                   int64_t width, int64_t capacity, int64_t state_bytes,
                   int64_t index_bytes, const float *cos, const float *sin,
                   const float *norm, int64_t norm_width, float epsilon,
-                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim) {
+                  int64_t interleaved, int64_t rope_heads, int64_t rotary_dim,
+                  int64_t state_width, int64_t column_offset) {
   const auto finish = [&](int status) {
     if (status != 0 && state)
       hipdnn_ep_state_set_error_flag(state, status);
     return status;
   };
-  if (!state || tokens < 0 || width <= 0 || capacity < 0 ||
+  if (!state || tokens < 0 || width <= 0 || capacity < 0 || column_offset < 0 ||
+      column_offset + width > state_width ||
       (state_bytes != 2 && state_bytes != 4) ||
       (index_bytes != 4 && index_bytes != 8) || (!cos) != (!sin)) {
     std::fprintf(stderr, "wrap_set_rows: invalid dimensions\n");
@@ -41,7 +43,7 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
   if (output != destination && capacity > 0) {
     const hipError_t error = hipMemcpyAsync(
         output, destination,
-        static_cast<size_t>(capacity * width * state_bytes),
+        static_cast<size_t>(capacity * state_width * state_bytes),
         hipMemcpyDeviceToDevice, static_cast<hipStream_t>(stream));
     if (error != hipSuccess)
       return finish(static_cast<int>(error));
@@ -55,7 +57,8 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
   return finish(hip_ggml_set_rows(
       stream, rows, indices, static_cast<int>(index_bytes), cos, sin, norm,
       norm_width, epsilon, output, static_cast<int>(state_bytes), tokens, width,
-      capacity, static_cast<int>(interleaved), rope_heads, rotary_dim));
+      capacity, static_cast<int>(interleaved), rope_heads, rotary_dim,
+      state_width, column_offset));
 }
 
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,

@@ -806,7 +806,8 @@ Value normWidth(Value norm, ConversionPatternRewriter &rewriter, Location loc) {
 }
 
 /// T the rows', W their width, C the state's rows; the state's and the
-/// indices' element sizes, and the head transform's knobs.
+/// indices' element sizes, the head transform's knobs, then the state's row
+/// width and the first column the rows go into.
 struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -834,7 +835,9 @@ struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
          f32Constant(op.getEpsilonAttr(), rewriter, loc),
          createI64(rewriter, loc, op.getInterleaved()),
          createI64(rewriter, loc, op.getRopeHeads()),
-         createI64(rewriter, loc, op.getRotaryDim())},
+         createI64(rewriter, loc, op.getRotaryDim()),
+         createI64(rewriter, loc, outputType.getDimSize(1)),
+         createI64(rewriter, loc, op.getColumnOffset())},
         rewriter);
   }
 };

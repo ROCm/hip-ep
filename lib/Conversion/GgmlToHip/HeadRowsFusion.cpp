@@ -17,6 +17,11 @@
 //   - a query hip.token_major_gqa alone reads, a hip.mul of rows by a
 //     constant, is the rows, the constant folded into the attention's scale.
 //
+// Rows a hip.set_rows alone writes that are a concatenation of parts along
+// their width (a latent key: its normalized part and its rotated one) are
+// written part by part into their columns of the state's rows, so that no
+// concatenated row is made and each part's preparation is its write's.
+//
 //===----------------------------------------------------------------------===//
 
 #include "GgmlToHipUtils.h"
@@ -58,43 +63,60 @@ bool onlyReadBy(Value value, Operation *reader) {
 struct Chain {
   Value source;
   SmallVector<Operation *> reshapes;
+  // Reshapes of the chain's values only shape queries read, through more
+  // such reshapes (an extent read off a reshape of the rows): each holds the
+  // chain's elements.
+  SmallVector<Operation *> shapeReshapes;
 };
+
+/// Whether `op` is a reshape only shape queries read, through more such
+/// reshapes; they are appended to `found`, readers first.
+bool onlyShapesRead(Operation *op, SmallVectorImpl<Operation *> &found) {
+  if (!isa<tensor::ReshapeOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp,
+           tensor::CastOp>(op))
+    return false;
+  for (Operation *user : op->getResult(0).getUsers())
+    if (!isa<tensor::DimOp>(user) && !onlyShapesRead(user, found))
+      return false;
+  found.push_back(op);
+  return true;
+}
+
+/// Whether `value`'s only readers are `reader`, shape queries of it and
+/// reshapes of it only shape queries read (appended to `shapeReshapes`).
+bool onlyReadBy(Value value, Operation *reader,
+                SmallVectorImpl<Operation *> &shapeReshapes) {
+  for (Operation *user : value.getUsers())
+    if (user != reader && !isa<tensor::DimOp>(user) &&
+        !onlyShapesRead(user, shapeReshapes))
+      return false;
+  return true;
+}
 
 std::optional<Chain> exclusiveChain(Value value, Operation *reader) {
   Chain chain;
   chain.source = throughReshapes(value, chain.reshapes);
   Operation *next = reader;
   for (Operation *reshape : chain.reshapes) {
-    if (!onlyReadBy(reshape->getResult(0), next))
+    if (!onlyReadBy(reshape->getResult(0), next, chain.shapeReshapes))
       return std::nullopt;
     next = reshape;
   }
-  if (!onlyReadBy(chain.source, next))
+  if (!onlyReadBy(chain.source, next, chain.shapeReshapes))
     return std::nullopt;
   return chain;
 }
 
-/// The product of `type`'s static extents.
-int64_t staticProduct(RankedTensorType type) {
-  int64_t product = 1;
-  for (int64_t extent : type.getShape())
-    if (!ShapedType::isDynamic(extent))
-      product *= extent;
-  return product;
-}
-
-/// Points the shape queries of a chain about to go at `base`, the value its
-/// rows came from: each of the chain's values holds `base`'s elements, so
-/// its one dynamic extent is their count over its static ones'.
-void redirectExtents(PatternRewriter &rewriter, const Chain &chain,
-                     Value base) {
-  auto baseType = cast<RankedTensorType>(base.getType());
-  std::optional<int64_t> baseDynamic;
-  for (int64_t i : llvm::seq<int64_t>(baseType.getRank()))
-    if (baseType.isDynamicDim(i))
-      baseDynamic = i;
+/// Points the shape queries of a chain about to go at `elements`, the count
+/// of elements each of the chain's values holds (null when unknown): a
+/// value's one dynamic extent is that count over its static extents'
+/// product.
+void redirectExtentsTo(PatternRewriter &rewriter, const Chain &chain,
+                       llvm::function_ref<Value(Location)> elements) {
   SmallVector<Value> values{chain.source};
   for (Operation *reshape : llvm::reverse(chain.reshapes))
+    values.push_back(reshape->getResult(0));
+  for (Operation *reshape : chain.shapeReshapes)
     values.push_back(reshape->getResult(0));
   for (Value value : values) {
     auto type = cast<RankedTensorType>(value.getType());
@@ -112,40 +134,42 @@ void redirectExtents(PatternRewriter &rewriter, const Chain &chain,
                                     rewriter, loc, type.getDimSize(*index)));
         continue;
       }
-      if (type.getNumDynamicDims() != 1 || baseType.getNumDynamicDims() > 1)
+      if (type.getNumDynamicDims() != 1)
         continue;
-      // The base's element count, then this value's dynamic share of it.
-      Value elements = arith::ConstantIndexOp::create(rewriter, loc,
-                                                      staticProduct(baseType));
-      if (baseDynamic)
-        elements = arith::MulIOp::create(
-            rewriter, loc,
-            tensor::DimOp::create(rewriter, loc, base, *baseDynamic), elements);
+      Value count = elements(loc);
+      if (!count)
+        continue;
       Value extent = arith::DivUIOp::create(
-          rewriter, loc, elements,
+          rewriter, loc, count,
           arith::ConstantIndexOp::create(rewriter, loc, staticProduct(type)));
       rewriter.replaceOp(dim, extent);
     }
   }
 }
 
+/// redirectExtentsTo the element count of `base`, the value the chain's rows
+/// came from.
+void redirectExtents(PatternRewriter &rewriter, const Chain &chain,
+                     Value base) {
+  const bool counted =
+      cast<RankedTensorType>(base.getType()).getNumDynamicDims() <= 1;
+  redirectExtentsTo(rewriter, chain, [&](Location loc) {
+    return counted ? elementCount(rewriter, loc, base) : Value();
+  });
+}
+
 /// The rows [T, W] `base` holds: T, its element count over W.
 Value rowCount(PatternRewriter &rewriter, Location loc, Value base,
                int64_t width) {
-  auto type = cast<RankedTensorType>(base.getType());
-  Value elements =
-      arith::ConstantIndexOp::create(rewriter, loc, staticProduct(type));
-  for (int64_t i : llvm::seq<int64_t>(type.getRank()))
-    if (type.isDynamicDim(i))
-      elements = arith::MulIOp::create(
-          rewriter, loc, tensor::DimOp::create(rewriter, loc, base, i),
-          elements);
   return arith::DivUIOp::create(
-      rewriter, loc, elements,
+      rewriter, loc, elementCount(rewriter, loc, base),
       arith::ConstantIndexOp::create(rewriter, loc, width));
 }
 
 void eraseChain(PatternRewriter &rewriter, const Chain &chain) {
+  for (Operation *reshape : chain.shapeReshapes)
+    if (reshape->use_empty())
+      rewriter.eraseOp(reshape);
   for (Operation *reshape : chain.reshapes)
     if (reshape->use_empty())
       rewriter.eraseOp(reshape);
@@ -348,12 +372,86 @@ struct FuseHeadRowsIntoSetRows final : OpRewritePattern<SetRowsOp> {
     if (rows.getType() != write.getRows().getType())
       rows = tensor::CastOp::create(rewriter, loc, write.getRows().getType(),
                                     rows);
-    auto fused = SetRowsOp::create(
-        rewriter, loc, write.getResultTypes(), write.getCtx(), rows,
-        write.getIndices(), write.getDestination(), cos, sin, weight,
-        write.getOutput(), interleaved, heads, rotary, epsilon);
+    auto fused =
+        SetRowsOp::create(rewriter, loc, write.getResultTypes(), write.getCtx(),
+                          rows, write.getIndices(), write.getDestination(), cos,
+                          sin, weight, write.getOutput(), interleaved, heads,
+                          rotary, epsilon, write.getColumnOffset());
     rewriter.replaceOp(write, fused.getResults());
     redirectExtents(rewriter, *chain, base);
+    eraseChain(rewriter, *chain);
+    return success();
+  }
+};
+
+/// Rows a hip.set_rows alone writes, a tensor.concat of parts along the rows'
+/// width: a write of each part into its columns of the state's rows, each
+/// write's state the one before's (written in place). The parts' own
+/// preparations then fold into their writes.
+struct SplitConcatenatedSetRows final : OpRewritePattern<SetRowsOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(SetRowsOp write,
+                                PatternRewriter &rewriter) const override {
+    if (write.getCos() || write.getNorm() || !write.hasPureTensorSemantics())
+      return rewriter.notifyMatchFailure(write, "requires a plain write");
+    std::optional<Chain> chain = exclusiveChain(write.getRows(), write);
+    auto concat = chain ? chain->source.getDefiningOp<tensor::ConcatOp>()
+                        : tensor::ConcatOp();
+    if (!concat)
+      return rewriter.notifyMatchFailure(write, "the rows are not a concat");
+    auto concatType = cast<RankedTensorType>(concat.getType());
+    const int64_t width =
+        cast<RankedTensorType>(write.getRows().getType()).getDimSize(1);
+    // Reshapes keep the elements' order: when the concat's rows are the
+    // written rows' width, row t of one is row t of the other.
+    if (static_cast<int64_t>(concat.getDim()) != concatType.getRank() - 1 ||
+        concatType.isDynamicDim(concatType.getRank() - 1) ||
+        concatType.getShape().back() != width ||
+        concatType.getNumDynamicDims() > 1)
+      return rewriter.notifyMatchFailure(write,
+                                         "requires a concat of row parts");
+    for (Value part : concat.getInputs())
+      if (!cast<RankedTensorType>(part.getType()).getElementType().isF32())
+        return rewriter.notifyMatchFailure(write, "requires F32 parts");
+
+    Location loc = write.getLoc();
+    rewriter.setInsertionPoint(write);
+    const Value first = concat.getInputs().front();
+    const int64_t firstWidth =
+        cast<RankedTensorType>(first.getType()).getShape().back();
+    Value tokens = rowCount(rewriter, loc, first, firstWidth);
+    Value state = write.getDestination();
+    Value output = write.getOutput();
+    int64_t offset = write.getColumnOffset();
+    for (Value part : concat.getInputs()) {
+      const int64_t partWidth =
+          cast<RankedTensorType>(part.getType()).getShape().back();
+      Value rows = asRows(rewriter, loc, part, tokens, partWidth);
+      auto rowsType = cast<RankedTensorType>(rows.getType());
+      auto writtenType = cast<RankedTensorType>(write.getRows().getType());
+      if (rowsType.isDynamicDim(0) != writtenType.isDynamicDim(0))
+        rows = tensor::CastOp::create(
+            rewriter, loc,
+            RankedTensorType::get({writtenType.getDimSize(0), partWidth},
+                                  rowsType.getElementType()),
+            rows);
+      auto partWrite = SetRowsOp::create(
+          rewriter, loc, write.getResultTypes(), write.getCtx(), rows,
+          write.getIndices(), state, Value(), Value(), Value(), output,
+          /*interleaved=*/0, /*rope_heads=*/1, /*rotary_dim=*/0, APFloat(0.0f),
+          offset);
+      // The next part goes into the rows this one wrote, in place.
+      state = output = partWrite.getResultTensors().front();
+      offset += partWidth;
+    }
+    rewriter.replaceOp(write, state);
+    // The concat's rows are the first part's, each `width` wide.
+    redirectExtentsTo(rewriter, *chain, [&](Location at) {
+      return arith::MulIOp::create(
+          rewriter, at, rowCount(rewriter, at, first, firstWidth),
+          arith::ConstantIndexOp::create(rewriter, at, width));
+    });
     eraseChain(rewriter, *chain);
     return success();
   }
@@ -412,8 +510,8 @@ struct FoldQueryScale final : OpRewritePattern<TokenMajorGqaOp> {
 } // namespace
 
 void populateHipHeadRowsFusionPatterns(RewritePatternSet &patterns) {
-  patterns.add<FormHeadNormRope, FuseHeadRowsIntoSetRows, FoldQueryScale>(
-      patterns.getContext());
+  patterns.add<FormHeadNormRope, FuseHeadRowsIntoSetRows,
+               SplitConcatenatedSetRows, FoldQueryScale>(patterns.getContext());
 }
 
 } // namespace hip

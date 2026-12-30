@@ -112,6 +112,28 @@ inline bool isPlainQuantize(QuantizeQ8_1Op quantize) {
          quantize.getInputScale().convertToFloat() == 1.0f;
 }
 
+/// The product of `type`'s static extents.
+inline int64_t staticProduct(RankedTensorType type) {
+  int64_t product = 1;
+  for (int64_t extent : type.getShape())
+    if (!ShapedType::isDynamic(extent))
+      product *= extent;
+  return product;
+}
+
+/// The element count of `value`, a ranked tensor.
+inline Value elementCount(OpBuilder &builder, Location loc, Value value) {
+  auto type = cast<RankedTensorType>(value.getType());
+  Value elements =
+      arith::ConstantIndexOp::create(builder, loc, staticProduct(type));
+  for (int64_t i : llvm::seq<int64_t>(type.getRank()))
+    if (type.isDynamicDim(i))
+      elements = arith::MulIOp::create(
+          builder, loc, tensor::DimOp::create(builder, loc, value, i),
+          elements);
+  return elements;
+}
+
 /// Create a DPS tensor.empty whose dynamic extents are taken positionally
 /// from a same-rank shaped value.
 inline Value createGgmlEmptyTensor(OpBuilder &builder, Location loc,

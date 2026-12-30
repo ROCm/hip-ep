@@ -6,7 +6,8 @@
 // hip.token_major_gqa: their printed forms parse back, and their verifiers.
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
 // hip.kquant_mul_mat_id_*, hip.moe_route, hip.token_major_gqa and
-// hip.ssm_scan: their printed forms parse back, and their verifiers.
+// hip.ssm_scan: their printed forms parse back, and their verifiers; and
+// hip.set_rows into columns of wider state rows.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -712,4 +713,34 @@ func.func @select_top_k_too_many(%ctx: !hip.context, %x: tensor<4x16xf32>,
   %r = hip.select_top_k(%ctx) ins(%x : tensor<4x16xf32>)
       outs(%picks : tensor<4x32xi32>) : tensor<4x32xi32>
   return
+}
+
+// -----
+
+// Rows written into columns of wider state rows: a part of a row.
+// CHECK-LABEL: func.func @set_rows_columns
+// CHECK: hip.set_rows
+// CHECK-SAME: column_offset = 16 : i64
+func.func @set_rows_columns(%ctx: !hip.context, %rows: tensor<3x8xf32>,
+                            %ids: tensor<3xi64>, %state: tensor<8x24xf16>)
+    -> tensor<8x24xf16> {
+  %r = hip.set_rows(%ctx) ins(%rows, %ids, %state
+      : tensor<3x8xf32>, tensor<3xi64>, tensor<8x24xf16>)
+      outs(%state : tensor<8x24xf16>) {column_offset = 16 : i64}
+      : tensor<8x24xf16>
+  return %r : tensor<8x24xf16>
+}
+
+// -----
+
+func.func @set_rows_columns_past_row(%ctx: !hip.context, %rows: tensor<3x8xf32>,
+                                     %ids: tensor<3xi64>,
+                                     %state: tensor<8x24xf16>)
+    -> tensor<8x24xf16> {
+  // expected-error @+1 {{requires the rows' static width within the state's from column_offset}}
+  %r = hip.set_rows(%ctx) ins(%rows, %ids, %state
+      : tensor<3x8xf32>, tensor<3xi64>, tensor<8x24xf16>)
+      outs(%state : tensor<8x24xf16>) {column_offset = 20 : i64}
+      : tensor<8x24xf16>
+  return %r : tensor<8x24xf16>
 }
