@@ -43,9 +43,14 @@ on:
         description: >-
           Record success without the GPU suites. Set when the diff cannot
           change what they run: documentation only, or build-required.yml's
-          gpu output is false.
+          gpu output is false. Also set, with skip_reason, for a pull request
+          that may not use the GPU runners (board_access in windows-build.yml).
         type: boolean
         default: false
+      skip_reason:
+        description: Why docs_only is set, when it is not the diff.
+        type: string
+        default: ""
       priority:
         description: >-
           Use StrixHalo-PQ for gpu_suites and vlm_benchmark and Strix-PQ for
@@ -148,8 +153,10 @@ jobs:
       - name: Diff does not need the GPU suites
         if: ${{ inputs.docs_only }}
         shell: bash
+        env:
+          SKIP_REASON: ${{ inputs.skip_reason }}
         run: |
-          echo "No change to what the GPU suites run; see build_required / detect."
+          echo "${SKIP_REASON:-No change to what the GPU suites run; see build_required / detect.}"
           echo "gpu_test / gpu_suites succeeded without the GPU suites."
 
       - name: Clean workspace
@@ -1676,10 +1683,11 @@ jobs:
       - name: Check GenAI accuracy results
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
           RESULT: ${{ needs.genai_accuracy.result }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "No change to what the GPU suites run: GenAI accuracy skipped."
+            echo "GenAI accuracy skipped: ${SKIP_REASON:-no change to what the GPU suites run.}"
             exit 0
           fi
           if [ "$RESULT" = "success" ]; then
@@ -1707,6 +1715,7 @@ jobs:
         shell: bash
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
           GPU_SUITES: ${{ needs.gpu_suites.result }}
           VLM_BENCHMARK: ${{ needs.vlm_benchmark.result }}
           PERF_SUMMARY: ${{ needs.perf_summary.result }}
@@ -1722,7 +1731,7 @@ jobs:
           }
           check gpu_suites "$GPU_SUITES"
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "No change to what the GPU suites run: they were skipped."
+            echo "GPU suites skipped: ${SKIP_REASON:-no change to what they run.}"
             exit "$failed"
           fi
           check vlm_benchmark "$VLM_BENCHMARK"
