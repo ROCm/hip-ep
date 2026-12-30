@@ -1260,6 +1260,8 @@ struct UtSlots {
   std::array<char *, 8> pool{};
   std::vector<int32_t> slot_of;
   QMoEExpertHook hook{};
+  bool planned = true;
+  size_t planned_bytes = 0;
 
   void place(unsigned seed, int64_t placement) {
     std::vector<int32_t> rows(slots);
@@ -1358,18 +1360,25 @@ static bool runSlotCase(const Case &c, unsigned seed) {
     }
   }
   const uint64_t rows = static_cast<uint64_t>(c.m) * c.topk;
+  // Single-token GeGLU also covers the first call's workspace sizing, which
+  // assumes the largest slot pool.
+  s.planned = !c.geglu;
+  const int64_t sized_slots = s.planned ? s.slots : kQMoEMaxPoolSlots;
   const uint64_t unpacked_zp =
-      c.zp ? static_cast<uint64_t>(s.slots) *
+      c.zp ? static_cast<uint64_t>(sized_slots) *
                  (w1.n * w1.groups + w2.n * w2.groups)
            : 0;
   state.bytes = static_cast<size_t>(
       2 * (rows * (16 * static_cast<uint64_t>(c.h + c.inter) + 512) +
-           static_cast<uint64_t>(s.slots + 1) * 256) +
+           static_cast<uint64_t>(sized_slots + 1) * 256) +
       unpacked_zp);
   HIP_CHECK(hipMalloc(&state.scratch, state.bytes));
   utSlots = &s;
 
-  const hipdnn_qmoe_offload_t offload{};
+  hipdnn_qmoe_offload_t offload{};
+  for (size_t j = 0; j < s.tables.size(); ++j) {
+    offload.constants[j] = s.tables[j].empty() ? -1 : 0;
+  }
   int status = 0;
   bool correct = true;
   double worstL2 = 0;
@@ -1386,6 +1395,11 @@ static bool runSlotCase(const Case &c, unsigned seed) {
     HIP_CHECK(hipStreamSynchronize(state.stream));
     if (rc && !status) {
       status = rc;
+    }
+    if (c.geglu && state.scratch_requested > s.planned_bytes) {
+      std::fprintf(stderr, "%s: sized %zu workspace bytes, used %zu\n",
+                   shape.c_str(), s.planned_bytes, state.scratch_requested);
+      correct = false;
     }
     const auto got = from_device(dy, ref.size());
     double error = 0, square = 0;
@@ -1609,7 +1623,7 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu_supports_shape utGegluSupportsShape
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
-int qmoe_expert_cache_run(RuntimeState *, const hipdnn_qmoe_offload_t *,
+int qmoe_expert_cache_run(RuntimeState *state, const hipdnn_qmoe_offload_t *,
                           int64_t,
                           int (*run)(void *, const void *const[8],
                                      const QMoEExpertHook *),
@@ -1617,10 +1631,16 @@ int qmoe_expert_cache_run(RuntimeState *, const hipdnn_qmoe_offload_t *,
   if (!utSlots) {
     return -1;
   }
+  if (!utSlots->planned) {
+    utSlots->planned = true;
+    utSlots->planned_bytes = state->scratch_requested;
+  }
   const void *tables[8] = {};
   for (size_t j = 0; j < utSlots->pool.size(); ++j) {
     tables[j] = utSlots->pool[j];
   }
   return run(ctx, tables, &utSlots->hook);
 }
-bool qmoe_expert_cache_planned(const RuntimeState *) { return true; }
+bool qmoe_expert_cache_planned(const RuntimeState *) {
+  return !utSlots || utSlots->planned;
+}

@@ -769,8 +769,13 @@ int wrap_qmoe(RuntimeState *state, const void *input, const void *router_probs,
     // the largest hook, whose workspace bounds the one the call will ask for.
     const QMoEExpertHook largest = {
         std::max<int64_t>(num_experts, kQMoEMaxPoolSlots), nullptr, nullptr};
+    // Only presence matters for sizing: offloaded operands arrive as null.
+    const void *sizing[8] = {};
+    for (int i = 0; i < 8; ++i) {
+      sizing[i] = offload->constants[i] >= 0 ? offload : nullptr;
+    }
     size_t scratch = 0;
-    if (run(operands, &largest, &scratch) == 0 &&
+    if (run(sizing, &largest, &scratch) == 0 &&
         hipdnn_ep_state_ensure_workspace(state, scratch) != 0) {
       return flagFailure(state, -1);
     }
