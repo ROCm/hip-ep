@@ -515,6 +515,8 @@ file(GLOB _gunzip_test_tables CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/tools/problem-cache/lut/*.fb")
 set(_gunzip_test_args "")
 foreach(_fb IN LISTS _gunzip_test_tables)
+  # The glob notices new files only; this one repacks a table that changed.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
   get_filename_component(_stem ${_fb} NAME_WE)
   file(ARCHIVE_CREATE OUTPUT ${_gunzip_test_dir}/${_stem}.fb.gz PATHS ${_fb}
     FORMAT raw COMPRESSION GZip COMPRESSION_LEVEL 9)
