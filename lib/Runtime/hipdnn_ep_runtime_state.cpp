@@ -708,7 +708,8 @@ static hipError_t state_device_alloc(RuntimeState *state, void **ptr,
         return reservation.reclaim(missing);
       },
       may_reclaim);
-  if (err != hipSuccess && may_reclaim && reservation.give_up_margin()) {
+  if (err == hipErrorOutOfMemory && may_reclaim &&
+      reservation.give_up_margin()) {
     err = allocate();
   }
   if (err != hipSuccess) {
