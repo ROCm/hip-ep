@@ -610,13 +610,21 @@ struct RuntimeState {
   void *scratch = nullptr;
   size_t bytes = 0;
   size_t scratch_requested = 0;
+  bool counters_requested = false;
+  bool deny_counters = false;
   hipdnn_ep_real::ZpUnpackCache cache;
 };
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *state) {
   return state->stream;
 }
 extern "C" void *hipdnn_ep_state_get_workspace(RuntimeState *state) {
-  return state->scratch;
+  const size_t counter_bytes =
+      (HIP_QMOE_MID_COUNTERS * sizeof(uint32_t) + 63) & ~size_t(63);
+  return static_cast<char *>(state->scratch) + counter_bytes;
+}
+extern "C" void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state) {
+  state->counters_requested = true;
+  return state->deny_counters ? nullptr : state->scratch;
 }
 extern "C" int hipdnn_ep_state_ensure_workspace(RuntimeState *state,
                                               size_t bytes) {
@@ -684,6 +692,10 @@ int wrap_qmoe(RuntimeState *, const void *, const void *, const void *,
 struct Case {
   int64_t m = 1, h = 128, inter = 128, experts = 8, topk = 2, gs = 32;
   int64_t fc1_bias = 1, fc2_bias = 1, zp = 0, normalize = 1, router_weights = 0;
+  // Launch each token on its own, as HIPDNN_EP_QMOE_BURST=0 does.
+  bool per_token = false;
+  // Place both scale tensors 2 bytes past an aligned address.
+  bool offset_scales = false;
   std::string routing = "balanced";
   bool geglu = false;
   std::optional<bool> expect_geglu_fused;
@@ -995,7 +1007,15 @@ static int utGegluDecode(void *stream, Args... args) {
   return hip_qmoe_decode_geglu(stream, args...);
 }
 
+// The production switch caches its environment variable for the whole process,
+// so a per-token case overrides it here.
+static bool forcePerToken;
+static bool utQmoeBurstEnabled() {
+  return !forcePerToken && hipdnn_ep_qmoe_burst_enabled();
+}
+
 static bool runCase(const Case &c, int iters, unsigned seed) {
+  forcePerToken = c.per_token;
   const std::string shape =
       "M" + std::to_string(c.m) + "_H" + std::to_string(c.h) + "_I" +
       std::to_string(c.inter) + "_E" + std::to_string(c.experts) + "_k" +
@@ -1004,7 +1024,8 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
       std::to_string(c.zp) + "_norm" + std::to_string(c.normalize) + "_rw" +
       std::to_string(c.router_weights) + "_" + c.routing + "_alpha" +
       std::to_string(c.alpha) + "_beta" + std::to_string(c.beta) + "_limit" +
-      std::to_string(c.limit);
+      std::to_string(c.limit) + (c.per_token ? "_pertoken" : "") +
+      (c.offset_scales ? "_offsetscales" : "");
   hipdnn_ep_test::timing::CaseScope timing_case("qmoe/Xfp16_Wu4_Yfp16", shape, "wrap_qmoe");
   auto x = values<uint16_t>(c.m * c.h, seed, -0.5f, 0.5f);
   auto logits = values<uint16_t>(c.m * c.experts, seed + 1, -2.0f, 2.0f);
@@ -1059,11 +1080,16 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   auto *dl = to_device(routes);
   auto *dr = to_device(rw);
   auto *dw1 = to_device(w1.packed);
-  auto *ds1 = to_device(w1.scales);
+  const size_t scale_lead = c.offset_scales ? 1 : 0;
+  auto scalesToDevice = [&](std::vector<uint16_t> scales) {
+    scales.insert(scales.begin(), scale_lead, uint16_t{0});
+    return to_device(scales) + scale_lead;
+  };
+  auto *ds1 = scalesToDevice(w1.scales);
   auto *dz1 = to_device(w1.zeros);
   auto *db1 = to_device(w1.bias);
   auto *dw2 = to_device(w2.packed);
-  auto *ds2 = to_device(w2.scales);
+  auto *ds2 = scalesToDevice(w2.scales);
   auto *dz2 = to_device(w2.zeros);
   auto *db2 = to_device(w2.bias);
   uint16_t *dy = nullptr;
@@ -1071,13 +1097,17 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   RuntimeState state;
   HIP_CHECK(hipStreamCreate(&state.stream));
   const uint64_t rows = static_cast<uint64_t>(c.m) * c.topk;
+  // The wrapper keeps the dp4a decode's group counters at the front.
+  const size_t counter_bytes =
+      (HIP_QMOE_MID_COUNTERS * sizeof(uint32_t) + 63) & ~size_t(63);
   const uint64_t arena =
       rows * (16 * static_cast<uint64_t>(c.h + c.inter) + 512) +
-      static_cast<uint64_t>(c.experts + 1) * 256;
+      static_cast<uint64_t>(c.experts + 1) * 256 + counter_bytes;
   if (arena > std::numeric_limits<size_t>::max())
     throw std::invalid_argument("QMoE scratch overflow");
   state.bytes = static_cast<size_t>(arena);
   HIP_CHECK(hipMalloc(&state.scratch, state.bytes));
+  HIP_CHECK(hipMemset(state.scratch, 0, state.bytes));
   int status = 0;
   auto launch = [&](const hipdnn_ep_test::ColdCopies *copies, int i) {
     auto part = [&](size_t n, const void *original) {
@@ -1163,17 +1193,25 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
       if (!std::isfinite(value) || std::abs(delta) > tol)
         correct = false;
     }
-    // The production wrapper's first scratch views are its routing indices and
-    // weights. Check all of them independently, in addition to the full output.
+    // After the counters, the production wrapper's first scratch views are its
+    // routing indices and weights. Check all of them independently, in
+    // addition to the full output.
+    const char *views =
+        static_cast<const char *>(state.scratch) + counter_bytes;
     const auto indices = from_device(
-        static_cast<const int32_t *>(state.scratch), selected.size());
+        reinterpret_cast<const int32_t *>(views), selected.size());
     const size_t weights_offset =
         (selected.size() * sizeof(int32_t) + 63) & ~size_t(63);
     const auto route_weights = from_device(
-        reinterpret_cast<const uint16_t *>(
-            static_cast<const char *>(state.scratch) + weights_offset),
+        reinterpret_cast<const uint16_t *>(views + weights_offset),
         selected_weights.size());
     if (indices != selected)
+      correct = false;
+    // Every call, timed ones included, has to hand the counters back at zero.
+    const auto counters = from_device(
+        static_cast<const uint32_t *>(state.scratch), HIP_QMOE_MID_COUNTERS);
+    if (std::any_of(counters.begin(), counters.end(),
+                    [](uint32_t v) { return v != 0; }))
       correct = false;
     for (size_t i = 0; i < selected_weights.size(); ++i)
       if (std::abs(real(route_weights[i]) - real(selected_weights[i])) > 0.001)
@@ -1210,7 +1248,9 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   if (c.check_fc_reuse) {
     // Simulate an intervening workspace user outside the timed section.
     // Enqueue the overwrite and QMoE back-to-back, with no host fence.
-    HIP_CHECK(hipMemsetAsync(state.scratch, 0xff, state.bytes, state.stream));
+    // The counters ahead of the workspace are not shared with other ops.
+    HIP_CHECK(hipMemsetAsync(static_cast<char *>(state.scratch) + counter_bytes,
+                             0xff, state.bytes - counter_bytes, state.stream));
     launch(nullptr, 0);
     HIP_CHECK(hipStreamSynchronize(state.stream));
     verify(ref);
@@ -1221,6 +1261,60 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
     if (state.scratch_requested >= separate) {
       std::fprintf(stderr, "%s: expected scratch below %zu bytes, got %zu\n",
                    shape.c_str(), separate, state.scratch_requested);
+      correct = false;
+    }
+  }
+  // The counters are an allocation of their own, so a path that cannot use them
+  // must not ask for them.
+  const bool wants_counters = dp4a && (c.m == 1 || !utQmoeBurstEnabled());
+  if (state.counters_requested != wants_counters) {
+    std::fprintf(stderr, "%s: mid counters %s\n", shape.c_str(),
+                 wants_counters ? "not requested" : "requested needlessly");
+    correct = false;
+  }
+  if (wants_counters) {
+    // They are optional: without them the output is the same.
+    state.deny_counters = true;
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+    state.deny_counters = false;
+  }
+  // The FC1 row kernel has to count on the counters it uses to quantize the
+  // slot activations.
+  if (wants_counters && c.gs == 32 && (c.h == 2048 || c.h == 4096) &&
+      !c.offset_scales) {
+    // Last, because counters that do not start at zero spoil the output.
+    HIP_CHECK(hipMemset(state.scratch, 0xff,
+                        HIP_QMOE_MID_COUNTERS * sizeof(uint32_t)));
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    const auto counters = from_device(
+        static_cast<const uint32_t *>(state.scratch), HIP_QMOE_MID_COUNTERS);
+    if (std::all_of(counters.begin(), counters.end(),
+                    [](uint32_t v) { return v == UINT32_MAX; })) {
+      std::fprintf(stderr, "%s: FC1 did not quantize the slot activations\n",
+                   shape.c_str());
+      correct = false;
+    }
+  }
+  if (c.offset_scales) {
+    // The timed launches read aligned copies; check the offset buffers.
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+    // Only the FC1 row kernel writes the counters, so a pattern that survives
+    // the call shows that the kernel without vector loads ran instead.
+    HIP_CHECK(hipMemset(state.scratch, 0xff,
+                        HIP_QMOE_MID_COUNTERS * sizeof(uint32_t)));
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    const auto counters = from_device(
+        static_cast<const uint32_t *>(state.scratch), HIP_QMOE_MID_COUNTERS);
+    if (std::any_of(counters.begin(), counters.end(),
+                    [](uint32_t v) { return v != UINT32_MAX; })) {
+      std::fprintf(stderr, "%s: FC1 row kernel ran on unaligned scales\n",
+                   shape.c_str());
       correct = false;
     }
   }
@@ -1236,11 +1330,11 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
   HIP_CHECK(hipFree(dl));
   HIP_CHECK(hipFree(dr));
   HIP_CHECK(hipFree(dw1));
-  HIP_CHECK(hipFree(ds1));
+  HIP_CHECK(hipFree(ds1 - scale_lead));
   HIP_CHECK(hipFree(dz1));
   HIP_CHECK(hipFree(db1));
   HIP_CHECK(hipFree(dw2));
-  HIP_CHECK(hipFree(ds2));
+  HIP_CHECK(hipFree(ds2 - scale_lead));
   HIP_CHECK(hipFree(dz2));
   HIP_CHECK(hipFree(db2));
   HIP_CHECK(hipFree(dy));
@@ -1392,6 +1486,59 @@ int main(int argc, char **argv) {
         c.check_fc_reuse = true;
         cases.push_back(c);
       }
+      // Single-token top-8 at inter < 512, whose FC2 gives each slot a
+      // 16-lane segment.
+      for (int64_t inter : {128, 256})
+        for (int zp : {0, 1}) {
+          Case c;
+          c.h = 256;
+          c.inter = inter;
+          c.experts = 16;
+          c.topk = 8;
+          c.zp = zp;
+          c.fc2_bias = zp;
+          cases.push_back(c);
+        }
+      // Single-token rows of 64/128 groups (FC1) and 16/32 groups (FC2),
+      // which take the row- and slot-major kernels. k=3 leaves the second
+      // slot group of the FC2 block a shorter walk than the first.
+      const int64_t slot_major[][4] = {
+          {2048, 512, 16, 8}, {4096, 1024, 8, 4}, {2048, 512, 8, 3}};
+      for (const auto &g : slot_major)
+        for (int zp : {0, 1}) {
+          Case c;
+          c.h = g[0];
+          c.inter = g[1];
+          c.experts = g[2];
+          c.topk = g[3];
+          c.zp = zp;
+          c.fc1_bias = zp;
+          c.fc2_bias = 1 - zp;
+          cases.push_back(c);
+        }
+      // Several tokens launched one at a time, sharing the counters.
+      for (int64_t m : {2, 8}) {
+        Case c;
+        c.m = m;
+        c.h = slot_major[0][0];
+        c.inter = slot_major[0][1];
+        c.experts = slot_major[0][2];
+        c.topk = slot_major[0][3];
+        c.per_token = true;
+        cases.push_back(c);
+      }
+      // The same decode on scales the row kernels cannot load as vectors. The
+      // per-token path hands over the counters that show which kernel ran.
+      for (int i = 0; i < 2; ++i) {
+        Case c;
+        c.h = slot_major[i][0];
+        c.inter = slot_major[i][1];
+        c.experts = slot_major[i][2];
+        c.topk = slot_major[i][3];
+        c.offset_scales = true;
+        c.per_token = true;
+        cases.push_back(c);
+      }
     }
     for (const Case &c : cases)
       validate(c);
@@ -1414,6 +1561,7 @@ int main(int argc, char **argv) {
 #undef HIP_CHECK
 #define hip_qmoe_decode_geglu_supports_shape utGegluSupportsShape
 #define hip_qmoe_decode_geglu utGegluDecode
+#define hipdnn_ep_qmoe_burst_enabled utQmoeBurstEnabled
 #include "../../../../real/qmoe.cpp"
 int qmoe_expert_cache_run(RuntimeState *, const hipdnn_qmoe_offload_t *,
                           int64_t,

@@ -1180,6 +1180,7 @@ static int initialize_state_handles(RuntimeState **out_state,
   state->kv_mirror_stream = nullptr;
   state->qmoe_host_scratch = nullptr;
   state->qmoe_host_scratch_size = 0;
+  state->qmoe_mid_counters = nullptr;
   state->qmoe_amd_scratch = nullptr;
   state->qmoe_amd_scratch_size = 0;
   state->qmoe_amd_host_scratch = nullptr;
@@ -1844,9 +1845,12 @@ int hipdnn_ep_state_cleanup(RuntimeState *state) {
     HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->workspace));
   }
 
-  // Free the QMoE pinned host mirror (if allocated).
+  // Free the QMoE pinned host mirror and decode counters (if allocated).
   if (state->qmoe_host_scratch) {
     HIP_CLEANUP(hipHostFree(state->qmoe_host_scratch));
+  }
+  if (state->qmoe_mid_counters) {
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_mid_counters));
   }
 
   // Free com.amd qmoe device scratch + pinned host mirror (if allocated)
@@ -2795,6 +2799,33 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size) {
 
 int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size) {
   return ensure_workspace(state, needed_size, false);
+}
+
+// Zero-initialized device counters for dp4a QMoE decode. Kept out of the shared
+// workspace so other operators cannot clobber them between QMoE calls. The
+// decode runs without them, so a refusal does not reclaim expert pools.
+void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state) {
+  if (!state)
+    return nullptr;
+  if (state->qmoe_mid_counters)
+    return state->qmoe_mid_counters;
+  const size_t bytes = 1024 * sizeof(uint32_t);
+  if (state_device_alloc(state, &state->qmoe_mid_counters, bytes,
+                         /*may_reclaim=*/false) != hipSuccess) {
+    RUNTIME_DEBUG_LOG("hipdnn_ep_state_get_qmoe_mid_counters: no spare memory "
+                      "for %zu bytes\n",
+                      bytes);
+    return nullptr;
+  }
+  if (hipMemsetAsync(state->qmoe_mid_counters, 0, bytes, state->stream) !=
+      hipSuccess) {
+    fprintf(stderr,
+            "hipdnn_ep_state_get_qmoe_mid_counters: hipMemsetAsync failed\n");
+    HIP_CLEANUP(hipdnn_ep_state_device_free(state, state->qmoe_mid_counters));
+    state->qmoe_mid_counters = nullptr;
+    return nullptr;
+  }
+  return state->qmoe_mid_counters;
 }
 
 // Pinned host mirror used for the small (k * sizeof(int32_t) + k * elem_size)

@@ -412,6 +412,12 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
 // Optional scratch may use spare memory without reclaiming expert pools.
 int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size);
 
+// Zero-initialized device counters for dp4a QMoE decode (allocated on first
+// use, freed on state destroy; every call leaves them zero). Optional: returns
+// NULL rather than reclaim expert pools, and the decode then quantizes the slot
+// activations in a launch of its own.
+void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state);
+
 // Pinned host mirror for QMoE routing readback.
 void *hipdnn_ep_state_get_qmoe_host_scratch(RuntimeState *state);
 int hipdnn_ep_state_ensure_qmoe_host_scratch(RuntimeState *state,
