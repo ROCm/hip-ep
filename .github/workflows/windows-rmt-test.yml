@@ -27,9 +27,14 @@ on:
       docs_only:
         description: >-
           Record success without running the models. Set when the diff cannot
-          change the build output.
+          change the build output, or, with skip_reason, when the pull request
+          may not use the GPU runners.
         type: boolean
         default: false
+      skip_reason:
+        description: Why docs_only is set, when it is not the diff.
+        type: string
+        default: ""
       rmt_changed:
         description: >-
           The diff changes an input of the rocMLIR path. When false, record
@@ -435,6 +440,7 @@ jobs:
       - name: Check RMT performance results
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
           RMT_CHANGED: ${{ inputs.rmt_changed }}
           EVENT: ${{ github.event_name }}
           PERF: ${{ needs.performance.result }}
@@ -443,7 +449,7 @@ jobs:
           WARNINGS: ${{ needs.report.outputs.warnings }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Documentation-only change: RMT performance skipped."
+            echo "RMT performance skipped: ${SKIP_REASON:-documentation-only change.}"
             exit 0
           fi
           if [ "$EVENT" = "merge_group" ]; then
