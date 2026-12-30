@@ -353,7 +353,7 @@ The loop-carried fallback is authoritative: if a carried body output is still un
 
 The forward walk of step 2 also runs on functions that are not loop bodies, so an interior main-graph value that arrives unranked gets a rank when a rule covers the op that produces it. A rule only assigns a type the lowering of that op can produce. These rules leave extents to run time:
 
-- `Pad` whose `pads` are not constants: the data rank, with each padded axis dynamic. `axes` has to be absent or a constant the lowering reads directly, and `pads` needs two entries per padded axis. The pad lowering then sizes each dynamic axis as input + begin + end from the pads it reads.
+- `Pad` whose `pads` are not constants: the data rank, with each padded axis dynamic. `axes` has to be absent or a constant the lowering reads directly, at least one axis has to be padded, and `pads` needs two entries per padded axis. The pad lowering then sizes each dynamic axis as input + begin + end from the pads it reads.
 
 Any other form stays unranked and remains an explicit conversion failure.
 
