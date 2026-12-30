@@ -13,6 +13,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "TargetDialects.h"
+#include "hip/Conversion/UnsupportedOps.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -213,8 +214,11 @@ public:
     // The proofs read the shape symbols of the entry arguments; the argument
     // attributes are dropped when the conversion is done.
     hip::pytorch::SymbolicShapeScope symbolicShapes;
+    FrozenRewritePatternSet frozen(std::move(patterns));
     LogicalResult converted =
-        applyFullConversion(getOperation(), target, std::move(patterns));
+        applyFullConversion(getOperation(), target, frozen);
+    if (failed(converted))
+      hip::markUnsupportedOps(getOperation(), target, frozen);
     getOperation().walk([](func::FuncOp func) {
       for (unsigned index : llvm::seq(func.getNumArguments()))
         func.removeArgAttr(index, hip::pytorch::kSymbolicShapeArgAttr);

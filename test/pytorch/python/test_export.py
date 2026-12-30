@@ -455,6 +455,27 @@ def test_compare(actual, expected, passed):
     assert runner.compare(actual, expected, cosine=0.999, rel_l2=0.1)[0] is passed
 
 
+def test_runner_no_run_only_compiles(tmp_path, monkeypatch):
+    calls = []
+
+    class Compiled:
+        device = torch.device("cpu")
+
+        def prepare(self, *args, **kwargs):
+            calls.append("prepare")
+
+        def __call__(self, *args, **kwargs):
+            calls.append("run")
+
+    monkeypatch.setattr(runner, "compile_exported", lambda *_, **__: Compiled())
+    pt2 = tmp_path / "model.pt2"
+    torch.export.save(_program(), pt2)
+    assert runner.run(["-m", str(pt2), "--no-run"]) == runner.EXIT_OK
+    assert calls == ["prepare"]
+    with pytest.raises(SystemExit):
+        runner.run(["-m", str(pt2), "--no-run", "--verify"])
+
+
 def _gpu_skip_reason():
     if torch.version.hip is None or not torch.cuda.is_available():
         return "requires ROCm PyTorch and an AMD GPU"

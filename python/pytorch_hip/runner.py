@@ -151,8 +151,12 @@ def _parser():
     parser.add_argument(
         "--device", default="cuda", help="ROCm device (default: current device)"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--verify", action="store_true", help="compare with PyTorch eager"
+    )
+    mode.add_argument(
+        "--no-run", action="store_true", help="compile only, do not run the model"
     )
     parser.add_argument(
         "--cosine",
@@ -193,6 +197,8 @@ def run(argv=None):
     except (ModelSourceError, HipepError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EXIT_ERROR
+    if args.no_run:
+        return EXIT_OK
 
     try:
         with torch.inference_mode():
