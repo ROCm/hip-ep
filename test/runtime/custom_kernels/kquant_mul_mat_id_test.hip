@@ -871,12 +871,13 @@ bool moeWeightedSum(hipStream_t stream, int64_t tokens, bool withBias,
 }
 
 /// An expert id the model does not have: the flag set, NaN written.
-bool outOfRange(hipStream_t stream) {
+bool outOfRange(hipStream_t stream, int64_t tokens) {
   const std::vector<Q4KBlock> weights =
       makeKQuantWeights<Q4KBlock>(kExperts * kN * kBlocksPerRow, 11);
-  Activations activations(stream, 1);
-  const std::vector<int32_t> ids = {0, static_cast<int32_t>(kExperts), 1};
-  std::vector<float> actual(static_cast<size_t>(kSelected * kN));
+  Activations activations(stream, tokens);
+  std::vector<int32_t> ids = makeExpertIds(tokens);
+  ids[1] = static_cast<int32_t>(kExperts);
+  std::vector<float> actual(static_cast<size_t>(tokens * kSelected * kN));
   DeviceBuffer weightDevice(weights.size() * sizeof(Q4KBlock));
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
@@ -887,16 +888,25 @@ bool outOfRange(hipStream_t stream) {
   if (hip_kquant_mul_mat_id_q8_1(
           stream, activations.device.get(), weightDevice.get(),
           static_cast<const int32_t *>(idDevice.get()), /*bias=*/nullptr,
-          static_cast<float *>(outputDevice.get()), 1, 1, kSelected, kExperts,
-          kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.device.get()) != 0 ||
+          static_cast<float *>(outputDevice.get()), tokens, 1, kSelected,
+          kExperts, kN, kK, HIP_KQUANT_FORMAT_Q4_K, flag.device.get()) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "out of range") ||
       !download(actual, outputDevice))
     return false;
   if (flag.read() == 0 || !std::isnan(actual[kN])) {
-    std::fprintf(stderr, "%s: an expert out of range went unnoticed\n",
-                 kTestName);
+    std::fprintf(stderr, "%s: an expert out of range went unnoticed (%lld "
+                         "tokens)\n",
+                 kTestName, static_cast<long long>(tokens));
     return false;
   }
+  // The other routes are still made.
+  for (size_t i = 0; i < actual.size(); ++i)
+    if (i / kN != 1 && !std::isfinite(actual[i])) {
+      std::fprintf(stderr, "%s: route %zu not made beside an expert out of "
+                           "range (%lld tokens)\n",
+                   kTestName, i / kN, static_cast<long long>(tokens));
+      return false;
+    }
   return true;
 }
 
@@ -935,7 +945,11 @@ int main() {
   if (!checkHip(hipStreamCreate(&stream), "hipStreamCreate"))
     return 1;
   bool passed = true;
-  for (int64_t tokens : {int64_t{1}, int64_t{5}, int64_t{130}}) {
+  // One token, a few (each expert's routes at once, in chunks of four at
+  // eight tokens), more routes an expert than the few-token kernel takes,
+  // a prompt's (MMQ where it runs).
+  for (int64_t tokens :
+       {int64_t{1}, int64_t{5}, int64_t{8}, int64_t{16}, int64_t{130}}) {
     passed &= mulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens, 1,
                                  "Q4_K, one route");
     passed &= mulMatId<Q5KBlock>(stream, HIP_KQUANT_FORMAT_Q5_K, tokens, 1,
@@ -1049,7 +1063,8 @@ int main() {
   passed &= moeWeightedSum(stream, 5, /*withBias=*/true,
                            "MMQ weighted-sum epilogue, id out of range",
                            /*outOfRange=*/true);
-  passed &= outOfRange(stream);
+  // One token's routes, and a few tokens' expert by expert.
+  passed &= outOfRange(stream, 1) && outOfRange(stream, 4);
   (void)hipStreamDestroy(stream);
   std::printf("%s: %s\n", kTestName, passed ? "passed" : "FAILED");
   return passed ? 0 : 1;
