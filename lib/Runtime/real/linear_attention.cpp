@@ -30,8 +30,8 @@ static constexpr int64_t kUpdateRuleGatedDelta = 3;
 
 // Every tensor is `type`; no gate prologue. wrap_linear_attention's path for an
 // ordinary op, and the engine its mixed-type fallback runs on widened copies.
-// The fallback calls it per batch row and token block, so it must not publish
-// present_state to the KV mirror; wrap_linear_attention does that once.
+// The fallback calls it per batch row and token block, so the op-level profile,
+// debug log and KV mirror hook live in wrap_linear_attention, not here.
 static int linear_attention_same_type(
     RuntimeState *state, const void *query, const void *key, const void *value,
     const void *past_state, const void *decay, const void *beta, void *output,
@@ -39,37 +39,6 @@ static int linear_attention_same_type(
     int64_t decay_per_key_dim, int64_t beta_per_head, float scale,
     int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
     int64_t dk, int64_t dv, int64_t type) {
-  OP_PROFILE(
-      "linear_attention",
-      [&] {
-        char b[64];
-        snprintf(b, sizeof(b),
-                 "b=%lld,sq=%lld,hq=%lld,hkv=%lld,dk=%lld,dv=%lld",
-                 (long long)B, (long long)seq_len, (long long)Hq,
-                 (long long)Hkv, (long long)dk, (long long)dv);
-        return std::string(b);
-      },
-      state);
-
-  RUNTIME_DEBUG_LOG("[linear_attention] enter: B=%lld seq_len=%lld "
-                    "q_heads=%lld kv_heads=%lld n_k=%lld d_k=%lld d_v=%lld "
-                    "scale=%.6f chunk=%lld rule=%lld type=%s(%lld)\n",
-                    (long long)B, (long long)seq_len, (long long)Hq,
-                    (long long)Hkv, (long long)Nk, (long long)dk, (long long)dv,
-                    (double)scale, (long long)chunk_size,
-                    (long long)update_rule, hipdnn_ep_datatype_name(type),
-                    (long long)type);
-
-  RUNTIME_DEBUG_LOG("[linear_attention] layout: decay_per_key_dim=%lld "
-                    "beta_per_head=%lld\n",
-                    (long long)decay_per_key_dim, (long long)beta_per_head);
-
-  RUNTIME_DEBUG_LOG("[linear_attention] ptrs: query=%p key=%p value=%p "
-                    "past_state=%p decay=%p beta=%p output=%p "
-                    "present_state=%p\n",
-                    query, key, value, past_state, decay, beta, output,
-                    present_state);
-
   if (type != HIPDNN_EP_DATATYPE_FLOAT && type != HIPDNN_EP_DATATYPE_HALF &&
       type != HIPDNN_EP_DATATYPE_BFLOAT16) {
     fprintf(stderr,
@@ -314,7 +283,6 @@ static int linear_attention_same_type(
                     (long long)seq_len);
 
 cleanup:
-  RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
   return result;
 }
 
@@ -542,11 +510,47 @@ extern "C" int wrap_linear_attention(
     int64_t chunk_size, int64_t update_rule, int64_t B, int64_t seq_len,
     int64_t dk, int64_t dv, int64_t io_type, int64_t state_type,
     const float *decay_bias, const float *decay_scale, int64_t beta_sigmoid) {
+  // One profile record and one log pair per op, whichever path it takes.
+  OP_PROFILE(
+      "linear_attention",
+      [&] {
+        char b[64];
+        snprintf(b, sizeof(b),
+                 "b=%lld,sq=%lld,hq=%lld,hkv=%lld,dk=%lld,dv=%lld",
+                 (long long)B, (long long)seq_len, (long long)Hq,
+                 (long long)Hkv, (long long)dk, (long long)dv);
+        return std::string(b);
+      },
+      state);
+
+  RUNTIME_DEBUG_LOG(
+      "[linear_attention] enter: B=%lld seq_len=%lld q_heads=%lld "
+      "kv_heads=%lld "
+      "n_k=%lld d_k=%lld d_v=%lld scale=%.6f chunk=%lld rule=%lld "
+      "io=%s(%lld) state=%s(%lld)\n",
+      (long long)B, (long long)seq_len, (long long)Hq, (long long)Hkv,
+      (long long)Nk, (long long)dk, (long long)dv, (double)scale,
+      (long long)chunk_size, (long long)update_rule,
+      hipdnn_ep_datatype_name(io_type), (long long)io_type,
+      hipdnn_ep_datatype_name(state_type), (long long)state_type);
+
+  RUNTIME_DEBUG_LOG("[linear_attention] layout: decay_per_key_dim=%lld "
+                    "beta_per_head=%lld\n",
+                    (long long)decay_per_key_dim, (long long)beta_per_head);
+
+  RUNTIME_DEBUG_LOG("[linear_attention] ptrs: query=%p key=%p value=%p "
+                    "past_state=%p decay=%p beta=%p output=%p "
+                    "present_state=%p\n",
+                    query, key, value, past_state, decay, beta, output,
+                    present_state);
+
   const int result = linear_attention_gated(
       state, query, key, value, past_state, decay, beta, output, present_state,
       Hq, Hkv, Nk, decay_per_key_dim, beta_per_head, scale, chunk_size,
       update_rule, B, seq_len, dk, dv, io_type, state_type, decay_bias,
       decay_scale, beta_sigmoid);
+
+  RUNTIME_DEBUG_LOG("[linear_attention] exit result=%d\n", result);
   // Every path returns here, with all batch rows and token blocks submitted.
   return hipdnn_ep_kv_mirror_after_layer(state, result, present_state);
 }
