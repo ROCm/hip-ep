@@ -345,8 +345,8 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
     //     the group's one dynamic external dim is the internal size divided
     //     by the group's static extents (internal [B*5, N] -> external
     //     [B, 5, N] reports B).
-    //   * static (no groups): both shapes static; the external dims are the
-    //     attr's constants.
+    //   * static (no groups): the external dims are the attr's constants.
+    //     The allocator pass guards dynamic internal sizes before allocation.
     // Absent / malformed attrs -> internal rank/sizes verbatim.
     auto abiShapeAttr = op->getAttrOfType<DenseI64ArrayAttr>(kAbiShapeAttrName);
     auto abiGroupsAttr =
@@ -361,11 +361,11 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
       int64_t groupsRank = static_cast<int64_t>(abiGroups.size());
       bool ok = false;
 
-      // Static: no groups, every external dim a constant spanning the same
-      // elements as the static internal shape.
-      if (groupsRank == 0 && memRefType.hasStaticShape() &&
-          llvm::none_of(abiShape, ShapedType::isDynamic) &&
-          ShapedType::getNumElements(abiShape) == memRefType.getNumElements()) {
+      if (groupsRank == 0 && extRank > 0 &&
+          llvm::all_of(abiShape, [](int64_t d) { return d >= 0; }) &&
+          (!memRefType.hasStaticShape() ||
+           ShapedType::getNumElements(abiShape) ==
+               memRefType.getNumElements())) {
         for (int64_t extent : abiShape)
           callbackSizes.push_back(LLVM::ConstantOp::create(
               rewriter, loc, i64Type, rewriter.getI64IntegerAttr(extent)));

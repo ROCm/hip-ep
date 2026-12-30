@@ -44,11 +44,9 @@
 // `return %a, %a` or `return %a, view(%a)`: each slot needs its own
 // callback request, so only the lowest slot keeps the alloc itself and the
 // others are copied. Likewise, when the callback cannot describe the returned
-// shape (a chain of several reshapes with a dynamic extent, or a
-// rank-increasing view such as `memref.reshape` whose extents are only known
-// at the view), the compute buffer stays a plain `memref.alloc` and every
-// returned view of it is copied into a returned-shape `hip.alloc_output`. A
-// single `expand_shape` that splits one dynamic extent into several instead
+// shape, the compute buffer stays a plain `memref.alloc` and each returned
+// view is copied into a `hip.alloc_output` with the returned shape. A single
+// `expand_shape` that splits one dynamic extent into several instead
 // allocates the output at the external rank and collapses it for the compute
 // (see createExternalRankAllocation). Which allocs are rewritten, and every
 // error the rewrite could hit, is decided in one planning step before the IR is
@@ -80,6 +78,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -112,15 +111,11 @@ namespace {
 // external dims expanded from internal dim i (sum = external rank, len =
 // internal rank).
 //
-// Static (any chain of collapse_shape / expand_shape between two fully static
-// shapes, e.g. a [1, H, K, V] state returned as [1, 1, 1, H*K*V], which no
-// single reassociation spans): abi_shape is the shape of the outermost reshape
-// (a trailing memref.cast may have erased its static extents) and abi_groups
-// is empty; every external dim is a constant.
+// Static: empty abi_groups means every external dim is a constant. For a
+// memref.reshape of a dynamic allocation, check the element count before
+// requesting storage. A trailing cast may hide the static result shape.
 //
-// A chain of several reshapes with a dynamic extent on either end cannot be
-// described by these attributes (the callback would receive the internal
-// shape, so the caller would silently get the wrong shape). planAbiReshape
+// When the callback cannot reconstruct the returned shape, planAbiReshape
 // reports that as NeedsCopy; the caller then keeps the compute buffer internal
 // and phase 3 copies the returned view into an output of the returned shape.
 struct AbiReshapePlan {
@@ -132,6 +127,8 @@ struct AbiReshapePlan {
   Kind kind = Kind::None;
   SmallVector<int64_t> shape;
   SmallVector<int64_t> groups;
+
+  bool hasStaticABI() const { return kind == Kind::Stamp && groups.empty(); }
 };
 
 /// Decide how the output allocator callback learns the returned shape of
@@ -147,6 +144,8 @@ static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
   memref::CollapseShapeOp collapse;
   memref::ExpandShapeOp expand;
   int64_t reshapes = 0;
+  bool hasReshape = false;
+  bool hasSubview = false;
   // Type of the outermost reshape: a memref.cast above it can hide static
   // extents that the callback still knows.
   MemRefType outerReshapeType;
@@ -154,7 +153,19 @@ static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
   while (cur != root) {
     Operation *def = cur.getDefiningOp();
     if (!def)
-      return plan;
+      break;
+    if (auto subview = dyn_cast<memref::SubViewOp>(def)) {
+      hasSubview = true;
+      cur = subview.getSource();
+      continue;
+    }
+    if (isa<memref::ReshapeOp>(def)) {
+      hasReshape = true;
+      if (!outerReshapeType)
+        outerReshapeType = dyn_cast<MemRefType>(cur.getType());
+      cur = def->getOperand(0);
+      continue;
+    }
     if (auto c = dyn_cast<memref::CollapseShapeOp>(def)) {
       collapse = c;
       if (!outerReshapeType)
@@ -175,20 +186,30 @@ static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
       cur = castOp.getSource();
       continue;
     }
+    break;
+  }
+  // A subview can change the offset or the number of elements.
+  if (cur != root || hasSubview) {
+    if (hasReshape)
+      plan.kind = AbiReshapePlan::Kind::NeedsCopy;
     return plan;
   }
-  if (reshapes == 0)
+  if (!hasReshape && reshapes == 0)
     return plan;
 
   auto extType = cast<MemRefType>(retVal.getType());
-  if (reshapes > 1) {
+  if (hasReshape || reshapes > 1) {
     // Equal types prove equal runtime shapes only with at most one dynamic
     // extent, which the element count then determines. With several, `?x?`
     // may come back as the same type with the extents swapped.
-    if (rootType.getShape() == outerReshapeType.getShape() &&
+    if (!hasReshape && rootType.getShape() == outerReshapeType.getShape() &&
         rootType.getNumDynamicDims() <= 1)
       return plan;
-    if (!rootType.hasStaticShape() || !outerReshapeType.hasStaticShape()) {
+    if (!outerReshapeType || !outerReshapeType.hasStaticShape() ||
+        outerReshapeType.getRank() == 0 ||
+        (!hasReshape && !rootType.hasStaticShape()) ||
+        (rootType.hasStaticShape() &&
+         rootType.getNumElements() != outerReshapeType.getNumElements())) {
       plan.kind = AbiReshapePlan::Kind::NeedsCopy;
       return plan;
     }
@@ -238,6 +259,45 @@ static AbiReshapePlan planAbiReshape(Value root, Value retVal, int64_t outIdx) {
   plan.shape.assign(extType.getShape().begin(), extType.getShape().end());
   plan.groups = std::move(groups);
   return plan;
+}
+
+// The callback must never allocate fewer elements than the producer writes.
+// Check before allocation using only sizes already available at that point.
+static void checkStaticOutputSize(memref::AllocOp alloc,
+                                  ArrayRef<int64_t> shape, OpBuilder &builder) {
+  Location loc = alloc.getLoc();
+  Value count = arith::ConstantIntOp::create(builder, loc, 1, 64);
+  Value zero = arith::ConstantIntOp::create(builder, loc, 0, 64);
+  Value overflow = zero;
+  Value nonNegative = arith::ConstantIntOp::create(builder, loc, 1, 1);
+  unsigned dynamicDim = 0;
+  for (int64_t dim : alloc.getType().getShape()) {
+    Value extent;
+    if (ShapedType::isDynamic(dim)) {
+      extent =
+          arith::IndexCastOp::create(builder, loc, builder.getI64Type(),
+                                     alloc.getDynamicSizes()[dynamicDim++]);
+      // A zero factor can hide a negative extent in the product.
+      Value validDim = arith::CmpIOp::create(
+          builder, loc, arith::CmpIPredicate::sge, extent, zero);
+      nonNegative = arith::AndIOp::create(builder, loc, nonNegative, validDim);
+    } else {
+      extent = arith::ConstantIntOp::create(builder, loc, dim, 64);
+    }
+    auto product = arith::MulUIExtendedOp::create(builder, loc, count, extent);
+    count = product.getLow();
+    overflow = arith::OrIOp::create(builder, loc, overflow, product.getHigh());
+  }
+  Value expected = arith::ConstantIntOp::create(
+      builder, loc, ShapedType::getNumElements(shape), 64);
+  Value equal = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                      count, expected);
+  Value fits = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
+                                     overflow, zero);
+  Value valid = arith::AndIOp::create(builder, loc, equal, fits);
+  valid = arith::AndIOp::create(builder, loc, valid, nonNegative);
+  cf::AssertOp::create(builder, loc, valid,
+                       "invalid output reshape extent or element count");
 }
 
 static void stampAbiReshapeAttrs(AllocOutputOp allocOutput,
@@ -479,7 +539,8 @@ static FailureOr<OutputPlan> planOutput(memref::AllocOp allocOp, int64_t outIdx,
   // has extents known only at the view: keep the compute buffer internal.
   auto retType = dyn_cast<MemRefType>(retVal.getType());
   if (plan.abi.kind == AbiReshapePlan::Kind::NeedsCopy ||
-      (retType && retType.getRank() > allocOp.getType().getRank() &&
+      (!plan.abi.hasStaticABI() && retType &&
+       retType.getRank() > allocOp.getType().getRank() &&
        !expandAbiCoversReturn(allocOp, retVal)))
     plan.kind = OutputPlan::Kind::Keep;
   return plan;
@@ -532,8 +593,8 @@ struct UseOutputAllocatorPass
     // follows the memref view ops (cast, collapse_shape, expand_shape, subview)
     // through their ViewLikeOpInterface, which MemRefDialect provides.
     // memref.dim materializes an arith.constant for a static dimension index.
-    registry
-        .insert<hip::HipDialect, memref::MemRefDialect, arith::ArithDialect>();
+    registry.insert<hip::HipDialect, memref::MemRefDialect, arith::ArithDialect,
+                    cf::ControlFlowDialect>();
     registerBufferViewFlowModels(registry);
   }
 
@@ -652,6 +713,8 @@ struct UseOutputAllocatorPass
                                                    outIdx, builder);
       } else {
         builder.setInsertionPoint(allocOp);
+        if (plan.abi.hasStaticABI() && !allocOp.getType().hasStaticShape())
+          checkStaticOutputSize(allocOp, plan.abi.shape, builder);
         allocOutput = AllocOutputOp::create(
             builder, allocOp.getLoc(), allocOp.getType(), ctx,
             allocOp.getDynamicSizes(), builder.getI64IntegerAttr(outIdx));
@@ -667,11 +730,7 @@ struct UseOutputAllocatorPass
 
       allocOp.getResult().replaceAllUsesWith(replacement);
 
-      // After RAUW the returned value's view chain is rooted at allocOutput.
-      // Record the returned graph shape when it is a rank-reduced collapse of
-      // the internal compute buffer, so the lowering issues the
-      // output-allocator callback at the returned graph rank (see
-      // stampAbiReshapeAttrs).
+      // Keep the compute descriptor internal and report the view shape to ORT.
       if (allocOutput)
         stampAbiReshapeAttrs(allocOutput, plan.abi, builder);
 

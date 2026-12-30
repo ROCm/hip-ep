@@ -132,6 +132,46 @@ func.func @expand_batch_rows(%ctx: !hip.context, %rows: index, %b: index) -> mem
   return %ret : memref<?x5x7xf16>
 }
 
+// A static reshape of a dynamic buffer uses the returned shape without copying.
+// STAMP-LABEL: func.func @reshape_static_output
+// STAMP: arith.mului_extended
+// STAMP: arith.ori
+// STAMP: arith.cmpi eq,
+// STAMP: arith.cmpi eq,
+// STAMP: cf.assert
+// STAMP: %[[DATA:.*]] = hip.alloc_output
+// STAMP-SAME: hipdnn.abi_groups = array<i64>
+// STAMP-SAME: hipdnn.abi_shape = array<i64: 12800, 4>
+// STAMP: %[[VIEW:.*]] = memref.reshape %[[DATA]](
+// STAMP-NOT: memref.copy
+// STAMP: return %[[VIEW]]
+// DECOMP-LABEL: llvm.func @reshape_static_output
+// DECOMP: %[[ROWS:.*]] = llvm.mlir.constant(12800 : i64)
+// DECOMP: %[[COLS:.*]] = llvm.mlir.constant(4 : i64)
+// DECOMP: llvm.alloca %{{.*}} x !llvm.array<2 x i64>
+// DECOMP: llvm.store %[[ROWS]],
+// DECOMP: llvm.store %[[COLS]],
+// DECOMP: %[[R:.*]] = llvm.mlir.constant(2 : i64)
+// DECOMP: llvm.call @hipdnn_ep_alloc_output(%{{.*}}, %{{.*}}, %{{.*}}, %[[R]],
+func.func @reshape_static_output(%ctx: !hip.context, %h: index, %w: index,
+                                 %b: index, %shape: memref<2xi64>) -> memref<12800x4xf32> {
+  %data = memref.alloc(%h, %w, %b) : memref<?x?x?x8xf32>
+  %ret = memref.reshape %data(%shape)
+      : (memref<?x?x?x8xf32>, memref<2xi64>) -> memref<12800x4xf32>
+  return %ret : memref<12800x4xf32>
+}
+
+// A negative extent distinct from kDynamic must fall back to the internal rank.
+// LOWER-LABEL: llvm.func @invalid_static_extent
+// LOWER: llvm.alloca %{{.*}} x !llvm.array<2 x i64>
+func.func @invalid_static_extent(%ctx: !hip.context, %n: index) -> memref<?x4xf32> {
+  %out = hip.alloc_output(%ctx, %n) {
+      hipdnn.abi_groups = array<i64>,
+      hipdnn.abi_shape = array<i64: -1, 2, 4>,
+      out_idx = 0 : i64} : memref<?x4xf32>
+  return %out : memref<?x4xf32>
+}
+
 // The product of a group's static extents overflows int64: no division is
 // emitted and the callback falls back to the internal shape. The product wraps
 // to a positive 2^33, which a plain `<= 0` check would not catch.

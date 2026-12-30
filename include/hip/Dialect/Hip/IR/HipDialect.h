@@ -65,7 +65,9 @@ inline constexpr int64_t kPoolLp = 2;
 /// Discardable attribute names stamped on `hip.alloc_output` by
 /// `hip-use-output-allocator` and consumed by `AllocOutputOpLowering`. They
 /// describe the ONNX / func.return ("ABI") output shape when it differs from
-/// the internal compute buffer rank:
+/// the internal compute buffer shape:
+///   * **Static output**: empty `abi_groups` uses the constant external
+///     extents. The pass guards the element count for dynamic allocations.
 ///   * **Collapse** (internal rank > external): `abi_groups` has one entry per
 ///     **external** dim -- how many consecutive **internal** dims it folds.
 ///   * **Expand** (internal rank < external): `abi_groups` has one entry per
