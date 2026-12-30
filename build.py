@@ -414,10 +414,10 @@ def run_tests(args, build_dir):
             # The rocMLIR conv rules: the Winograd gate lists and instance
             # pick, the channels-last pass, the artifact target and the
             # problem key (registered only with ENABLE_ROCMLIRTRITON), and the
-            # tuning-table lookup.
+            # tuning-table lookup and unpacking.
             "|^WinogradGateUnit$|^WinogradRuleUnit$|^RocMlirTargetUnit$"
             "|^RocMlirProblemKeyUnit$|^RocMlirChannelsLastUnit$"
-            "|^NearestConvTuneUnit$"
+            "|^NearestConvTuneUnit$|^ProblemCacheGunzipUnit$"
             # The Loom backend's and the packed-matmul path's tests; those
             # needing a GPU exit 77 (skipped).
             r"|^Loom\.|^PackedMatmulImage$|^PackedMatmulLaunch$|^HipepBackendUnitTest$"

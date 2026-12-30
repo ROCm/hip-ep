@@ -8,6 +8,7 @@
 
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 
+#include "gunzip.h"
 #include "hip/Compiler/RocMlir/AdaptiveBenchmark.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/InitAllPasses.h"
@@ -62,6 +63,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1106,29 +1108,41 @@ bool RocMlirAutotuner::Impl::pickWinner(
   return true;
 }
 
-// Generated from tools/problem-cache/lut/*.fb. One blob per checked-in arch.
-// Present only in the real autotune build; the stub does not reference them.
+// Generated from tools/problem-cache/lut/<arch>.fb. One gzipped blob per
+// checked-in arch. Present only in the real autotune build; the stub does not
+// reference them.
 extern "C" const unsigned char *const kRocmlirProblemCacheBlobs[];
 extern "C" const size_t kRocmlirProblemCacheBlobSizes[];
+extern "C" const char *const kRocmlirProblemCacheBlobArchs[];
 extern "C" const size_t kRocmlirProblemCacheBlobCount;
 
-static const std::vector<ProblemCacheLut> &shippedProblemCaches() {
-  static const std::vector<ProblemCacheLut> luts = [] {
-    std::vector<ProblemCacheLut> loaded;
-    loaded.reserve(kRocmlirProblemCacheBlobCount);
+// The shipped table of \p arch, unpacked on first use and kept for the life of
+// the process. Null when none is shipped or it cannot be read.
+static const ProblemCacheLut *shippedProblemCache(StringRef arch) {
+  // Far above any table; it bounds what a damaged blob can ask for.
+  constexpr size_t maxTableBytes = size_t(256) << 20;
+  static std::mutex mutex;
+  static std::map<std::string, std::optional<ProblemCacheLut>> loaded;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto [entry, inserted] = loaded.try_emplace(arch.str());
+  if (inserted) {
     for (size_t i = 0; i < kRocmlirProblemCacheBlobCount; ++i) {
+      if (arch != kRocmlirProblemCacheBlobArchs[i])
+        continue;
+      std::vector<uint8_t> table;
       ProblemCacheLut lut;
       std::string error;
-      if (!loadProblemCacheLut(kRocmlirProblemCacheBlobs[i],
-                               kRocmlirProblemCacheBlobSizes[i], lut, error)) {
+      if (hip::gunzip(kRocmlirProblemCacheBlobs[i],
+                      kRocmlirProblemCacheBlobSizes[i], maxTableBytes, table,
+                      error) &&
+          loadProblemCacheLut(table.data(), table.size(), lut, error))
+        entry->second = std::move(lut);
+      else
         llvm::errs() << "warning: shipped problem cache: " << error << "\n";
-        continue;
-      }
-      loaded.push_back(std::move(lut));
+      break;
     }
-    return loaded;
-  }();
-  return luts;
+  }
+  return entry->second ? &*entry->second : nullptr;
 }
 
 bool RocMlirAutotuner::Impl::problemCacheActive() const {
@@ -1141,8 +1155,8 @@ bool RocMlirAutotuner::Impl::problemCacheActive() const {
          kRocmlirProblemCacheBlobCount != 0;
 }
 
-// The tables a lookup reads, in order: the shipped FlatBuffer LUTs, then the
-// external JSON file. Tables for another device are left out.
+// The tables a lookup reads, in order: the shipped table of this device, then
+// the external JSON file. A file for another device is left out.
 std::optional<std::string>
 RocMlirAutotuner::Impl::lookupTables(StringRef problem,
                                      const std::vector<std::string> &rejected) {
@@ -1154,10 +1168,9 @@ RocMlirAutotuner::Impl::lookupTables(StringRef problem,
     return (lut.gpuArch.empty() || lut.gpuArch == deviceGfx) &&
            !lut.entries.empty();
   };
-  if (kRocmlirProblemCacheBlobCount != 0)
-    for (const ProblemCacheLut &lut : shippedProblemCaches())
-      if (forDevice(lut))
-        tables.push_back(&lut);
+  if (const ProblemCacheLut *lut = shippedProblemCache(deviceGfx);
+      lut != nullptr && forDevice(*lut))
+    tables.push_back(lut);
   if (!options.problemCachePath.empty()) {
     const ProblemCacheLut &lut = loadedProblemCache();
     if (forDevice(lut)) {
