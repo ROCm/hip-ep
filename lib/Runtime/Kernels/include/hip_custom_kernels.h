@@ -4648,6 +4648,9 @@ HIP_KERNEL_API int hip_qmoe_decode_geglu(
 // before the first call; every call leaves them zero again. With them, a
 // single-token call whose FC1 takes the row kernel quantizes the fc2 slot
 // activations inside FC1 instead of in a launch of its own.
+// With input_quantized != 0, a_qb_in/a_scale_in already hold
+// hip_matmul_nbits_quant_act_i8's output for input (block_size must be 32)
+// and are only read.
 #define HIP_QMOE_MID_COUNTERS 1024
 HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     void* stream,
@@ -4663,7 +4666,7 @@ HIP_KERNEL_API int hip_qmoe_decode_fused_dp4a(
     void* output,
     void* a_qb_in, void* a_scale_in,
     void* a_qb_mid, void* a_scale_mid,
-    void* mid_counters,
+    void* mid_counters, int input_quantized,
     int64_t hidden_size, int64_t inter_size,
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,

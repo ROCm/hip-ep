@@ -3814,7 +3814,7 @@ static int qmoe_decode_fused_dp4a_impl(
     void* output,
     void* a_qb_in, void* a_scale_in,    // scratch: quantized [hidden] input
     void* a_qb_mid, void* a_scale_mid,  // scratch: quantized [k, inter] acts
-    void* mid_counters,
+    void* mid_counters, int input_quantized,
     int64_t hidden_size, int64_t inter_size,
     int64_t k, int64_t block_size,
     float swiglu_alpha, float swiglu_beta, float swiglu_limit,
@@ -3844,6 +3844,12 @@ static int qmoe_decode_fused_dp4a_impl(
             (long long)hidden_size, (long long)inter_size, (long long)k);
     return -1;
   }
+  if (input_quantized && block_size != 32) {
+    fprintf(stderr, "[custom_kernels] hip_qmoe_decode_fused_dp4a: a "
+                    "quantized input needs block_size 32 (got %lld)\n",
+            (long long)block_size);
+    return -1;
+  }
 
   hipStream_t s = static_cast<hipStream_t>(stream);
   const int fusion_inter = static_cast<int>(2 * inter_size);
@@ -3857,7 +3863,7 @@ static int qmoe_decode_fused_dp4a_impl(
 
   (void)hipGetLastError();
   // Quantize each token's [hidden] input once (grid = n_blk_in groups x T rows).
-  {
+  if (!input_quantized) {
     dim3 grid(static_cast<unsigned>(n_blk_in), static_cast<unsigned>(T));
     hipLaunchKernelGGL(HIP_KERNEL_NAME(qmoe_quant_act_i8_kernel<128, __half>),
                        grid, dim3(128), 0, s, static_cast<const __half*>(input),
@@ -4109,16 +4115,16 @@ extern "C" int hip_qmoe_decode_fused_dp4a(
     const void* fc2_scales, const void* fc2_zero_points, const void* fc2_bias,
     void* slot_buf, void* act_out, void* output, void* a_qb_in,
     void* a_scale_in, void* a_qb_mid, void* a_scale_mid, void* mid_counters,
-    int64_t hidden_size, int64_t inter_size, int64_t k, int64_t block_size,
-    float swiglu_alpha, float swiglu_beta, float swiglu_limit,
-    int64_t element_size_bytes, int64_t num_tokens) {
+    int input_quantized, int64_t hidden_size, int64_t inter_size, int64_t k,
+    int64_t block_size, float swiglu_alpha, float swiglu_beta,
+    float swiglu_limit, int64_t element_size_bytes, int64_t num_tokens) {
   return qmoe_decode_fused_dp4a_impl(
       stream, input, expert_indices, expert_weights, fc1_weights, fc1_scales,
       fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
       fc2_bias, slot_buf, act_out, output, a_qb_in, a_scale_in, a_qb_mid,
-      a_scale_mid, mid_counters, hidden_size, inter_size, k, block_size,
-      swiglu_alpha, swiglu_beta, swiglu_limit, element_size_bytes, num_tokens,
-      nullptr, 0);
+      a_scale_mid, mid_counters, input_quantized, hidden_size, inter_size, k,
+      block_size, swiglu_alpha, swiglu_beta, swiglu_limit, element_size_bytes,
+      num_tokens, nullptr, 0);
 }
 
 extern "C" int hip_qmoe_decode_fused_dp4a_experts(
@@ -4135,7 +4141,7 @@ extern "C" int hip_qmoe_decode_fused_dp4a_experts(
       stream, input, expert_indices, expert_weights, fc1_weights, fc1_scales,
       fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
       fc2_bias, slot_buf, act_out, output, a_qb_in, a_scale_in, a_qb_mid,
-      a_scale_mid, nullptr, hidden_size, inter_size, k, block_size,
+      a_scale_mid, nullptr, 0, hidden_size, inter_size, k, block_size,
       swiglu_alpha, swiglu_beta, swiglu_limit, element_size_bytes, num_tokens,
       expert_scratch, expert_mode);
 }
