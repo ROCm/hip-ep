@@ -6,11 +6,11 @@
 #include "HipToLLVMUtils.h"
 #include "hip/Dialect/Hip/Transforms/BufferUtils.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir {
@@ -20,20 +20,30 @@ namespace {
 /// If module metadata is present, verify callback rank matches the ONNX
 /// output shape recorded at compile time (hipdnn.output_shapes). Metadata
 /// describes @main_graph only — auxiliary funcs in the same module are skipped.
-static LogicalResult verifyCallbackRankAgainstMetadata(ModuleOp module,
-                                                       func::FuncOp func,
-                                                       int64_t outIdx,
-                                                       int64_t callbackRank,
-                                                       Location loc) {
-  if (!func || func.getName() != "main_graph")
+/// Uses FunctionOpInterface because FuncToLLVM moves the body into llvm.func
+/// before nested hip.alloc_output ops are visited in applyPartialConversion.
+static LogicalResult verifyCallbackRankAgainstMetadata(
+    ModuleOp module, FunctionOpInterface parentFunc, int64_t outIdx,
+    int64_t callbackRank, Location loc) {
+  if (!parentFunc)
+    return emitError(loc)
+           << "hip.alloc_output must be nested inside a function";
+  if (parentFunc.getName() != "main_graph")
+    return success();
+  if (!module || !module->hasAttr("hipdnn.output_shapes"))
     return success();
   auto outputShapes = module->getAttrOfType<ArrayAttr>("hipdnn.output_shapes");
-  if (!outputShapes || outIdx < 0 ||
-      outIdx >= static_cast<int64_t>(outputShapes.size()))
-    return success();
+  if (!outputShapes)
+    return emitError(loc)
+           << "hipdnn.output_shapes attribute must be an ArrayAttr";
+  if (outIdx < 0 || outIdx >= static_cast<int64_t>(outputShapes.size()))
+    return emitError(loc) << "hip.alloc_output out_idx " << outIdx
+                          << " is out of bounds for hipdnn.output_shapes (size "
+                          << outputShapes.size() << ")";
   auto shapeAttr = dyn_cast<DenseI64ArrayAttr>(outputShapes[outIdx]);
   if (!shapeAttr)
-    return success();
+    return emitError(loc) << "hipdnn.output_shapes[" << outIdx
+                          << "] must be a DenseI64ArrayAttr";
   if (static_cast<int64_t>(shapeAttr.size()) != callbackRank)
     return emitError(loc) << "hip.alloc_output callback rank " << callbackRank
                           << " does not match hipdnn.output_shapes[" << outIdx
@@ -464,7 +474,7 @@ struct AllocOutputOpLowering : public ConvertOpToLLVMPattern<AllocOutputOp> {
       callbackRank = rank;
     }
 
-    auto parentFunc = op->getParentOfType<func::FuncOp>();
+    auto parentFunc = op->getParentOfType<FunctionOpInterface>();
     if (failed(verifyCallbackRankAgainstMetadata(
             module, parentFunc, op.getOutIdx(), callbackRank, loc)))
       return failure();
