@@ -322,7 +322,8 @@ jobs:
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
 
           $main = $null
           $mainNote = "none found"

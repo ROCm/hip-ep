@@ -166,6 +166,8 @@ The required check `gpu_test / test` stands for the whole GPU test workflow: it 
 
 A PR from a fork runs on the self-hosted GPU runners only when its author has write access to this repository, as ROCm members do. For any other fork PR, the GPU suites, kernel unit tests and RMT performance test are skipped and `gpu_test / test` passes without them; the hosted builds and CPU tests still run. The merge queue does not make this distinction: it runs the GPU suites and kernel unit tests that the diff needs on the self-hosted runners, so review an external PR fully before queueing it. A PR can change its own workflow files, so also review them before approving a workflow run for an external contributor.
 
+GPU test results are posted as PR comments only for branches of this repository. A fork PR's token cannot comment, so read its results in the job summaries of the `Windows Build` run.
+
 ## Priority GPU runner
 
 GitHub has no job priority for self-hosted runners. A maintainer can label an urgent PR `ci-priority` to use reserved runners:
