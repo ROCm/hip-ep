@@ -275,8 +275,8 @@ static LogicalResult summarize(Operation *op, Value ctx, ScratchRanges &ranges,
     return failure();
   // These requests do not access existing scratch payloads. Their possible
   // growth waits are not guaranteed completion points for other buffers.
-  if (isa<GetHostScratchOp, GetPoolOp, GetConstantOp, AllocOutputOp, AllocOp>(
-          op))
+  if (isa<GetHostScratchOp, GetPoolOp, DeclarePoolOp, GetConstantOp,
+          AllocOutputOp, AllocOp>(op))
     return success();
   if (auto read = dyn_cast<ReadbackScalarOp>(op)) {
     accesses.readback = true;

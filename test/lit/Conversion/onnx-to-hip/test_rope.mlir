@@ -11,6 +11,7 @@
 // - Domain check: only "com.microsoft" domain is converted
 // - Rotary embedding attributes: interleaved, num_heads, rotary_embedding_dim
 // - Attribute inference (num_heads=0, rotary_dim=0 inferred from shapes)
+// - Dynamic hidden without rotary_embedding_dim is cast to a static hidden
 // - f16 element type support
 // - 3D tensor (1x128x4096) rotation with position indices
 // - Proper !hip.context threading through operations
@@ -80,8 +81,39 @@ module {
   // CHECK: %[[INIT:.*]] = tensor.empty({{.*}}, {{.*}}, {{.*}}) : tensor<?x?x?xf16>
   // CHECK: hip.rope(%[[CTX]]) ins(%[[INPUT]], %[[COS]], %[[SIN]] : tensor<?x?x?xf16>, tensor<?x?xf16>, tensor<?x?xf16>) position_ids(%[[POS_IDS]] : tensor<?x?xi64>) outs(%[[INIT]] : tensor<?x?x?xf16>) {interleaved = 0 : i64, num_heads = 32 : i64, rotary_embedding_dim = 128 : i64} : tensor<?x?x?xf16>
   // CHECK-NOT: onnx.Custom
+  // CHECK-NOT: tensor.cast
   // CHECK-NOT: hip.alloc
   // CHECK-NOT: hip.copy
+
+  // ===== Dynamic hidden, no rotary_embedding_dim =====
+  // Whole heads rotate, so hidden = num_heads * (2 * cos_cache last dim)
+  // = 2 * 128 = 256. hip.rope gets the input cast to that hidden and its
+  // result is cast back to the declared type.
+
+  func.func @dynamic_hidden_rope(%input: tensor<1x?x?xf16>,
+                                 %position_ids: tensor<1x?xi64>,
+                                 %cos_cache: tensor<8192x64xf16>,
+                                 %sin_cache: tensor<8192x64xf16>)
+      -> tensor<1x?x?xf16> {
+    %output = "onnx.Custom"(%input, %position_ids, %cos_cache, %sin_cache) {
+      function_name = "RotaryEmbedding",
+      domain_name = "com.microsoft",
+      interleaved = 0 : si64,
+      num_heads = 2 : si64
+    } : (tensor<1x?x?xf16>, tensor<1x?xi64>,
+         tensor<8192x64xf16>, tensor<8192x64xf16>)
+        -> tensor<1x?x?xf16>
+    return %output : tensor<1x?x?xf16>
+  }
+
+  // CHECK-LABEL: func.func @dynamic_hidden_rope
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[INPUT:.*]]: tensor<1x?x?xf16>, %[[POS_IDS:.*]]: tensor<1x?xi64>, %[[COS:.*]]: tensor<8192x64xf16>, %[[SIN:.*]]: tensor<8192x64xf16>) -> tensor<1x?x?xf16>
+  // CHECK: %[[CAST:.*]] = tensor.cast %[[INPUT]] : tensor<1x?x?xf16> to tensor<1x?x256xf16>
+  // CHECK: %[[INIT:.*]] = tensor.empty(%{{.*}}) : tensor<1x?x256xf16>
+  // CHECK: %[[ROPE:.*]] = hip.rope(%[[CTX]]) ins(%[[CAST]], %[[COS]], %[[SIN]] : tensor<1x?x256xf16>, tensor<8192x64xf16>, tensor<8192x64xf16>) position_ids(%[[POS_IDS]] : tensor<1x?xi64>) outs(%[[INIT]] : tensor<1x?x256xf16>) {interleaved = 0 : i64, num_heads = 2 : i64, rotary_embedding_dim = 128 : i64} : tensor<1x?x256xf16>
+  // CHECK: %[[OUT:.*]] = tensor.cast %[[ROPE]] : tensor<1x?x256xf16> to tensor<1x?x?xf16>
+  // CHECK: return %[[OUT]] : tensor<1x?x?xf16>
+  // CHECK-NOT: onnx.Custom
 
   // ===== Explicit attributes (no inference) =====
 

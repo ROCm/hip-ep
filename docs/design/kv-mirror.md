@@ -77,7 +77,9 @@ or size.
    state). A tensor written by another op is not copied, and the caller sees
    that from its `copied` mark.
 3. At the end of a layer (attention and linear attention), one event on the
-   compute stream covers the layer's collected tensors.
+   compute stream covers the layer's collected tensors. An op that runs as
+   several launches, such as linear attention split by batch row or token block,
+   publishes its state once, after the last launch.
 4. A worker thread waits for each event on the host and then enqueues the copies
    on the mirror's copy stream, one `hipMemcpyAsync` per row.
 5. After `inference_compute`, `hipdnn_ep_runtime_kv_mirror_finish` flushes what
@@ -134,6 +136,11 @@ conv and recurrent state sharing an event, cancellation after a failed op,
 the drain before non-mirrored compute, retry after failed synchronization,
 the session's copy stream, the version check, and latched worker failures on
 both intermediate and final chunks.
+
+`test/runtime/test_linear_attention_runtime.cpp` runs `linear_attention.cpp`
+against CPU stand-ins for its kernels. It checks that every path (short burst,
+chunked prefill, mixed types and gate prologue) publishes the finished recurrent
+state exactly once, and that a failed op publishes nothing.
 
 End to end, onnxruntime-genai's `test/python/test_kv_mirror.py` and its
 `examples/c` `model_pd` example compare a prefill/decode handoff through the

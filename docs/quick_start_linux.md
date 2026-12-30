@@ -74,9 +74,9 @@ python3 build.py
 #   --clean                   remove build/ and install/
 ```
 
-Set `HIPDNN_EP_BUILD_PYTORCH=ON` to configure the native Torch dialect targets,
-e.g. `python3 build.py --cmake_extra_defines HIPDNN_EP_BUILD_PYTORCH=ON`. On a real (non-mock) build this also builds
-the `pytorch-hip` wheel for `torch.compile(backend="hipep")` and
+The native Torch dialect targets are configured by default; set
+`HIPDNN_EP_BUILD_PYTORCH=OFF` to skip them. On a real (non-mock) build
+`build.py` also builds the `pytorch-hip` wheel for `torch.compile(backend="hipep")` and
 `torch.export` programs (`hip-torch-runner`); see
 [pytorch_compile_backend.md](pytorch_compile_backend.md). Set
 `HIPDNN_EP_TORCH_MLIR_ARCHIVE` to use a local copy of the pinned source archive

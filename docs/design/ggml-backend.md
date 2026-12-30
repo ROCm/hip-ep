@@ -224,7 +224,21 @@ caches from attention over a single cache.
    code, and its signature is listed in `d<dynamic signature>.static`: the
    latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
    the structure's dynamic-shape code - when a reserved graph is prepared,
-   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
+   not in the first run of that size. The context's first run (llama.cpp's
+   warm-up step, as the model loads) then runs once each other split handed
+   out before it - a reserved graph's: the prompt's - that has not run, so
+   what code does the first time it runs a split of the sizes (kernels'
+   code objects loaded, hipBLASLt's kernels of a type, its pools grown) is
+   done before a request's first step, not in it. That run reads the weights
+   where the first run read them, zeros for every other tensor (each index,
+   position or other input apart from the caches and states it updates, so
+   that no write can make one out of range), and masks that hide every cache
+   slot but the first (an attention's over a whole context would take
+   seconds), and writes into a buffer of its own: no tensor of the caller's
+   changes. A split reading a weight the first run did not (by name, of the
+   same type, extents and strides: a context serves every model on its
+   device, and their weights' names repeat), or needing more than 1 GiB
+   besides its weights, is not warmed up. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,
@@ -464,8 +478,10 @@ The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with its last step
-shifted back to end with the rows. A dense product of few tiles over a long K is
-split over K: each part a sample of the launch, its sums in the MMQ scratch,
+shifted back to end with the rows. A tile narrower than the widest reads a
+step's first activations before it stores the step's weights, so both are one
+trip to memory (not for formats whose loaders read a lookup table). A dense
+product of few tiles over a long K is split over K: each part a sample of the launch, its sums in the MMQ scratch,
 added after in part order (the scratch sized for them too). An ADD_ID of an
 expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
@@ -576,4 +592,5 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
+| `HIPEP_BACKEND_WARMUP=0` | no warm-up run of the splits not run yet at the first run |
 | `HIPEP_BACKEND_DUMP=1` | each compile also keeps, beside its code, the `ggml` module it compiled (`model.ggml.mlir`), the split's description (`split.json`) and the compiler's constants manifest (`model.constants.json`); a compile that fails is kept in `<key>.refused-dump.<n>/` |

@@ -61,7 +61,7 @@ void *alloc_cache_entry(RuntimeState *state, size_t bytes, const char *what,
     return nullptr;
   }
   void *dst = nullptr;
-  if (hipMalloc(&dst, bytes) != hipSuccess) {
+  if (hipdnn_ep_state_igpu_malloc(state, &dst, bytes) != hipSuccess) {
     (void)hipGetLastError();
     hipdnn_ep_state_release_device_bytes(bytes);
     if (!optional) {
