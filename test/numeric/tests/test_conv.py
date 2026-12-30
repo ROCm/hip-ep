@@ -189,7 +189,7 @@ class TestConv:
         [
             (4, 32, 16, 16, "same", True),  # whole 8x8 tiles, two images per channel
             (2, 12, 20, 13, "same", True),  # ragged last tile row and column
-            (3, 8, 5, 3, "same", True),  # map smaller than the tile and the kernel
+            (3, 8, 6, 5, "same", True),  # map smaller than the tile and the 7x7 kernel
             (1, 8, 17, 23, 0, True),  # no padding: output smaller than input
             (2, 8, 9, 16, "full", False),  # output larger than input, no bias
         ],

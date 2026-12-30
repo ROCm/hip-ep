@@ -23,6 +23,7 @@
  * timer.
  */
 
+#include "hip/depthwise_window_abi.h"
 #include "hip_custom_kernels.h"
 
 #include "../../common/hip_adaptive_timing.h"
@@ -109,12 +110,14 @@ constexpr Shape kShapes[] = {
     {1, 128, 128, 16, 16, 3, 2, 1, 1, "", 2},          // stride 2
     {2, 64, 64, 16, 16, 3, 1, 1, 64, "depthwise_window", 1},   // whole 8x8 tiles
     {1, 64, 64, 20, 13, 7, 1, 3, 64, "depthwise_window", 1},   // ragged tiles
-    {1, 64, 64, 40, 40, 5, 1, 2, 64, "depthwise_window", 2},
-    {4, 64, 64, 5, 3, 9, 1, 4, 64, "depthwise_window", 2},     // map smaller than the filter
-    {1, 64, 64, 24, 24, 11, 1, 5, 64, "depthwise_window", 2},
-    {72, 960, 960, 3, 3, 3, 1, 1, 960, "depthwise_window", 2}, // over 65536 planes
-    {1, 64, 64, 16, 16, 3, 2, 1, 64, "depthwise", 2},          // stride 2
-    {1, 64, 64, 16, 16, 4, 1, 1, 64, "depthwise", 2},          // even filter
+    {1, 64, 64, 40, 40, 5, 1, 2, 64, "depthwise_window", 1},
+    {4, 64, 64, 6, 5, 9, 1, 4, 64, "depthwise_window", 1},     // map smaller than the filter
+    {1, 64, 64, 24, 24, 11, 1, 5, 64, "depthwise_window", 1},
+    {72, 960, 960, 5, 5, 3, 1, 1, 960, "depthwise_window", 1}, // over 65536 planes
+    {1, 64, 64, 7, 7, 7, 1, 0, 64, "depthwise", 1},            // 1x1 output
+    {1, 64, 64, 10, 8, 5, 1, 0, 64, "depthwise", 1},           // 6x4 output
+    {1, 64, 64, 16, 16, 3, 2, 1, 64, "depthwise", 1},          // stride 2
+    {1, 64, 64, 16, 16, 4, 1, 1, 64, "depthwise", 1},          // even filter
     {2, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // SD1.5 UNet 8x8
     {1, 1280, 1280, 8, 8, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 8x8
     {1, 640, 640, 32, 32, 3, 1, 1, 1, "window3x3", 3}, // sd-turbo UNet 32x32
@@ -123,12 +126,18 @@ constexpr Shape kShapes[] = {
     {1, 256, 256, 80, 80, 3, 1, 1, 1, "window3x3", 3}, // yolov5lu 80x80
 };
 
-bool is_gfx1151() {
+bool has_depthwise_window() {
   int device = 0;
   hipDeviceProp_t prop{};
   HIP_CHECK(hipGetDevice(&device));
   HIP_CHECK(hipGetDeviceProperties(&prop, device));
-  return std::string(prop.gcnArchName).substr(0, 7) == "gfx1151";
+  return hipdnn::abi::isDepthwiseWindowArch(prop.gcnArchName);
+}
+
+// The general depthwise kernel puts one plane in each z block, 65536 at most.
+bool runs_here(const Shape &s) {
+  return s.n * s.cout <= 65536 ||
+         std::string(s.expect) != "depthwise_window" || has_depthwise_window();
 }
 
 int64_t out_extent(int64_t in, int64_t k, int64_t stride, int64_t pad) {
@@ -632,8 +641,7 @@ bool run_case(const Shape &s, const ShapeData &d, int with_bias,
   std::string expect = !misaligned        ? s.expect
                        : !is_window3x3(s) ? ""
                                           : "window";
-  // The depthwise window kernel runs on gfx1151 only.
-  if (expect == "depthwise_window" && !is_gfx1151())
+  if (expect == "depthwise_window" && !has_depthwise_window())
     expect = "depthwise";
   // Given a workspace, a 3x3 window shape splits or not by its grid against
   // the device (CU count and the kernel's VGPRs), so either pick passes.
@@ -838,7 +846,7 @@ int main(int argc, char **argv) try {
   }
   int shapes = 0, cases = 0;
   for (const Shape &shape : kShapes)
-    if (shape.min_coverage <= coverage) {
+    if (shape.min_coverage <= coverage && runs_here(shape)) {
       ++shapes;
       cases += cases_of(shape);
     }
@@ -849,7 +857,7 @@ int main(int argc, char **argv) try {
   Picks picks;
   for (const Shape &shape : kShapes) {
     ++seed;
-    if (shape.min_coverage > coverage)
+    if (shape.min_coverage > coverage || !runs_here(shape))
       continue;
     all_pass = run_shape(shape, seed, stream, &picks) && all_pass;
   }

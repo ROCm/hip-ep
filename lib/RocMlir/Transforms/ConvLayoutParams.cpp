@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "hip/RocMlir/Transforms/ConvLayoutParams.h"
+#include "hip/depthwise_window_abi.h"
 
 #include <llvm/ADT/SmallVector.h>
 
@@ -238,6 +239,7 @@ std::vector<ConvLayoutParams> buildTable() {
   // 25x25 maps); in f32 1.2x to 2.2x from 7x7 up, 0.75x to 0.92x below. With a
   // transpose on both sides 1.1x to 13x from the tap limit on, down to 0.7x
   // below it. Outputs of 1x1 to 5x5 from 7x7 to 11x11 filters: 0.70x to 1.5x.
+  static_assert(hipdnn::abi::isDepthwiseWindowArch("gfx1151"));
   gfx1151.depthwiseWindow =
       DepthwiseWindowParams{/*minOutputSide=*/6, /*minFilterF32=*/7,
                             /*minFilterPartTilesF16=*/9,

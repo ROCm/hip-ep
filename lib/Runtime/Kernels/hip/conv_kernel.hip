@@ -1924,11 +1924,10 @@ conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
       from_float<T>(acc);
 }
 
-// Whether conv_depthwise_window_kernel was measured on the current device. The
-// compiler's list is depthwiseWindow in ConvLayoutParams.cpp. gcnArchName may
-// carry feature suffixes ("gfx1151:xnack-"). Cached per device ordinal; a
-// failed query keeps the general kernel, is not cached, and clears the error it
-// left so the check after the launch does not report it.
+// Whether conv_depthwise_window_kernel was measured on the current device.
+// Cached per device ordinal; a failed query keeps the general kernel, is not
+// cached, and clears the error it left so the check after the launch does not
+// report it.
 static bool deviceHasDepthwiseWindowKernel() {
   static int cached[kMaxCachedDevices] = {}; // 0 not queried, 1 no, 2 yes
   int dev = 0;
@@ -1942,8 +1941,7 @@ static bool deviceHasDepthwiseWindowKernel() {
     (void)hipGetLastError();
     return false;
   }
-  const bool has = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
-                   (prop.gcnArchName[7] == '\0' || prop.gcnArchName[7] == ':');
+  const bool has = hipdnn::abi::isDepthwiseWindowArch(prop.gcnArchName);
   if (dev < kMaxCachedDevices) cached[dev] = has ? 2 : 1;
   return has;
 }
@@ -1973,7 +1971,8 @@ static void launchDepthwiseWindowForSize(hipStream_t stream, const void *x,
 }
 
 // Launches the window kernel if it covers this depthwise convolution. Otherwise
-// launches nothing and returns false. bf16 was not measured.
+// launches nothing and returns false. bf16 and outputs with a side below 5 were
+// not measured.
 template <typename T>
 static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
                                      const void *w, const void *bias, void *y,
@@ -1981,7 +1980,8 @@ static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
   if constexpr (!std::is_same<T, hip_bfloat16>::value) {
     if (pr.k2 == 1 && pr.p2 == 0 && pr.in2 == 1 && pr.out2 == 1 &&
         pr.k0 == pr.k1 && pr.s0 == 1 && pr.s1 == 1 && pr.d0 == 1 &&
-        pr.d1 == 1 && hipdnn::abi::isDepthwiseWindowSize(pr.k0) &&
+        pr.d1 == 1 && pr.out0 >= 5 && pr.out1 >= 5 &&
+        hipdnn::abi::isDepthwiseWindowSize(pr.k0) &&
         deviceHasDepthwiseWindowKernel()) {
       launchDepthwiseWindowForSize<T>(stream, x, w, bias, y, pr,
                                       hipdnn::abi::DepthwiseWindowSizes{});
