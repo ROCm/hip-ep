@@ -300,7 +300,7 @@ runtime coverage.
 | `Gather` | `hip.gather` | Embedding lookup / index select |
 | `Cast` | `hip.cast` | Type conversion |
 | `Div` | `hip.div` | Element-wise division |
-| `Pow` | `hip.pow` | Element-wise power |
+| `Pow` | `hip.pow`, `hip.pow_scalar_base` | Element-wise power; `hip.pow` for a constant scalar exponent, `hip.pow_scalar_base` for a constant scalar base with a tensor exponent |
 | `Sqrt` | `hip.sqrt` | Element-wise square root |
 | `IsNaN` | `hip.isnan` | Float input, 1-byte boolean output |
 | `Upsample` | `hip.resize` | Schema 9 `scales` input and opset 7–8 `scales` attribute; asymmetric coordinates, nearest uses floor |

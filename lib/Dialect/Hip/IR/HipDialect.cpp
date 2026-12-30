@@ -3548,6 +3548,43 @@ void PowOp::getEffects(
 }
 
 //===----------------------------------------------------------------------===//
+// PowScalarBaseOp: ins(exponent), outs(output)
+//===----------------------------------------------------------------------===//
+
+MutableOperandRange PowScalarBaseOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void PowScalarBaseOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult PowScalarBaseOp::verify() {
+  auto exponent = dyn_cast<ShapedType>(getExponent().getType());
+  auto output = dyn_cast<ShapedType>(getOutput().getType());
+  if (!exponent || !output || !exponent.hasRank() || !output.hasRank())
+    return emitOpError("requires ranked exponent and output");
+  if (isa<MemRefType>(exponent) != isa<MemRefType>(output))
+    return emitOpError("exponent and output must both be tensors or memrefs");
+  if (exponent.getElementType() != output.getElementType())
+    return emitOpError("exponent and output must have the same element type");
+  Type element = output.getElementType();
+  if (!element.isF16() && !element.isBF16() && !element.isF32() &&
+      !element.isF64())
+    return emitOpError("exponent and output must be f16, bf16, f32, or f64");
+  if (exponent.getRank() != output.getRank())
+    return emitOpError("exponent and output must have the same rank");
+  for (int64_t i : llvm::seq<int64_t>(output.getRank())) {
+    if (!exponent.isDynamicDim(i) && !output.isDynamicDim(i) &&
+        exponent.getDimSize(i) != output.getDimSize(i))
+      return emitOpError("exponent and output must have the same shape");
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // SwigluOp: ins(gate, up), outs(output)
 //===----------------------------------------------------------------------===//
 

@@ -155,5 +155,83 @@ module {
   // CHECK: onnx.Pow
   // CHECK-NOT: hip.pow
 
+  // Test 10: a constant scalar base with a tensor exponent (b ** x[i]) lowers
+  // to hip.pow_scalar_base for any base, not only powers of two.
+  func.func @test_pow_scalar_base(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %base = arith.constant dense<1.000000e+04> : tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %0 : tensor<4x8xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+04 : f64
+
+  // Test 11: dynamic shape keeps the exponent's extents on the destination.
+  func.func @test_pow_scalar_base_dynamic(%arg0: tensor<?xf16>) -> tensor<?xf16> {
+    %base = arith.constant dense<1.000000e+01> : tensor<f16>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f16>, tensor<?xf16>) -> tensor<?xf16>
+    return %0 : tensor<?xf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_dynamic
+  // CHECK-NOT: onnx.Pow
+  // CHECK: tensor.dim
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+01 : f64
+
+  // Test 11b: bf16 is supported by the kernel and converts like f16.
+  func.func @test_pow_scalar_base_bf16(%arg0: tensor<4xbf16>) -> tensor<4xbf16> {
+    %base = arith.constant dense<1.000000e+01> : tensor<bf16>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<bf16>, tensor<4xbf16>) -> tensor<4xbf16>
+    return %0 : tensor<4xbf16>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_bf16
+  // CHECK-NOT: onnx.Pow
+  // CHECK: hip.pow_scalar_base
+  // CHECK-SAME: base = 1.000000e+01 : f64
+
+  // Test 12: ONNX Pow's result has the base's type; an exponent of another
+  // type than the result is declined.
+  func.func @test_pow_scalar_base_mixed(%arg0: tensor<4xi32>) -> tensor<4xf32> {
+    %base = arith.constant dense<2.000000e+00> : tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4xi32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_mixed
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
+  // Test 13: a base that broadcasts the result beyond the exponent is declined.
+  func.func @test_pow_scalar_base_broadcast(%arg0: tensor<8xf32>) -> tensor<4x8xf32> {
+    %base = arith.constant dense<[[2.0], [3.0], [4.0], [5.0]]> : tensor<4x1xf32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<4x1xf32>, tensor<8xf32>) -> tensor<4x8xf32>
+    return %0 : tensor<4x8xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_broadcast
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
+  // Test 14: a dynamic, non-constant base must stay unmatched, not assert.
+  func.func @test_pow_dynamic_base(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) -> tensor<?xf32> {
+    %0 = "onnx.Pow"(%arg0, %arg1) : (tensor<?xf32>, tensor<?xf32>) -> tensor<?xf32>
+    return %0 : tensor<?xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_dynamic_base
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
+  // Test 15: a cast-wrapped base is declined; folding would skip the
+  // intermediate f16 rounding (2049 -> 2048).
+  func.func @test_pow_scalar_base_cast(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %c = arith.constant dense<2.049000e+03> : tensor<f32>
+    %h = "onnx.Cast"(%c) {to = 10 : si64} : (tensor<f32>) -> tensor<f16>
+    %base = "onnx.Cast"(%h) {to = 1 : si64} : (tensor<f16>) -> tensor<f32>
+    %0 = "onnx.Pow"(%base, %arg0) : (tensor<f32>, tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+  // CHECK-LABEL: func.func @test_pow_scalar_base_cast
+  // CHECK: onnx.Pow
+  // CHECK-NOT: hip.pow_scalar_base
+
   "onnx.EntryPoint"() {func = @main_graph} : () -> ()
 }
