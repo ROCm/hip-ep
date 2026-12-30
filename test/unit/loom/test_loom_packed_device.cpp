@@ -79,7 +79,15 @@
 
 #include <hip/hip_runtime.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -242,10 +250,23 @@ bool loadCompiled(const char *imagePath, const char *gridPath,
   compiled.image.resize((raw.size() + 7) / 8);
   std::memcpy(compiled.image.data(), raw.data(), raw.size());
   compiled.bytes = static_cast<int64_t>(raw.size());
+  // The grid library stays loaded until the process exits.
+#ifdef _WIN32
+  // The host's manifest makes argv UTF-8 (utf8-code-page.manifest).
+  std::wstring widePath(
+      MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, nullptr, 0), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, gridPath, -1, widePath.data(),
+                      static_cast<int>(widePath.size()));
+  HMODULE library = LoadLibraryW(widePath.c_str());
+  compiled.grid = library ? reinterpret_cast<GridFunction *>(
+                                GetProcAddress(library, "packed_grid"))
+                          : nullptr;
+#else
   void *library = dlopen(gridPath, RTLD_NOW | RTLD_LOCAL);
   compiled.grid =
       library ? reinterpret_cast<GridFunction *>(dlsym(library, "packed_grid"))
               : nullptr;
+#endif
   return !raw.empty() && compiled.grid;
 }
 
@@ -998,6 +1019,17 @@ int main(int argc, char **argv) {
     hipDeviceProp_t props{};
     HIP_OK(hipGetDeviceProperties(&props, 0));
     auto profile = hip::runtime::queryPackedDeviceProfile(0);
+#ifdef _WIN32
+    // An older HIP runtime (the display driver's) loaded instead of TheRock's
+    // is a skip; any other failed query fails the test.
+    if (profile.error == hip::runtime::kNoComputeUnitQuery) {
+      int version = 0;
+      (void)hipRuntimeGetVersion(&version);
+      std::fprintf(stderr, "skipped: HIP runtime %d: %s\n", version,
+                   profile.error);
+      return 77;
+    }
+#endif
     if (profile.error) {
       profile.reportError(0);
       return 2;

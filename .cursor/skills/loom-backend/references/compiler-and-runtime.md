@@ -46,8 +46,10 @@ Licensed under the MIT License.
   additive format.
 - **Device target** (`Core/DeviceTarget.cpp`, `Runtime/PackedDeviceProfile.h`).
   The compiler, cache identity and launcher must use the same processor and
-  CU count (ROCr's physical CU count). HIP's `multiProcessorCount` can differ,
-  for example under WSL.
+  physical CU count: ROCr's on Linux, and on Windows the SM count of HIP's
+  `hipDeviceGetDevResource` (`Runtime/PackedComputeUnits.h`). HIP's
+  `multiProcessorCount` can differ, for example under WSL, or on Windows,
+  where it counts WGPs by default.
 - **Admission** bounds: default `MUL_MAT` precision with zero hint, at most
   2^22 output columns, 2^20 rows and 2^35 outputs, weights up to 2^31 − 1
   bytes. `Loom.LaunchGridLimits` checks launches against HIP's work-item

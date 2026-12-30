@@ -38,6 +38,7 @@
 #include "gelu_fusion.hpp"
 #include "hc_pre_mix_gemm_fusion.hpp"
 #include "hyper_connection_up_pre_mix.hpp"
+#include "linear_attention_cast_fold.hpp"
 #include "linear_attention_group_fold.hpp"
 #include "matmul_nbits_group.hpp"
 #include "mla_attention_fusion.hpp"
@@ -45,6 +46,7 @@
 #include "patch_embed_conv_to_gemm.hpp"
 #include "reduce_chain_fusion.hpp"
 #include "scaled_masked_softmax_fusion.hpp"
+#include "sinkhorn_norm_fusion.hpp"
 #include "swiglu_fusion.hpp"
 #include "transpose_removal/transpose_removal.hpp"
 #include "vision_attention_fusion.hpp"
@@ -341,7 +343,9 @@ isHipL2EquivalentRmsNorm(mlir::PatternRewriter &, mlir::PDLResultList &,
 
   auto inputType =
       mlir::dyn_cast<mlir::RankedTensorType>(rms.getInput().getType());
-  if (!inputType || inputType.getRank() == 0)
+  if (!inputType || inputType.getRank() == 0 ||
+      inputType.getElementType() !=
+          mlir::getElementTypeOrSelf(rms.getOutput().getType()))
     return mlir::failure();
   int64_t rank = inputType.getRank();
 
@@ -1751,8 +1755,10 @@ constexpr unsigned kGeluFusionBenefit = 2;
 /// divide.
 constexpr unsigned kBatchNormFusionBenefit = 2;
 
-/// The only pattern rooted at `hip.linear_attention`.
+/// Patterns rooted at `hip.linear_attention` rewrite disjoint operands and
+/// compose in either order.
 constexpr unsigned kLinearAttentionGroupFoldBenefit = 1;
+constexpr unsigned kLinearAttentionCastFoldBenefit = 1;
 
 /// The only pattern rooted at `hip.pad`.
 constexpr unsigned kPadPadFusionBenefit = 1;
@@ -1766,6 +1772,7 @@ constexpr unsigned kDecomposedAttentionFusionBenefit = 1;
 /// The only pattern rooted at `hip.reduce_sum`, `hip.reduce_mean`,
 /// `hip.reduce_max` and `hip.reduce_min`.
 constexpr unsigned kReduceChainFusionBenefit = 1;
+constexpr unsigned kSinkhornNormFusionBenefit = 1;
 /// The only pattern rooted at `hip.transpose`. It consumes the
 /// `hip.scaled_masked_softmax` the scaled masked softmax fusion produces; the
 /// greedy driver revisits the chain once that exists.
@@ -1799,6 +1806,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
   populateGeluFusionPattern(patterns, mlir::PatternBenefit(kGeluFusionBenefit));
   populateReduceChainFusionPattern(
       patterns, mlir::PatternBenefit(kReduceChainFusionBenefit));
+  populateSinkhornNormFusionPattern(
+      patterns, mlir::PatternBenefit(kSinkhornNormFusionBenefit));
   // After GeluFusion so expanded erf/tanh chains become hip.gelu first.
   populateGegluFusionPattern(patterns,
                              mlir::PatternBenefit(kGegluFusionBenefit));
@@ -1806,6 +1815,8 @@ inline mlir::LogicalResult run(mlir::ModuleOp module,
                                  mlir::PatternBenefit(kBatchNormFusionBenefit));
   populateLinearAttentionGroupFoldPattern(
       patterns, mlir::PatternBenefit(kLinearAttentionGroupFoldBenefit));
+  populateLinearAttentionCastFoldPattern(
+      patterns, mlir::PatternBenefit(kLinearAttentionCastFoldBenefit));
   populateScaledMaskedSoftmaxFusionPattern(
       patterns, mlir::PatternBenefit(kScaledMaskedSoftmaxFusionBenefit));
   populateDecomposedAttentionFusionPattern(

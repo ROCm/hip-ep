@@ -17,6 +17,17 @@ on:
           Set for a pull request labelled ci-priority.
         type: boolean
         default: false
+      board_queue_attempt:
+        description: See windows-gpu-test.yml.
+        type: string
+        default: ""
+      package_url:
+        description: >-
+          Artifactory URL of the gpu-test-package zip, set when the build ran
+          on the self-hosted Windows-Build runner. Empty downloads the
+          gpu-test-package artifact of the run.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -72,11 +83,13 @@ jobs:
   run:
     needs: changes
     if: needs.changes.outputs.run == 'true'
-    # Merge-queue runs use the reserved StrixHalo-MQ runner, and a pull request
-    # labelled ci-priority the reserved StrixHalo-PQ runner; see
+    # A pull request labelled ci-priority uses the reserved StrixHalo-PQ
+    # runner. Otherwise the board queue routes the job when
+    # board_queue_attempt is the current run attempt, and without the queue
+    # merge-queue runs use the reserved StrixHalo-MQ runner. See
     # windows-gpu-test.yml.
-    runs-on: ${{ github.event_name == 'merge_group' && 'StrixHalo-MQ' || (inputs.priority && 'StrixHalo-PQ' || 'StrixHalo') }}
-    timeout-minutes: 30
+    runs-on: ${{ (inputs.priority && 'StrixHalo-PQ') || (inputs.board_queue_attempt == format('{0}', github.run_attempt) && format('hipboard-StrixHalo-{0}-{1}-kernel_ut', github.run_id, github.run_attempt)) || (github.event_name == 'merge_group' && 'StrixHalo-MQ' || 'StrixHalo') }}
+    timeout-minutes: 60
     # Only pull-request runs share a group per ref (a newer commit replaces
     # the older one). Push and merge-queue runs get a group per run: a group
     # holds one running and one pending job, so several main pushes sharing
@@ -112,6 +125,7 @@ jobs:
         uses: ./hip-ep-ci/.github/actions/download-gpu-test-package
         with:
           path: kernel-ut-package
+          url: ${{ inputs.package_url }}
 
       - name: Run kernel unit tests (GPU)
         shell: cmd
@@ -136,7 +150,8 @@ jobs:
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
 
           if (Test-Path $csv) {
             $rows = @(Import-Csv $csv)
@@ -174,7 +189,7 @@ jobs:
               --jq '.[] | select(.body != null and (.body | startswith($ENV.KUT_MARKER))) | .id'
             if ($LASTEXITCODE -ne 0) {
               Write-Host "WARNING: gh api unreachable, skipping kernel UT PR comment"
-              return
+              exit 0
             }
             $existing = @($ids) | Select-Object -First 1
 
@@ -189,3 +204,5 @@ jobs:
               if ($LASTEXITCODE -ne 0) { Write-Host "WARNING: Failed to create kernel UT PR comment" }
             }
           }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0

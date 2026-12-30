@@ -27,12 +27,16 @@
 // is acyclic.
 #include "op_state.h"
 
+#include <atomic>
+
 struct DiskConstant {
-  const uint8_t *data; // table start inside the read-only file `view`
+  // `data` is the table start inside `view`, a read-only map of the table's
+  // file range. Both are null until the first gather of the table.
+  const uint8_t *data;
   void *view;
   size_t view_size;
   int64_t size;
-  char *path; // the mapped file, owned
+  char *path; // owned
   int64_t file_offset;
 };
 
@@ -69,7 +73,7 @@ struct RuntimeState {
   size_t num_constants;
 
   // Indexed like gpu_constants; null when no constant is disk-resident.
-  // Entry i has a non-null data exactly when ConstantInfo[i].disk_resident,
+  // Entry i has a non-null path exactly when ConstantInfo[i].disk_resident,
   // and then gpu_constants[i] is null.
   DiskConstant *disk_constants;
   void *disk_gather_staging; // hipHostMalloc'd, grown on demand
@@ -113,6 +117,9 @@ struct RuntimeState {
   // operation must not reuse or grow the buffer while they are live.
   void *workspace;
   size_t workspace_size;
+  // Size of the last hipdnn_ep_state_ensure_workspace request that could not
+  // be allocated; 0 after one that succeeds.
+  size_t workspace_unmet;
 
   // Host-mapped scratch buffer for tiny host-fed scalars routed away from the
   // GPU pool by hip-materialize-host-scalars.
@@ -162,8 +169,22 @@ struct RuntimeState {
   // Same grow-on-demand / never-shrink policy as conv_scratch; lazily
   // allocated on first call, freed in hipdnn_ep_state_cleanup. Single-buffer
   // reuse is safe because the HIP stream is serialised.
+  // The side stream weight prefetches run on (wrap_prefetch), each after an
+  // event of the state's stream from a small ring: created on first use,
+  // destroyed in hipdnn_ep_state_cleanup.
+  hipStream_t prefetch_stream;
+  hipEvent_t prefetch_events[4];
+  int prefetch_event_next;
+
   void *qsigmoid_scratch;
   size_t qsigmoid_scratch_size;
+
+  // Per-session counters the K-quant decode products quantizing their own
+  // outputs keep, one a Q8_1 block (hipdnn_ep_state_get_q8_block_counters):
+  // zeroed when allocated, left zero by every kernel that uses them. Grows,
+  // never shrinks; freed in hipdnn_ep_state_cleanup.
+  void *q8_block_counters;
+  size_t q8_block_counters_size;
 
   // Per-session scratch for the W4A8 dp4a matmul_nbits decode path
   // (hip_matmul_nbits_dp4a). One contiguous device buffer holding the
@@ -285,6 +306,8 @@ struct RuntimeState {
   // its kernels may still write the flag; that reset drains the stream first.
   bool pending_sync;
 
+  bool defer_completion;
+
   // Per-Compute() cache for seqlens_k_val (decode hot path).
   //
   // Decode runs 32 GQA layers per token, all reading the same seqlens_k
@@ -403,21 +426,127 @@ struct RuntimeState {
 
   // QMoE expert slot cache (real/qmoe_expert_cache.cpp), created by the first
   // offloaded wrap_qmoe. Cleanup calls the destroy hook it installs, before the
-  // disk-resident views go away. A failed create or node registration is
-  // latched so later calls do not retry it.
+  // disk-resident views go away.
   void *qmoe_expert_cache;
   void (*qmoe_expert_cache_destroy)(RuntimeState *state);
+  // Set by a layout or constant error, which no later call can fix. Running
+  // out of device memory while building the cache does not set it.
   bool qmoe_expert_cache_failed;
+  bool qmoe_expert_cache_resident_oom;
+  // Installed by a slot cache. Frees expert slots so that a device charge or
+  // allocation of `bytes` can be retried; returns the bytes freed, 0 when
+  // nothing more can be freed. Synchronizes the state stream.
+  size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
+  bool qmoe_expert_cache_busy;
+
+  // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and
+  // set only for the duration of one inference_compute; the events and the
+  // copy worker thread are created on first use and freed by the destroy hook.
+  const void *kv_mirror_table;
+  void *kv_mirror;
+  void (*kv_mirror_destroy)(RuntimeState *state);
+  // The mirror's copy stream, created right after `stream` when the session
+  // has the provider option kv_mirror=1, so that HIP's round-robin assignment
+  // puts it on a different hardware queue (a copy stream created later can
+  // share the compute stream's queue, and then its event-wait barriers delay
+  // kernel dispatch). Null otherwise, and the mirror stays off. Destroyed with
+  // the state, after the mirror.
+  hipStream_t kv_mirror_stream;
+
+  // Bytes charged to the device budget per live hipdnn_ep_state_device_alloc
+  // allocation that is not an arena block; null until the first one.
+  void *device_charges;
+
+  // Per-session scratch for wrap_linear_attention mixed-type paths that widen
+  // the per-token tensors to the state type (prefill). The widened copies cover
+  // one block of tokens at a time, so the size is bounded whatever the prompt
+  // length. Grow-on-demand, never shrinks, freed in cleanup; one stream
+  // serialises every user.
+  void *la_mixed_scratch;
+  size_t la_mixed_scratch_size;
+
+  // Per-session scratch holding the materialized gate prologue (decay, beta)
+  // for wrap_linear_attention gate-prologue paths that cannot apply it on the
+  // fly. Same growth and lifetime policy as la_mixed_scratch.
+  void *la_gate_scratch;
+  size_t la_gate_scratch_size;
+
+  // Set by the first hipdnn_ep_state_igpu_shared_headroom. The sizes of the
+  // shared segment and the carve-out stay 0 unless the device is an integrated
+  // GPU under Windows, and igpu_usage_query is its open query on their usage.
+  bool igpu_probed;
+  size_t igpu_shared_bytes;
+  size_t igpu_carve_out_bytes;
+  void *igpu_usage_query;
+  // An allocation of this state went to the shared segment. HIP can then place
+  // requests there even when the carve-out has room for them, until carve-out
+  // memory is freed.
+  bool igpu_spilled;
+
+  // [num_declared_pools] bytes each of the graph's pool domains can reach in
+  // the current inference; 0 when undeclared. Sized apart from pool_size,
+  // which a running Scan body swaps for its own domains.
+  int num_declared_pools;
+  size_t *pool_declared;
+  // Declared bytes not allocated yet; null until the first declaration. Atomic
+  // because the QMoE pin thread reads it while the stream thread allocates
+  // pools, and held by pointer to keep this struct copyable.
+  std::atomic<size_t> *pending_pool_bytes;
 };
+
+// Device bytes the graph's pools can still ask for in the current inference,
+// from the bounds hip.declare_pool gave at its start. A caller that compares
+// it with free memory must read it first: a pool allocated in between is then
+// counted twice instead of not at all.
+size_t hipdnn_ep_state_pending_pool_bytes(const RuntimeState *state);
+
+// Bytes the shared system memory segment of the state's device can still take
+// when it is an integrated GPU under Windows; -1 otherwise. That segment holds
+// pinned host memory and the device allocations past the carve-out, and
+// filling it fails kernels and copies with hipErrorLaunchFailure instead of
+// failing the allocation. The first call probes the device and must not race
+// with another call.
+int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state);
+
+// Largest request that hipMalloc is expected to place in the carve-out of the
+// state's integrated GPU; 0 when that cannot be expected or is unknown.
+// Allocations that rely on it must go through hipdnn_ep_state_igpu_malloc.
+int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state);
+
+// hipMalloc that notes when an integrated GPU places the allocation in the
+// shared segment. For a state with a slot cache, one that is seen to overfill
+// the segment is reported as hipErrorLaunchFailure and must not be retried:
+// later HIP calls fail with that error, whatever is freed. Plain hipMalloc
+// before the first hipdnn_ep_state_igpu_shared_headroom and on other devices.
+hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
+                                       size_t bytes);
+
+// hipFree that lets the state use an integrated GPU's carve-out again when it
+// lowers the carve-out usage. HIP can keep the freed memory cached, in which
+// case the usage stays and nothing changes.
+hipError_t hipdnn_ep_state_igpu_free(RuntimeState *state, void *ptr);
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it
-// is served from the transient arena when one exists and has room. Both keep
-// hipMalloc/hipFree semantics, including the device synchronization on free.
-// The QMoE expert slot pools and resident tables live for the whole session
-// and are hipMalloc'd directly, not through these.
+// is served from the transient arena when one exists and has room, and charged
+// to the process-wide device budget otherwise. Both keep hipMalloc/hipFree
+// semantics, including the device synchronization on free; alloc returns
+// hipErrorOutOfMemory without allocating when the budget refuses the charge.
+// Before failing, alloc reclaims QMoE expert slots and retries.
+// The QMoE expert slot pools and resident tables are hipMalloc'd directly and
+// charge the budget themselves; reclaim may free and rebuild the slot pools.
 hipError_t hipdnn_ep_state_device_alloc(RuntimeState *state, void **ptr,
                                         size_t size);
 hipError_t hipdnn_ep_state_device_free(RuntimeState *state, void *ptr);
+
+// Charge / return device bytes against the process-wide budget
+// (residency_budget.h) for buffers allocated with raw hipMalloc. Reserve BEFORE
+// the allocation and release exactly the bytes that were allocated.
+// reserve_device_bytes returns false when the charge would exceed a configured
+// budget even after reclaiming QMoE expert slots, in which case nothing was
+// charged and the caller must not allocate. With an unlimited budget it only
+// accounts.
+bool hipdnn_ep_state_reserve_device_bytes(RuntimeState *state, size_t bytes);
+void hipdnn_ep_state_release_device_bytes(size_t bytes);
 
 #endif // HIPDNN_EP_RUNTIME_STATE_INTERNAL_H

@@ -135,10 +135,48 @@ target_include_directories(test-loom-packed-compiler PRIVATE
   "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime")
 target_link_libraries(test-loom-packed-compiler PRIVATE HipLoom HipSchemasLib
   MLIRLLVMDialect flatbuffers::flatbuffers)
+if(HIP_LOOM_UTF8_MANIFEST)
+  # The driver takes the output directory through narrow argv.
+  target_sources(test-loom-packed-compiler PRIVATE "${HIP_LOOM_UTF8_MANIFEST}")
+endif()
 add_test(NAME Loom.CompilerPackage
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compiler_package.py"
           --driver $<TARGET_FILE:test-loom-packed-compiler>
           --package "${PROJECT_BINARY_DIR}/share/hip-ep/loom")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test-loom-compiler-tool test_loom_compiler_tool.cpp)
+  target_include_directories(test-loom-compiler-tool PRIVATE
+    "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+  target_link_libraries(test-loom-compiler-tool PRIVATE HipLoom)
+  add_test(NAME Loom.CompilerToolTimeout COMMAND test-loom-compiler-tool)
+endif()
+
+add_executable(test-loom-compile-scheduler test_loom_compile_scheduler.cpp)
+target_include_directories(test-loom-compile-scheduler PRIVATE
+  "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+target_link_libraries(test-loom-compile-scheduler PRIVATE HipLoom)
+add_test(NAME Loom.CompileScheduler COMMAND test-loom-compile-scheduler)
+
+get_property(_loom_jobs_processors GLOBAL PROPERTY HIP_LOOM_PROCESSORS)
+list(GET _loom_jobs_processors 0 _loom_jobs_processor)
+add_test(NAME Loom.CompileJobs
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compile_jobs.py"
+          $<TARGET_FILE:hip-mlir-opt> "${_loom_jobs_processor}")
+
+add_executable(test-loom-compile-cache test_loom_compile_cache.cpp)
+target_include_directories(test-loom-compile-cache PRIVATE
+  "${PROJECT_SOURCE_DIR}/lib/Loom/Core")
+target_link_libraries(test-loom-compile-cache PRIVATE HipLoom)
+add_test(NAME Loom.CompileCache COMMAND test-loom-compile-cache)
+set_tests_properties(Loom.CompileCache PROPERTIES ENVIRONMENT
+  "HIP_EP_LOOM_COMPILE_CACHE=1")
+add_test(NAME Loom.CompileCacheDisabled COMMAND test-loom-compile-cache --disabled)
+set_tests_properties(Loom.CompileCacheDisabled PROPERTIES ENVIRONMENT
+  "HIP_EP_LOOM_COMPILE_CACHE=0")
+add_test(NAME Loom.CompileCacheIntegration
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/loom_compile_cache.py"
+          $<TARGET_FILE:hip-mlir-opt> "${_loom_jobs_processor}")
 
 # Unlisted shapes use the nearest listed shape's schedules (frozen rule).
 add_executable(test-loom-schedule-forwarding test_loom_schedule_forwarding.cpp)
@@ -160,30 +198,61 @@ add_test(NAME Loom.ScheduleForwarding
 # a float64 reference. Real runtime; needs a supported GPU.
 if(NOT BUILD_MOCK_RUNTIME AND THEROCK_DIST)
   find_package(hip CONFIG REQUIRED)
-  find_package(hsa-runtime64 CONFIG REQUIRED)
+  # The launcher reads the GPU through ROCr on Linux and through HIP on Windows.
+  set(_loom_device_rocr "")
+  if(NOT WIN32)
+    find_package(hsa-runtime64 CONFIG REQUIRED)
+    set(_loom_device_rocr hsa-runtime64::hsa-runtime64)
+  endif()
   find_program(HIP_LOOM_TEST_MLIR_TRANSLATE mlir-translate
                HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
-  add_executable(test-loom-packed-device test_loom_packed_device.cpp
-    "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp")
-  target_compile_features(test-loom-packed-device PRIVATE cxx_std_17)
-  target_compile_definitions(test-loom-packed-device PRIVATE
-    HIPDNN_EP_REAL_RUNTIME=1)
   # The project's flatbuffers first: ROCm's include directory (via
   # hip::host) carries an older copy.
   get_target_property(_loom_fb_includes flatbuffers::flatbuffers
                       INTERFACE_INCLUDE_DIRECTORIES)
-  target_include_directories(test-loom-packed-device BEFORE PRIVATE
-    ${_loom_fb_includes})
-  target_include_directories(test-loom-packed-device PRIVATE
+  set(_loom_device_includes
     "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime"
     "${PROJECT_SOURCE_DIR}/lib/Runtime/real"
     "${PROJECT_SOURCE_DIR}/lib/Runtime"
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_BINARY_DIR}/schemas")
-  target_link_libraries(test-loom-packed-device PRIVATE
-    hip::host hsa-runtime64::hsa-runtime64 flatbuffers::flatbuffers
-    ${CMAKE_DL_LIBS})
-  add_dependencies(test-loom-packed-device HipSchemas)
+  if(WIN32)
+    # The host and the launcher use clang extensions MSVC lacks (_Float16,
+    # __atomic builtins), so HIP's clang compiles them (hip_add_executable),
+    # linked with clang_rt.builtins (HIP_LOOM_TEST_CLANG_RT, test/unit) for
+    # the half conversions. Include directories go to clang as plain paths.
+    set(_loom_fb_paths "")
+    foreach(_dir IN LISTS _loom_fb_includes)
+      if(_dir MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+        list(APPEND _loom_fb_paths "${CMAKE_MATCH_1}")
+      elseif(NOT _dir MATCHES "^\\$<")
+        list(APPEND _loom_fb_paths "${_dir}")
+      endif()
+    endforeach()
+    hip_add_executable(test-loom-packed-device test_loom_packed_device.cpp
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp"
+      INCLUDE_DIRECTORIES ${_loom_fb_paths} ${_loom_device_includes}
+      COMPILE_OPTIONS -std=c++17 -DHIPDNN_EP_REAL_RUNTIME=1
+      LINK_LIBRARIES flatbuffers::flatbuffers "${HIP_LOOM_TEST_CLANG_RT}"
+      DEPENDS HipSchemas hip-loom-test-runtime)
+    # The compile commands read the generated image schema header.
+    add_dependencies(test-loom-packed-device_hip_compile HipSchemas)
+    target_sources(test-loom-packed-device PRIVATE "${HIP_LOOM_UTF8_MANIFEST}")
+  else()
+    add_executable(test-loom-packed-device test_loom_packed_device.cpp
+      "${PROJECT_SOURCE_DIR}/lib/Loom/Runtime/packed_matmul.cpp")
+    target_compile_features(test-loom-packed-device PRIVATE cxx_std_17)
+    target_compile_definitions(test-loom-packed-device PRIVATE
+      HIPDNN_EP_REAL_RUNTIME=1)
+    target_include_directories(test-loom-packed-device BEFORE PRIVATE
+      ${_loom_fb_includes})
+    target_include_directories(test-loom-packed-device PRIVATE
+      ${_loom_device_includes})
+    target_link_libraries(test-loom-packed-device PRIVATE
+      hip::host ${_loom_device_rocr} flatbuffers::flatbuffers
+      ${CMAKE_DL_LIBS})
+    add_dependencies(test-loom-packed-device HipSchemas)
+  endif()
   add_test(NAME Loom.DeviceNumerics
     COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/loom_device_numerics.py"

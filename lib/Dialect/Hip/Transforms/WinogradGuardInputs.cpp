@@ -38,6 +38,7 @@
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -72,13 +73,31 @@ Value viewRoot(Value value) {
 
 /// True when \p value already lives in a runtime pool, or will after
 /// hip-pool-allocs: its root is a memref.alloc in the function's entry block,
-/// or a hip.get_pool (when the pass runs after pooling).
+/// a hip.get_pool (when the pass runs after pooling), or an arith.select whose
+/// arms are both pool-backed.
 bool isPoolBacked(Value value, Block &entry) {
   Value root = viewRoot(value);
+  if (auto select = root.getDefiningOp<arith::SelectOp>())
+    return isPoolBacked(select.getTrueValue(), entry) &&
+           isPoolBacked(select.getFalseValue(), entry);
   if (root.getDefiningOp<GetPoolOp>())
     return true;
   auto alloc = root.getDefiningOp<memref::AllocOp>();
   return alloc && alloc->getBlock() == &entry;
+}
+
+bool mayAlias(Value a, Value b) {
+  a = viewRoot(a);
+  b = viewRoot(b);
+  if (a == b)
+    return true;
+  if (auto select = a.getDefiningOp<arith::SelectOp>())
+    return mayAlias(select.getTrueValue(), b) ||
+           mayAlias(select.getFalseValue(), b);
+  if (auto select = b.getDefiningOp<arith::SelectOp>())
+    return mayAlias(a, select.getTrueValue()) ||
+           mayAlias(a, select.getFalseValue());
+  return false;
 }
 
 /// True when an op strictly between \p from and \p to (both in one block,
@@ -98,7 +117,7 @@ bool mayWriteBetween(Operation *from, Operation *to, Value root) {
       if (!isa<MemoryEffects::Write>(instance.getEffect()))
         continue;
       Value written = instance.getValue();
-      if (!written || viewRoot(written) == root)
+      if (!written || mayAlias(written, root))
         return true;
     }
   }

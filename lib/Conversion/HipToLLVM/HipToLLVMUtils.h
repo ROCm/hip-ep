@@ -54,6 +54,8 @@ collectHostScalarValues(ModuleOp module,
 inline constexpr const char *kHipMalloc = "hip_device_malloc";
 inline constexpr const char *kHipFree = "hip_device_free";
 inline constexpr const char *kHipGetPoolBase = "hipdnn_ep_get_pool_base";
+inline constexpr const char *kHipDeclarePoolBound =
+    "hipdnn_ep_declare_pool_bound";
 inline constexpr const char *kHipGetHostScratch =
     "hipdnn_ep_get_host_scratch_base";
 inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";
@@ -72,6 +74,7 @@ inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
 inline constexpr const char *kWrapWinogradConv = "wrap_winograd_conv";
 inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
+inline constexpr const char *kWrapRmsNormSteps = "wrap_rms_norm_steps";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
     "wrap_skip_simplified_layer_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNormMixed =
@@ -100,8 +103,15 @@ inline constexpr const char *kWrapInstanceNormalizationQdq =
 inline constexpr const char *kWrapGroupNormQdq = "wrap_group_norm_qdq";
 inline constexpr const char *kWrapBatchNormalizationQdq =
     "wrap_batch_normalization_qdq";
+inline constexpr const char *kWrapPrefetch = "wrap_prefetch";
 inline constexpr const char *kWrapGatedRmsNorm = "wrap_gated_rms_norm";
+inline constexpr const char *kWrapDenseWeightMatmul =
+    "wrap_dense_weight_matmul";
 inline constexpr const char *kWrapEngramGate = "wrap_engram_gate";
+inline constexpr const char *kWrapHyperConnectionPreMixQ8_1 =
+    "wrap_hyper_connection_pre_mix_q8_1";
+inline constexpr const char *kWrapHyperConnectionPostMixNormQ8_1 =
+    "wrap_hyper_connection_post_mix_norm_q8_1";
 inline constexpr const char *kWrapHyperConnectionPreMix =
     "wrap_hyper_connection_pre_mix";
 inline constexpr const char *kWrapHyperConnectionUpPreMix =
@@ -190,9 +200,15 @@ inline constexpr const char *kWrapGemm = "wrap_gemm";
 inline constexpr const char *kWrapLinearAttention = "wrap_linear_attention";
 inline constexpr const char *kWrapGatedDeltaNet = "wrap_gated_delta_net";
 inline constexpr const char *kWrapQuantizeQ8_1 = "wrap_quantize_q8_1";
+inline constexpr const char *kWrapQuantizeQ8_1RowScaled =
+    "wrap_quantize_q8_1_row_scaled";
 inline constexpr const char *kWrapSkipRmsNormQ8_1 = "wrap_skip_rms_norm_q8_1";
+inline constexpr const char *kWrapRmsNormQ8_1 = "wrap_rms_norm_q8_1";
+inline constexpr const char *kWrapRowProgram = "wrap_row_program";
 inline constexpr const char *kWrapKQuantMatmul = "wrap_kquant_matmul";
 inline constexpr const char *kWrapKQuantMatmulQ8_1 = "wrap_kquant_matmul_q8_1";
+inline constexpr const char *kWrapKQuantMatmulQ8_1Parts =
+    "wrap_kquant_matmul_q8_1_parts";
 inline constexpr const char *kWrapKQuantSwigluQ8_1 = "wrap_kquant_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdQ8_1 =
     "wrap_kquant_mul_mat_id_q8_1";
@@ -200,14 +216,22 @@ inline constexpr const char *kWrapKQuantMulMatIdSwigluQ8_1 =
     "wrap_kquant_mul_mat_id_swiglu_q8_1";
 inline constexpr const char *kWrapKQuantMulMatIdWeightedSumQ8_1 =
     "wrap_kquant_mul_mat_id_weighted_sum_q8_1";
-inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
+inline constexpr const char *kWrapTopKMask = "wrap_top_k_mask";
+inline constexpr const char *kWrapLightningIndexer = "wrap_lightning_indexer";
+inline constexpr const char *kWrapSelectTopK = "wrap_select_top_k";
 inline constexpr const char *kWrapGatedDeltaNetGgml =
     "wrap_gated_delta_net_ggml";
 inline constexpr const char *kWrapGatedDeltaNetGgmlCache =
     "wrap_gated_delta_net_ggml_cache";
-inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
-inline constexpr const char *kWrapMoeRoute = "wrap_moe_route";
+inline constexpr const char *kWrapKQuantGetRows = "wrap_kquant_get_rows";
 inline constexpr const char *kWrapSsmScan = "wrap_ssm_scan";
+inline constexpr const char *kWrapSetRows = "wrap_set_rows";
+inline constexpr const char *kWrapHeadNormRope = "wrap_head_norm_rope";
+inline constexpr const char *kWrapGatedDeltaNetGgmlPacked =
+    "wrap_gated_delta_net_ggml_packed";
+inline constexpr const char *kWrapSsmConvGgmlCache = "wrap_ssm_conv_ggml_cache";
+inline constexpr const char *kWrapMoeRoute = "wrap_moe_route";
+inline constexpr const char *kWrapStridedGather = "wrap_strided_gather";
 inline constexpr const char *kWrapTokenMajorGqa = "wrap_token_major_gqa";
 inline constexpr const char *kWrapDynamicSparseAttention =
     "wrap_dynamic_sparse_attention";
@@ -254,6 +278,7 @@ inline constexpr const char *kWrapPool = "wrap_pool";
 // The pool with quantized I/O: the arguments of wrap_pool and the four of
 // appendQdqIoArgs.
 inline constexpr const char *kWrapPoolQdq = "wrap_pool_qdq";
+inline constexpr const char *kWrapPoolTileNhwc = "wrap_pool_tile_nhwc";
 inline constexpr const char *kWrapResize = "wrap_resize";
 inline constexpr const char *kWrapResizeScaled = "wrap_resize_scaled";
 inline constexpr const char *kWrapGridSample = "wrap_grid_sample";
@@ -273,6 +298,7 @@ inline constexpr const char *kWrapNonMaxSuppression =
 inline constexpr const char *kWrapSize = "wrap_size";
 inline constexpr const char *kWrapQElementwise = "wrap_qelementwise";
 inline constexpr const char *kWrapReduceProduct = "wrap_reduce_product";
+inline constexpr const char *kWrapSinkhornNorm = "wrap_sinkhorn_norm";
 inline constexpr const char *kWrapQMatMul = "wrap_qmatmul";
 inline constexpr const char *kWrapQGemm = "wrap_qgemm";
 inline constexpr const char *kWrapQConv = "wrap_qconv";
@@ -876,6 +902,8 @@ void populateGlobalPoolLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
 void populateReduceProductLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns);
+void populateSinkhornNormLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
 void populateQElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
                                           RewritePatternSet &patterns);
 void populateQMatMulLoweringPatterns(const LLVMTypeConverter &converter,

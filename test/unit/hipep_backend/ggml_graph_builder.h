@@ -223,6 +223,29 @@ struct Context {
     return r;
   }
   /// ggml_fill_inplace: `value` into `a`'s own bytes.
+  Tensor *pool1d(const Tensor *input, int32_t kind, int32_t kernel) {
+    Tensor *result = tensor(input->type, {input->ne[0] / kernel, input->ne[1],
+                                          input->ne[2], input->ne[3]});
+    result->opParams[0] = kind;
+    result->opParams[1] = kernel;
+    result->opParams[2] = kernel;
+    result->op = "POOL_1D";
+    result->src[0] = input;
+    return result;
+  }
+  Tensor *unary(const Tensor *input, int32_t kind) {
+    Tensor *result = like(input);
+    result->opParams[0] = kind;
+    result->op = "UNARY";
+    result->src[0] = input;
+    return result;
+  }
+  Tensor *function(const char *operation, const Tensor *input) {
+    Tensor *result = like(input);
+    result->op = operation;
+    result->src[0] = input;
+    return result;
+  }
   Tensor *fillInPlace(const Tensor *a, float value) {
     Tensor *r = viewOf(a);
     std::memcpy(r->opParams, &value, sizeof(value));
@@ -243,32 +266,6 @@ struct Context {
         tensor(a->type, {a->ne[0], a->ne[1] + rows, a->ne[2], a->ne[3]});
     r->opParams[3] = rows;
     r->op = "PAD";
-    r->src[0] = a;
-    return r;
-  }
-
-  /// ggml_pool_1d over windows of `kernel`, as many apart (GGML_OP_POOL_MAX:
-  /// 0).
-  Tensor *pool1d(const Tensor *a, int32_t kind, int32_t kernel) {
-    Tensor *r =
-        tensor(a->type, {a->ne[0] / kernel, a->ne[1], a->ne[2], a->ne[3]});
-    r->opParams[0] = kind, r->opParams[1] = kernel, r->opParams[2] = kernel;
-    r->op = "POOL_1D";
-    r->src[0] = a;
-    return r;
-  }
-  /// ggml_unary of GGML_UNARY_OP `kind`.
-  Tensor *unary(const Tensor *a, int32_t kind) {
-    Tensor *r = like(a);
-    r->opParams[0] = kind;
-    r->op = "UNARY";
-    r->src[0] = a;
-    return r;
-  }
-  /// One of ggml_sqr, ggml_sqrt, ggml_log.
-  Tensor *function(const char *op, const Tensor *a) {
-    Tensor *r = like(a);
-    r->op = op;
     r->src[0] = a;
     return r;
   }

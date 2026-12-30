@@ -16,6 +16,7 @@
 namespace llvm {
 class LLVMContext;
 class Module;
+class raw_ostream;
 } // namespace llvm
 
 namespace mlir {
@@ -55,11 +56,20 @@ public:
   bool compile(llvm::StringRef input_mlir, const std::string &output_path,
                const mlir::hip::CompilationOptionsT &options,
                std::string &error_message);
+  bool compile(llvm::StringRef input_mlir, const std::string &output_path,
+               const mlir::hip::CompilationOptionsT &options,
+               std::string &error_message, llvm::StringRef boardCacheDirectory);
 
   /// Compile MLIR module to output file.
   bool compileFromModule(mlir::ModuleOp module, const std::string &output_path,
                          const mlir::hip::CompilationOptionsT &options,
                          std::string &error_message);
+
+  /// Compile tensor-level HIP IR and write LLVM bitcode to the supplied stream.
+  bool compileHipModuleToBitcode(mlir::ModuleOp module,
+                                 llvm::raw_ostream &bitcode,
+                                 const mlir::hip::CompilationOptionsT &options,
+                                 std::string &errorMessage);
 
   /// Validate MLIR input without compiling.
   bool validate(llvm::StringRef input_mlir, std::string &error_message);
@@ -67,11 +77,14 @@ public:
 private:
   bool compileImpl(mlir::ModuleOp module, const std::string &output_path,
                    const mlir::hip::CompilationOptionsT &options,
-                   std::string &error_message);
+                   std::string &error_message,
+                   llvm::raw_ostream *hipBitcode = nullptr,
+                   llvm::StringRef boardCacheDirectory = {});
 
   bool runMLIRPasses(mlir::ModuleOp module,
                      const mlir::hip::CompilationOptionsT &options,
-                     std::string &error_message);
+                     std::string &error_message, bool hipInput,
+                     llvm::StringRef boardCacheDirectory);
 
   std::unique_ptr<llvm::Module>
   translateToLLVMIR(mlir::ModuleOp module, llvm::LLVMContext &llvmContext,

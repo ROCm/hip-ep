@@ -66,7 +66,7 @@ compiled into the same kernel for every format and target at once.
 | Operators | Packed matmul (`hip.matmul_packed`): 27 GGUF block formats, F16 or F32 storage | [Operator providers](#operator-providers), then fused epilogues and further operators |
 | Targets | gfx1151 (RDNA 3.5) and gfx1201 (RDNA4), from the RDNA3 and RDNA4 recipe families | More RDNA processors: a target recipe, a toolchain target and optional schedules |
 | Frontends | GGML (`hipep_backend`, the GGML-to-HIP conversion) | ONNX `MatMulNBits` emitting the same operation |
-| Platforms | Linux | [Windows](#windows) |
+| Platforms | Linux and [Windows](#windows) | gfx1201 on Windows; the Loom GPU tests on the Windows CI runners |
 | Schedules | Built-in rules, per-target rules and generated tables in each operator's `Schedules` folder | Per-operator schedule variables when a second operator brings schedules |
 
 ## Rules every change keeps
@@ -187,8 +187,30 @@ the compiler identity. For each operation instance the backend:
    (`Core/HostLaunchLowering`), both referenced by the operation for its
    lowering.
 
-The tools run as subprocesses from the verified package, about a second per
-distinct operation instance on Strix Halo, and the compiled model is cached.
+Core runs tools as subprocesses from the verified package. One pool per
+compilation runs the providers' product preparations and device units.
+Each provider assigns product indices and adds images and grid functions
+in first-use order so the modules are byte-identical at every job count.
+By default the pool uses one job per physical core, falling back to hardware
+threads if the physical count is unavailable. The positive `jobs` pass
+option takes precedence over `HIP_EP_LOOM_COMPILE_JOBS`. Set either to `1`
+for serial compiles. An invalid environment value emits a warning and uses
+the default. The compiled model is cached separately from the recipe
+outputs described below.
+
+Providers describe tool inputs as a recipe invocation with ordered arguments
+and named generated files. The session hashes the invocation, package identity,
+target and child environment to share identical tool work across providers.
+Core stages the inputs, runs the tools and returns named outputs. Providers
+validate those outputs and assemble the runtime image.
+
+Recipe tools receive a fixed C locale, package-local library or DLL search
+paths and a temporary directory inside compiler scratch. On Windows the
+session captures SystemRoot, SystemDrive and WINDIR. The digest includes the
+captured settings and fixed locale. Resolved scratch and package paths are
+excluded because they only locate files whose identity is already captured
+by the invocation and package digest. The recipe tools do not inherit
+ambient tool overrides.
 
 ## Execution
 
@@ -259,7 +281,8 @@ commands and how each shipped table is generated.
   compiler share that check.
 - **Frontends.** The GGML frontend and `hipep_backend` learn which formats the
   backend compiles from the core query and decide with the shared admission
-  check (`PackedMatmulAdmission.h`): default precision and no hint, bounded
+  check (`PackedMatmulAdmission.h`): precisions that allow Q8_1 activations
+  (`MulMatProducts.h`) and no hint, bounded
   rows, columns, outputs and weight bytes so every launch fits HIP's grid
   limits. With Loom off the query is empty and nothing changes. ONNX can emit
   the same operation later; the operation and the execution path are
@@ -287,6 +310,27 @@ commands and how each shipped table is generated.
   compiled-model cache key, and each board gets its own cache directory, so a
   change to any of them recompiles instead of reusing a stale model.
 
+### Recipe output cache
+
+The `compile-cache` option of `loom-compile` takes an existing directory.
+Core stores named, checksummed tool outputs under `loom-cache/v1` there.
+An empty path or `HIP_EP_LOOM_COMPILE_CACHE=0` disables recipe cache reads
+and writes. This setting does not disable the compiled-model cache.
+
+The session uses the same invocation digest to share work within a module
+and across graphs. During planning, the provider validates the device image
+and builds the host grid function privately. If either step fails, the
+session recompiles that invocation and replaces the rejected entry. A fully
+cached compile starts no worker pool.
+
+After all plans materialize successfully, the pass publishes new tool outputs in
+one batch. It skips the batch if the publication locks cannot be acquired
+within their shared timeout. Each file is written with mode 0600 on POSIX and
+inherits the board directory's ACL on Windows. Readers see completed files
+after an atomic rename. The cache keeps up to 512 MiB per board and evicts
+entries oldest publication first. Lock-free hits leave the publication order
+unchanged.
+
 ## Validation and performance
 
 | Gate | What it shows | How |
@@ -297,6 +341,15 @@ commands and how each shipped table is generated.
 | Numerics | results meet the arithmetic contract | `Loom.DeviceNumerics*` against float64 and GGML references, golden decodes, production kernels; byte comparison for bitwise claims |
 | Diff-timing | a performance change is faster | every changed point of a fixed corpus sample, base and change in alternating process order, rocprofv3 kernel times, replays for regressions |
 | Held-out set | the gain holds on shapes the change never saw | real-model shapes outside every corpus, plan and earlier set, chosen before the change is frozen, revealed after the freeze and scored once |
+
+On a gfx1151 or gfx1201, `ctest -R '^(Loom\.|PackedMatmul|HipepBackend)'` in a
+build with Loom, the GGML frontend (`HIPDNN_EP_BUILD_GGML=ON`) and TheRock
+(`build.py --therock_dist`; without it, the Loom device tests and
+`PackedMatmulLaunch` aren't registered) runs the CPU tests and the GPU tests:
+numerics, launches, routing and a GGML graph. On Windows that build also
+copies TheRock's HIP runtime next to the tests.
+`Loom.DeviceNumericsProduction` is allowed up to an hour; `-E Production`
+leaves it out.
 
 Comparisons with llama.cpp's Vulkan backend report decode (M = 1) and prefill
 (M = 128 to 512) separately, use both Vulkan builds (with and without integer
@@ -353,11 +406,11 @@ public:
   virtual ArrayRef<StringRef> getOperationNames() const = 0;
   /// Recipes and a toolchain target exist for this processor.
   virtual llvm::Error checkTarget(const DeviceTarget &target) const = 0;
-  /// Pure: no diagnostics, no IR changes; agrees with compile().
+  /// Pure: no diagnostics or IR changes.
   virtual Probe probe(Operation *op, const CompileSession &session) const = 0;
-  /// Compiles the selected operations: images and grid functions.
-  virtual LogicalResult compile(ArrayRef<Operation *> ops,
-                                CompileSession &session) const = 0;
+  /// Plans without changing IR or emitting diagnostics.
+  virtual llvm::Expected<std::unique_ptr<CompilePlan>>
+  plan(ArrayRef<Operation *> ops, CompileSession &session) const = 0;
   /// Lowers the compiled operations to their launcher calls.
   virtual void populateLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns) const = 0;
@@ -372,8 +425,12 @@ public:
   module's operations by owner. A module without owned operations needs no
   device. Otherwise it resolves the target once, asks each provider's
   `checkTarget`, probes every operation (`Rejected` stops compilation with
-  the provider's reason, `Declined` keeps hip-ep's path) and hands the
-  selected ones to `compile`. `loom-compile-packed-matmul` remains as an
+  the provider's reason, `Declined` keeps hip-ep's path) and plans the
+  selected ones in provider first-use order. The plans expose ordered products
+  and diagnostic anchors. Core runs their preparation and independent device
+  units in the session's pool, reports the first failure in plan order and
+  joins the workers before the providers materialize images and grid functions
+  on the pass thread. `loom-compile-packed-matmul` remains as an
   alias of the pass while scripts move.
 - `include/hip/Loom/Loom.h` keeps four hooks: the compile pass, the lowering
   of every provider, the package identity and packed matmul's accepted
@@ -384,8 +441,8 @@ Packed matmul is the first provider
 checks the pass used to make (dense rows, an entry function, the arithmetic,
 a decoder for the encoding) and the packed compiler's 32-bit K and N limit
 (`checkPackedDimensions`, which the compiler asks too), so a selected
-operation compiles unless a tool fails. Its compile keeps one product per
-encoding, N, K and storage, as before.
+operation compiles unless a tool fails. Its plan keeps one image and grid
+function per distinct recipe invocation.
 
 Two limits to lift before an operator other than packed matmul:
 
@@ -402,14 +459,13 @@ The next steps, each behavior-preserving and checked with the identity gate
 
 1. **Done:** the interface, the registry and the generic pass, with packed
    matmul as the first provider around its compiler.
-2. **A shared recipe compiler.** Split the packed compiler into a recipe
-   compiler in `Core` (verify the package, link, prepare, compile,
-   assemble) and packed matmul's description of its invocation, replacing
-   `compile` with a `describe` that returns a `RecipeInvocation`: the root
-   recipe and flags, schedule libraries, compile-time scalars, the live
-   dimensions (issue scalars) and the buffer bindings with their roles and
-   extents. `hip-loom-prepare` then takes named bindings instead of the
-   fixed projection roles.
+2. **A shared recipe compiler.** Core owns the recipe invocation, the tool
+   runner, the session's scheduler and the compile cache; each operator
+   builds its invocations and assembles its image from the named tool
+   outputs. Remaining: carry the live dimensions (issue scalars) and the
+   buffer bindings with their roles and extents in the invocation, so
+   `hip-loom-prepare` takes named bindings instead of the fixed projection
+   roles.
 3. **The general image and launcher** below, with packed matmul moved onto
    them (the code objects stay identical; the image format and its cache
    identity change).
@@ -459,34 +515,44 @@ calls are the first step.
 
 ### Windows
 
-The backend is Linux-only today; configuration stops with
-`HIP_EP_ENABLE_LOOM requires Linux (ROCr)`. The Loom compiler itself is not the
-obstacle: ROCm/hrx-system builds its core on Windows and qualifies a
-cross-built Windows Loom SDK. The work in hip-ep:
+The backend builds and runs on Windows as well as Linux, from the same recipes
+and schedules. Windows differs in a few places:
 
-| Area | Linux-only today | Windows needs |
-|---|---|---|
-| GPU identity | `Core/DeviceTarget.cpp` and `Runtime/PackedDeviceProfile.h` read the processor and physical compute-unit count from ROCr, which the Windows HIP SDK lacks; HIP's multiprocessor count may report WGPs | a compute-unit source without ROCr, verified on gfx1151 and gfx1201 |
-| Package lookup | the compiler finds `share/hip-ep/loom` with `dladdr` | `GetModuleFileNameW` |
-| Launcher export | `wrap_packed_matmul` is not marked `HIPDNN_EP_RT_EXPORT` | the export macro, and the model linking against the runtime DLL |
-| Toolchain | `build_toolchain.py` builds on Linux only | a Windows Loom SDK at the pinned commit and `hip-loom-prepare` built on Windows |
-| Tests | GPU tests and the sweep load `grid.so` with `dlopen` and use rocprofv3 | Windows test hosts, or Linux-only tests marked so |
-| CI | the Windows workflow builds with Loom off | a Loom-enabled Windows job with a prebuilt toolchain and GPU tests on a Windows runner |
-
-The compute-unit question decides the design; the rest is porting.
+- **Toolchain.** `build_toolchain.py` has a Windows path: MSVC, TheRock's
+  Windows SDK and CMake 4.2 or newer. The
+  [Toolchain README](../../lib/Loom/Toolchain/README.md) gives the command.
+- **Compiler.** It finds its package with `GetModuleFileNameW`, passes UTF-8
+  paths and runs the tools as `.exe` files, which carry a UTF-8 code-page
+  manifest.
+- **Compute units.** The physical compute-unit count comes from HIP's
+  `hipDeviceGetDevResource` instead of ROCr, checked against
+  `multiProcessorCount`, which counts WGPs there by default; the compiler and
+  the launcher share the query (`Runtime/PackedComputeUnits.h`). It needs a HIP
+  runtime with that function, such as TheRock's 7.18, next to the program:
+  Windows loads the display driver's older runtime from System32 before
+  `PATH`, and with it models compile without Loom.
+- **Line endings.** `.gitattributes` keeps Loom's files LF on every checkout,
+  so Windows and Linux checkouts of a commit give the same toolchain and
+  package identities. A Windows checkout made before that rule refreshes its
+  Loom files once, as the Toolchain README describes.
+- **Tests and CI.** The Loom CPU and GPU tests run on Windows and pass on a
+  gfx1151; a gfx1201 hasn't run them on Windows yet. CI builds with Loom on
+  Windows (`build_loom` in `windows-build.yml`) and runs the CPU tests; the
+  GPU tests on the Windows runners are next. The tuning sweep and the Vulkan
+  benchmark use rocprofv3 and run on Linux only.
 
 ## Roadmap
 
 | Step | Delivers | Gate |
 |---|---|---|
 | Done | Packed matmul end to end: operation, admission, compile pass, image, launcher, 27 formats, gfx1151 and gfx1201, generated schedules, per-operator schedule folders | CPU tests, numerics on both GPUs, identity, held-out scores |
+| Done | Windows: toolchain, compiler, compute-unit query, tests and a CI build | the Loom CPU and GPU tests on a Windows gfx1151 |
 | 1 | Operator providers: interface, registry, generic pass; packed matmul as the first provider (in progress) | identity 100%, CPU tests, lit |
 | 2 | Shared recipe compiler in `Core`; named bindings in `hip-loom-prepare` | identity 100% |
 | 3 | General image and launcher; packed matmul migrated | identity of code objects, numerics on both GPUs |
 | 4 | First fusion (packed matmul with a residual or activation epilogue) | numerics, diff-timing, held-out |
 | 5 | Next operators from the prototype, one at a time | each operator's numerics and qualification |
 | 6 | ONNX `MatMulNBits` route | ONNX model tests |
-| 7 | Windows | the compute-unit source, then the table above |
 
 ## Decisions
 
@@ -512,5 +578,7 @@ The compute-unit question decides the design; the rest is porting.
   matmul is benchmarked against llama.cpp's Vulkan backend.
 - [Toolchain README](../../lib/Loom/Toolchain/README.md): building and pinning
   the Loom tools.
+- [ggml-backend.md](ggml-backend.md): building llama.cpp against hip-ep and
+  running models through it.
 - [The Loom skill](../../.cursor/skills/loom-backend/SKILL.md): the working
   checklist for changes, with references for recipes, schedules and validation.

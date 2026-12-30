@@ -17,8 +17,9 @@ a definition the runtime bitcode brings along.
 With --expect-backend=PROCESSORS (builds with a compiler backend that targets
 those processors), a run that lowers nothing is skipped (exit code 77) only
 when the current GPU is not one of them. The current GPU is read from the
-kernel driver (KFD topology), so a supported GPU whose runtime library could
-not be loaded fails instead of reading as skipped.
+kernel driver (KFD topology; on Windows, the display driver's HIP runtime), so
+a supported GPU whose runtime library could not be loaded fails instead of
+reading as skipped.
 Usage: packed_routing.py HIPEP_BACKEND_TEST CLANG [--expect-backend=gfxA,gfxB]
 """
 
@@ -39,12 +40,35 @@ def processor_name(version):
     return f"gfx{major}{minor:x}{stepping:x}"
 
 
+def current_windows_processor():
+    """The processor of HIP device 0 on Windows, read through the display
+    driver's HIP runtime (System32), which is independent of the runtime the
+    tested program loads; None when no GPU is usable."""
+    import ctypes
+
+    try:
+        hip = ctypes.WinDLL("amdhip64_7.dll")
+    except OSError:
+        return None
+    count = ctypes.c_int(0)
+    if hip.hipGetDeviceCount(ctypes.byref(count)) != 0 or count.value <= 0:
+        return None
+    # hipDeviceProp_t (R0600) is 1472 bytes with gcnArchName at byte 1160.
+    properties = ctypes.create_string_buffer(4 * 1472)
+    if hip.hipGetDevicePropertiesR0600(properties, 0) != 0:
+        return None
+    name = properties.raw[1160 : 1160 + 256].split(b"\0", 1)[0].decode()
+    return name.split(":", 1)[0] or None
+
+
 def current_processor():
     """The processor of HIP device 0, or None when no GPU is usable.
 
     GPU nodes are listed in KFD node order, which is the order HIP numbers
     devices; ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES select from it.
     """
+    if os.name == "nt":
+        return current_windows_processor()
     if not os.access("/dev/kfd", os.R_OK | os.W_OK) or not KFD_NODES.is_dir():
         return None
     gpus = []

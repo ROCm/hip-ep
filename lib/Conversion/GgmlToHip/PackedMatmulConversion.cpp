@@ -17,6 +17,60 @@
 
 namespace mlir::hip {
 
+int32_t ggmlPrecision(ggml::ComputePrecision precision) {
+  switch (precision) {
+  case ggml::ComputePrecision::Default:
+    return kGgmlPrecUndefined;
+  case ggml::ComputePrecision::F32:
+    return kGgmlPrecF32;
+  case ggml::ComputePrecision::BF16:
+    return kGgmlPrecBF16;
+  case ggml::ComputePrecision::F16:
+    return kGgmlPrecF16;
+  case ggml::ComputePrecision::Q8:
+    return kGgmlPrecQ8;
+  case ggml::ComputePrecision::Q4:
+    return kGgmlPrecQ4;
+  }
+  return kGgmlPrecUndefined;
+}
+
+int32_t ggmlPrecision(ggml::SourcePrecision precision) {
+  switch (precision) {
+  case ggml::SourcePrecision::Default:
+    return kGgmlPrecUndefined;
+  case ggml::SourcePrecision::F32:
+    return kGgmlPrecF32;
+  case ggml::SourcePrecision::BF16:
+    return kGgmlPrecBF16;
+  case ggml::SourcePrecision::F16:
+    return kGgmlPrecF16;
+  case ggml::SourcePrecision::Q8:
+    return kGgmlPrecQ8;
+  case ggml::SourcePrecision::Q4:
+    return kGgmlPrecQ4;
+  }
+  return kGgmlPrecUndefined;
+}
+
+std::optional<llvm::StringRef> mulMatRefusal(ggml::MulMatOp op,
+                                             MulMatWeight weight) {
+  return mulMatRefusal(weight, ggmlPrecision(op.getPrecision()),
+                       ggmlPrecision(op.getSourcePrecision()), op.getHint());
+}
+
+std::optional<llvm::StringRef> mulMatRefusal(ggml::MulMatIdOp op,
+                                             MulMatWeight weight) {
+  return mulMatRefusal(weight, ggmlPrecision(op.getPrecision()),
+                       ggmlPrecision(op.getSourcePrecision()), /*hint=*/0);
+}
+
+std::optional<MulMatProduct>
+selectMulMatProduct(ggml::MulMatOp op, MulMatWeight weight, bool halfRows) {
+  return selectMulMatProduct(weight, halfRows, ggmlPrecision(op.getPrecision()),
+                             ggmlPrecision(op.getSourcePrecision()));
+}
+
 LogicalResult tryLowerPackedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
                                    Value context,
                                    UnrealizedConversionCastOp source,
@@ -52,8 +106,8 @@ LogicalResult tryLowerPackedMatmul(ggml::MulMatOp op, PatternRewriter &rewriter,
   // (PackedMatmulAdmission.h). Tensor dimensions are GGML's extents reversed.
   PackedMatmulOperands operands;
   operands.encoding = encoding;
-  operands.defaultPrecision =
-      op.getPrecision() == ggml::ComputePrecision::Default;
+  operands.accumulation = ggmlPrecision(op.getPrecision());
+  operands.activationPrecision = ggmlPrecision(op.getSourcePrecision());
   operands.hint = op.getHint();
   llvm::copy(llvm::reverse(weightType.getShape()), operands.weight.begin());
   llvm::copy(llvm::reverse(inputType.getShape()), operands.activations.begin());

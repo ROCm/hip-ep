@@ -3,12 +3,11 @@
 # Licensed under the MIT License.
 #
 
-"""Execute an unranked onnx.Slice with bounds only known at run time.
+"""Execute ranked and unranked onnx.Slice cases with dynamic extents.
 
-The lit tests check the lowered IR. This run checks that a Slice the importer
-left unranked gets the sliced extent rather than the input extent. A
-destination sized from the input would add a zero-filled tail, which changes
-the mean over the sliced rows.
+The lit tests check the lowered IR. These runs check that consumers observe the
+logical Slice extent, not the backing capacity, for both runtime bounds and a
+ranked result that is empty at runtime.
 """
 
 from __future__ import annotations
@@ -133,7 +132,72 @@ def _loop_prefix_model(trip: int, *, offset: int = 1):
     return _loop_model(nodes, initializers, [4], trip=trip)
 
 
+def _ranked_dynamic_empty_slice_shape_model():
+    """Shape of a ranked Slice whose dynamic input extent makes it empty."""
+    initializers = [
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "starts"),
+        numpy_helper.from_array(
+            np.array([np.iinfo(np.int64).max], dtype=np.int64), "ends"
+        ),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), "axes"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), "steps"),
+    ]
+    nodes = [
+        helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["sliced"]),
+        helper.make_node("Shape", ["sliced"], ["sliced_shape"]),
+    ]
+    return make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", _F32, [1, 1, None, 512])],
+        [helper.make_tensor_value_info("sliced_shape", _I64, [4])],
+        initializers=initializers,
+    )
+
+
+def _dynamic_k1_slice_model(shape, dtype, index_dtype):
+    x = helper.make_tensor_value_info("x", dtype, shape)
+    starts = helper.make_tensor_value_info("starts", index_dtype, [1])
+    ends = helper.make_tensor_value_info("ends", index_dtype, [1])
+    axes = helper.make_tensor_value_info("axes", index_dtype, [1])
+    steps = helper.make_tensor_value_info("steps", index_dtype, [1])
+    output = helper.make_tensor_value_info("y", dtype, [None] * len(shape))
+    node = helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["y"])
+    return make_model_from_nodes([node], [x, starts, ends, axes, steps], [output])
+
+
 class TestSliceRuntimeBounds:
+    def test_rank3_fp16_dynamic_single_index(self, model_runner):
+        model = _dynamic_k1_slice_model([2, 3, 4], TensorProto.FLOAT16, _I32)
+        x = np.arange(24, dtype=np.float16).reshape(2, 3, 4)
+        starts = np.array([-3], dtype=np.int32)
+        ends = np.array([5], dtype=np.int32)
+        axes = np.array([1], dtype=np.int32)
+        steps = np.array([2], dtype=np.int32)
+        actual, expected = model_runner.run_sample(
+            model, [x, starts, ends, axes, steps]
+        )
+        compare_outputs(actual, expected, atol=0)
+
+    def test_rank2_int64_dynamic_single_index(self, model_runner):
+        model = _dynamic_k1_slice_model([3, 4], TensorProto.INT64, _I64)
+        x = np.arange(12, dtype=np.int64).reshape(3, 4)
+        starts = np.array([-2], dtype=np.int64)
+        ends = np.array([np.iinfo(np.int64).max], dtype=np.int64)
+        axes = np.array([-1], dtype=np.int64)
+        steps = np.array([2], dtype=np.int64)
+        actual, expected = model_runner.run_sample(
+            model, [x, starts, ends, axes, steps]
+        )
+        compare_outputs(actual, expected, atol=0)
+
+    def test_ranked_dynamic_empty_slice_shape(self, model_runner):
+        model = _ranked_dynamic_empty_slice_shape_model()
+        x = np.ones((1, 1, 1, 512), dtype=np.float32)
+        actual, expected = model_runner.run_sample(model, [x])
+        expected_shape = np.array([1, 1, 0, 512], dtype=np.int64)
+        np.testing.assert_array_equal(expected[0], expected_shape)
+        np.testing.assert_array_equal(actual[0], expected_shape)
+
     def test_loop_body_prefix(self, model_runner):
         model = _loop_prefix_model(3)
         x = np.arange(1, 33, dtype=np.float32).reshape(8, 4)

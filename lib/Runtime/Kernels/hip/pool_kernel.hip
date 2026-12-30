@@ -882,3 +882,173 @@ extern "C" int hip_pool_qdq(void* stream, const void* input, void* output,
             hip_dtype);
   return rc;
 }
+
+// =============================================================================
+// Channels-last tiling pool: KxK stride-K windows over [N, H, W, C]
+// =============================================================================
+//
+// The window's K * K elements of a channel are C apart, so the V = 16 /
+// sizeof(T) channels of a group are one 16-byte load per window position and
+// the group's results one 16-byte store: no de-interleave inside a row. The
+// reduction is that of pool_tile_vec_kernel, in the same order (rows, then
+// columns), so the values equal the channels-first kernel's.
+
+namespace {
+
+struct TileNhwcShape {
+  int H, W, C, OH, OW;
+  int cgroups; // channel groups (vector kernel) or channels (scalar kernel)
+  int groups;  // N * OH * OW * cgroups
+};
+
+// One thread per output pixel and group of V channels. The host checks that C
+// is a multiple of V and that both buffers are 16-byte aligned.
+template <typename T, int K, typename IO>
+__global__ void __launch_bounds__(kSmallBlock)
+pool_tile_nhwc_vec_kernel(const T* __restrict__ input, T* __restrict__ output,
+                          int mode, TileNhwcShape s, typename IO::Params io) {
+  constexpr int V = 16 / sizeof(T);
+  const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (g >= s.groups) return;
+  const int cg = g % s.cgroups;
+  int t = g / s.cgroups;
+  const int ow = t % s.OW;
+  t /= s.OW;
+  const int oh = t % s.OH;
+  const int n = t / s.OH;
+  const T* p = input +
+               ((static_cast<size_t>(n) * s.H + K * oh) * s.W + K * ow) * s.C +
+               cg * V;
+  alignas(16) T a[K * K][V];
+#pragma unroll
+  for (int r = 0; r < K; ++r)
+#pragma unroll
+    for (int c = 0; c < K; ++c)
+      *reinterpret_cast<uint4*>(a[r * K + c]) = *reinterpret_cast<const uint4*>(
+          p + (static_cast<size_t>(r) * s.W + c) * s.C);
+  alignas(16) T res[V];
+#pragma unroll
+  for (int v = 0; v < V; ++v) {
+    // As pool_tile_vec_kernel: max starts from -FLT_MAX.
+    float best = -FLT_MAX, sum = 0.0f;
+#pragma unroll
+    for (int e = 0; e < K * K; ++e) {
+      const float x = IO::load(a[e][v], io);
+      best = fmaxf(best, x);
+      sum += x;
+    }
+    res[v] = IO::store(mode == kPoolMax ? best : sum * (1.0f / (K * K)), io);
+  }
+  *reinterpret_cast<uint4*>(
+      output + ((static_cast<size_t>(n) * s.OH + oh) * s.OW + ow) * s.C +
+      cg * V) = *reinterpret_cast<const uint4*>(res);
+}
+
+// One thread per output element: any C and any alignment.
+template <typename T, int K, typename IO>
+__global__ void __launch_bounds__(kSmallBlock)
+pool_tile_nhwc_kernel(const T* __restrict__ input, T* __restrict__ output,
+                      int mode, TileNhwcShape s, typename IO::Params io) {
+  const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (g >= s.groups) return;
+  const int ch = g % s.cgroups;
+  int t = g / s.cgroups;
+  const int ow = t % s.OW;
+  t /= s.OW;
+  const int oh = t % s.OH;
+  const int n = t / s.OH;
+  const T* p = input +
+               ((static_cast<size_t>(n) * s.H + K * oh) * s.W + K * ow) * s.C +
+               ch;
+  float best = -FLT_MAX, sum = 0.0f;
+#pragma unroll
+  for (int r = 0; r < K; ++r)
+#pragma unroll
+    for (int c = 0; c < K; ++c) {
+      const float x = IO::load(p[(static_cast<size_t>(r) * s.W + c) * s.C], io);
+      best = fmaxf(best, x);
+      sum += x;
+    }
+  output[((static_cast<size_t>(n) * s.OH + oh) * s.OW + ow) * s.C + ch] =
+      IO::store(mode == kPoolMax ? best : sum * (1.0f / (K * K)), io);
+}
+
+template <typename T, int K>
+static int launchTileNhwc(hipStream_t stream, const void* input, void* output,
+                          int mode, int64_t N, int64_t H, int64_t W,
+                          int64_t C) {
+  using IO = PoolIo<T>;
+  constexpr int V = 16 / sizeof(T);
+  const int64_t OH = H / K, OW = W / K;
+  const bool vec = C % V == 0 && reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
+                   reinterpret_cast<uintptr_t>(output) % 16 == 0;
+  const int64_t cgroups = vec ? C / V : C;
+  const int64_t groups = N * OH * OW * cgroups;
+  if (groups <= 0) return 0;
+  if (N * H * W * C > INT32_MAX || groups > INT32_MAX) return -1;
+  TileNhwcShape s{};
+  s.H = static_cast<int>(H);
+  s.W = static_cast<int>(W);
+  s.C = static_cast<int>(C);
+  s.OH = static_cast<int>(OH);
+  s.OW = static_cast<int>(OW);
+  s.cgroups = static_cast<int>(cgroups);
+  s.groups = static_cast<int>(groups);
+  const dim3 grid(static_cast<unsigned>((groups + kSmallBlock - 1) / kSmallBlock));
+  (void)hipGetLastError();
+  if (vec)
+    hipLaunchKernelGGL((pool_tile_nhwc_vec_kernel<T, K, IO>), grid,
+                       dim3(kSmallBlock), 0, stream,
+                       static_cast<const T*>(input), static_cast<T*>(output),
+                       mode, s, PoolIoParams<T>{});
+  else
+    hipLaunchKernelGGL((pool_tile_nhwc_kernel<T, K, IO>), grid,
+                       dim3(kSmallBlock), 0, stream,
+                       static_cast<const T*>(input), static_cast<T*>(output),
+                       mode, s, PoolIoParams<T>{});
+  return static_cast<int>(hipGetLastError());
+}
+
+template <typename T>
+static int launchTileNhwcK(hipStream_t stream, const void* input, void* output,
+                           int mode, int64_t N, int64_t H, int64_t W, int64_t C,
+                           int64_t K) {
+  if (K == 2) return launchTileNhwc<T, 2>(stream, input, output, mode, N, H, W, C);
+  return launchTileNhwc<T, 4>(stream, input, output, mode, N, H, W, C);
+}
+
+} // namespace
+
+extern "C" int hip_pool_tile_nhwc(void* stream, const void* input, void* output,
+                                  int hip_dtype, int mode, int64_t N, int64_t H,
+                                  int64_t W, int64_t C, int64_t K) {
+  if ((mode != kPoolAverage && mode != kPoolMax) || (K != 2 && K != 4) ||
+      N <= 0 || C <= 0 || H <= 0 || W <= 0 || H % K != 0 || W % K != 0) {
+    fprintf(stderr,
+            "[custom_kernels] hip_pool_tile_nhwc: unsupported mode=%d, K=%lld "
+            "or extents\n",
+            mode, (long long)K);
+    return -1;
+  }
+  hipStream_t hip_stream = static_cast<hipStream_t>(stream);
+  int rc;
+  switch (hip_dtype) {
+    case HIP_DTYPE_FLOAT32:
+      rc = launchTileNhwcK<float>(hip_stream, input, output, mode, N, H, W, C, K);
+      break;
+    case HIP_DTYPE_FLOAT16:
+      rc = launchTileNhwcK<__half>(hip_stream, input, output, mode, N, H, W, C, K);
+      break;
+    case HIP_DTYPE_BFLOAT16:
+      rc = launchTileNhwcK<hip_bfloat16>(hip_stream, input, output, mode, N, H, W,
+                                         C, K);
+      break;
+    default:
+      fprintf(stderr, "[custom_kernels] hip_pool_tile_nhwc: unsupported dtype=%d\n",
+              hip_dtype);
+      return -1;
+  }
+  if (rc != 0)
+    fprintf(stderr, "[custom_kernels] hip_pool_tile_nhwc: launch failed (%d)\n", rc);
+  return rc;
+}

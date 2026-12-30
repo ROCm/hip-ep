@@ -54,11 +54,11 @@ func.func @geglu(%gate: tensor<1x1x4x8xf32>, %up: tensor<1x1x4x8xf32>)
 }
 
 
-// F32 rows rounded to the F16 cache's type, then written into it.
+// F32 rows written into the F16 cache, rounded to its type as they are.
 // SET-ROWS-LABEL: func.func @set_rows(
-// SET-ROWS: hip.cast
-// SET-ROWS-SAME: to = 10
-// SET-ROWS: hip.scatter_nd
+// SET-ROWS-NOT: hip.cast
+// SET-ROWS: hip.set_rows
+// SET-ROWS-SAME: tensor<2x8xf32>, tensor<2xi64>, tensor<16x8xf16>
 // SET-ROWS-NOT: ggml.
 
 //--- set-rows.mlir

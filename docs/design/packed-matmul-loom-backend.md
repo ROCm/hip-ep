@@ -151,31 +151,33 @@ touches only its own layer:
 
 The recipes of Formats, Targets and Ops/MatmulPacked install into one package
 tree. Everything here builds only with `HIP_EP_ENABLE_LOOM`, which requires
-Linux and the real runtime (`BUILD_MOCK_RUNTIME=OFF`): `Pipelines.cpp`
-adds the compile pass and the lowering (`convert-hip-to-llvm` applies the
-lowerings of the backends a build includes), and
+Linux or Windows and the real runtime (`BUILD_MOCK_RUNTIME=OFF`):
+`Pipelines.cpp` adds the compile pass and the lowering (`convert-hip-to-llvm`
+applies the lowerings of the backends a build includes), and
 `lib/Loom/RuntimeComponents.cmake` adds the launcher to the model runtime
-bitcode and ROCr to the model link. Turning Loom off removes all of it;
-nothing then emits `hip.matmul_packed`.
+bitcode and, on Linux, ROCr to the model link. Turning Loom off removes all
+of it; nothing then emits `hip.matmul_packed`.
 
 The GGML frontend and the GGML backend (`hipep_backend`, llama.cpp's
 ggml-hip) learn which encodings can be lowered from the core query (empty when
-Loom is off, or when the current GPU has no Loom recipes or toolchain
-target), and both decide with the same admission check, so a node the backend
-admits always lowers. The check takes MUL_MAT's default precision and zero
-hint only, at most 2^22 output columns, 2^20 rows and 2^35 outputs (rows
-times columns), within which every Loom launch fits HIP's grid limits, and
-weights of at most 2^31 − 1 bytes (launches pass the weight size as a 32-bit
-argument). The backend checks each graph's actual row count, including for
-the K-quants a compiler backend lowers, so code compiled for a dynamic row
-count never runs outside the bounds. They contain no Loom code.
+Loom is off, when the current GPU has no Loom recipes or toolchain target, or
+when its compute-unit count can't be read, as with the Windows display
+driver's HIP runtime), and both decide with the same admission check, so a
+node the backend admits always lowers. The check takes MUL_MAT's default
+precision and zero hint only, at most 2^22 output columns, 2^20 rows and
+2^35 outputs (rows times columns), within which every Loom launch fits HIP's
+grid limits, and weights of at most 2^31 − 1 bytes (launches pass the weight
+size as a 32-bit argument). The backend checks each graph's actual row count,
+including for the K-quants a compiler backend lowers, so code compiled for a
+dynamic row count never runs outside the bounds. They contain no Loom code.
 
-Builds without `HIP_EP_ENABLE_LOOM` register no Loom tests. Linux CI builds
-a tree with it, the pinned toolchain and the GGML frontend in its own job,
-`build-linux-loom`, beside the default build. That job runs on every push to
-main or a release branch, and on a pull request or merge group that changes a
-Loom input listed in `.github/workflows/build-required.yml`. Its GPU tests
-skip there and run on gfx1151 and gfx1201 machines.
+Builds without `HIP_EP_ENABLE_LOOM` register no Loom tests. CI builds a tree
+with it, the pinned toolchain and the GGML frontend in its own job beside the
+default build: `build-linux-loom` on Linux and `build_loom` on Windows. Those
+jobs run on every push to main or a release branch, and on a pull request or
+merge group that changes a Loom input listed in
+`.github/workflows/build-required.yml`. Their GPU tests skip there; they run
+on gfx1151 and gfx1201 machines on Linux, and on a gfx1151 on Windows.
 
 ### Decoder capabilities
 
@@ -221,5 +223,3 @@ FP16 and FP32 output use separate kernel families today.
   and launcher are designed so they can follow without changing this series.
   [loom-backend.md](loom-backend.md#scaling-the-backend) describes the
   operator providers, the general image and the order of the work.
-- Windows: Loom-compiled images are Linux-only at first; the remaining work is
-  listed in [loom-backend.md](loom-backend.md#windows).

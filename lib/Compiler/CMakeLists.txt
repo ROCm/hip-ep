@@ -36,6 +36,7 @@ if(ENABLE_ROCMLIRTRITON)
     RocMlir/RocMlirKernelCompiler.cpp
     RocMlir/RocMlirAutotune.cpp
     RocMlir/TosaAttentionToRock.cpp
+    ${CMAKE_SOURCE_DIR}/tools/problem-cache/gunzip.cpp
     ${CMAKE_SOURCE_DIR}/tools/problem-cache/nearest_conv_tune.cpp
   )
   target_include_directories(LibHipCompiler PRIVATE
@@ -161,7 +162,9 @@ if(ENABLE_ROCMLIRTRITON)
       # skips these, and the external problem cache too. That cache (the
       # generated per-arch JSON) is loaded separately, after these and before
       # the search. An empty
-      # lut directory still builds: the registry count is 0.
+      # lut directory still builds: the registry count is 0. The tables are
+      # embedded gzipped, and the file name is the arch: a process unpacks only
+      # the table of its own device.
       file(GLOB _rocmlir_problem_cache_fbs CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/tools/problem-cache/lut/*.fb")
       list(SORT _rocmlir_problem_cache_fbs)
@@ -170,11 +173,16 @@ if(ENABLE_ROCMLIRTRITON)
       set(_problem_cache_arrays "")
       set(_problem_cache_ptrs "")
       set(_problem_cache_sizes "")
+      set(_problem_cache_archs "")
       set(_problem_cache_count 0)
       foreach(_fb IN LISTS _rocmlir_problem_cache_fbs)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
         get_filename_component(_stem ${_fb} NAME_WE)
-        file(READ ${_fb} _hex HEX)
+        set(_fb_gz ${CMAKE_CURRENT_BINARY_DIR}/rocmlir_problem_cache/${_stem}.fb.gz)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/rocmlir_problem_cache)
+        file(ARCHIVE_CREATE OUTPUT ${_fb_gz} PATHS ${_fb}
+          FORMAT raw COMPRESSION GZip COMPRESSION_LEVEL 9)
+        file(READ ${_fb_gz} _hex HEX)
         string(LENGTH "${_hex}" _len)
         math(EXPR _n "${_len} / 2")
         string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _body "${_hex}")
@@ -188,6 +196,7 @@ if(ENABLE_ROCMLIRTRITON)
           "static const unsigned char _blob_${_stem}[] = {\n${_body}\n};\n")
         string(APPEND _problem_cache_ptrs "  _blob_${_stem},\n")
         string(APPEND _problem_cache_sizes "  ${_n},\n")
+        string(APPEND _problem_cache_archs "  \"${_stem}\",\n")
         math(EXPR _problem_cache_count "${_problem_cache_count} + 1")
       endforeach()
       if(_problem_cache_count EQUAL 0)
@@ -196,6 +205,7 @@ if(ENABLE_ROCMLIRTRITON)
 "#include <cstddef>\n"
 "extern \"C\" const unsigned char* const kRocmlirProblemCacheBlobs[1] = {nullptr};\n"
 "extern \"C\" const size_t kRocmlirProblemCacheBlobSizes[1] = {0};\n"
+"extern \"C\" const char* const kRocmlirProblemCacheBlobArchs[1] = {nullptr};\n"
 "extern \"C\" const size_t kRocmlirProblemCacheBlobCount = 0;\n")
       else()
         file(WRITE ${_problem_cache_gen}
@@ -204,6 +214,7 @@ if(ENABLE_ROCMLIRTRITON)
 "${_problem_cache_arrays}"
 "extern \"C\" const unsigned char* const kRocmlirProblemCacheBlobs[] = {\n${_problem_cache_ptrs}};\n"
 "extern \"C\" const size_t kRocmlirProblemCacheBlobSizes[] = {\n${_problem_cache_sizes}};\n"
+"extern \"C\" const char* const kRocmlirProblemCacheBlobArchs[] = {\n${_problem_cache_archs}};\n"
 "extern \"C\" const size_t kRocmlirProblemCacheBlobCount = ${_problem_cache_count};\n")
       endif()
       target_sources(LibHipCompiler PRIVATE ${_problem_cache_gen})
@@ -231,6 +242,7 @@ target_link_libraries(LibHipCompiler PUBLIC
   HipConversion
   HipDialectIR
   HipDialectTransforms
+  HipRocMlirTransforms
   HipTargetLLVM
   MLIRIR
   MLIRPass

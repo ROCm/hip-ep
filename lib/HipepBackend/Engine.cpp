@@ -9,6 +9,8 @@
 
 #include "Engine.h"
 
+#include "BlasWarmup.h"
+
 #include "Graph.h"
 #include "Ops.h"
 
@@ -31,6 +33,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,6 +41,9 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -73,6 +79,12 @@ std::string environment(const char *name, const std::string &fallback) {
 bool logging() {
   static const bool log = environment("HIPEP_BACKEND_LOG", "0") != "0";
   return log;
+}
+
+/// Whether each compile also keeps what only a person reads (SplitCompiler.h).
+bool dumping() {
+  static const bool dump = environment("HIPEP_BACKEND_DUMP", "0") != "0";
+  return dump;
 }
 
 /// This library's file.
@@ -145,7 +157,8 @@ std::string deviceIdentity(int device, const std::string &packed) {
 /// Which compiler a cached result or refusal is of: a library built since is
 /// asked again. The compiler backends' identity and the device's
 /// (deviceIdentity) are part of it, so a cached result never outlives either
-/// or moves to another board.
+/// or moves to another board. Each identity has a directory of its own
+/// (pruneBuilds).
 std::string compilerIdentity(const std::string &device) {
   std::error_code ec;
   const fs::path path(libraryPath());
@@ -156,19 +169,38 @@ std::string compilerIdentity(const std::string &device) {
          ":" + device;
 }
 
-/// The document at `path`; null when there is none or it is no JSON.
-llvm::json::Value readJson(const fs::path &path) {
-  std::ifstream in(path);
-  if (!in)
-    return nullptr;
-  std::string text((std::istreambuf_iterator<char>(in)),
-                   std::istreambuf_iterator<char>());
-  llvm::Expected<llvm::json::Value> document = llvm::json::parse(text);
-  if (!document) {
-    llvm::consumeError(document.takeError());
-    return nullptr;
+/// The builds of the library whose code a board's directory keeps: this one
+/// and the ones used last before it (another llama.cpp build of the machine
+/// may still run).
+constexpr size_t kKeptBuilds = 3;
+
+/// Marks `current`, this library's directory in `board`, used now, and
+/// removes from `board` what no kept build uses: the directories of the
+/// builds used longest ago, and entries of a library that kept its code
+/// beside them rather than in a build's directory. Code of a removed build
+/// still running keeps its mapped files; should that build run again, it
+/// compiles again.
+void pruneBuilds(const fs::path &board, const fs::path &current) {
+  std::error_code ec;
+  fs::last_write_time(current, fs::file_time_type::clock::now(), ec);
+  std::vector<std::pair<fs::file_time_type, fs::path>> builds;
+  std::vector<fs::path> stale;
+  for (const fs::directory_entry &e : fs::directory_iterator(board, ec)) {
+    if (e.path() == current)
+      continue;
+    std::error_code timeError;
+    const fs::file_time_type used = fs::last_write_time(e.path(), timeError);
+    if (e.path().filename().string().rfind("build-", 0) == 0 && !timeError)
+      builds.emplace_back(used, e.path());
+    else
+      stale.push_back(e.path());
   }
-  return std::move(*document);
+  std::sort(builds.begin(), builds.end(),
+            [](const auto &a, const auto &b) { return a.first > b.first; });
+  for (size_t i = kKeptBuilds - 1; i < builds.size(); ++i)
+    stale.push_back(builds[i].second);
+  for (const fs::path &path : stale)
+    fs::remove_all(path, ec);
 }
 
 /// A suffix no other file or directory in flight has, in this process or
@@ -184,11 +216,13 @@ std::string printJson(const llvm::json::Value &document) {
   return llvm::formatv("{0}", document).str();
 }
 
-void writeJson(const fs::path &path, const llvm::json::Value &document) {
+/// `text` at `path`, written aside and renamed over it: a reader sees the
+/// old file or the new one.
+void writeText(const fs::path &path, const std::string &text) {
   const fs::path temporary = path.string() + ".tmp." + uniqueSuffix();
   {
     std::ofstream out(temporary);
-    out << printJson(document) << "\n";
+    out << text;
   }
   std::error_code ignored;
   fs::rename(temporary, path, ignored);
@@ -223,6 +257,24 @@ struct Compiled {
   int (*cleanup)(void *) = nullptr;
   void (*beginCompute)(void *) = nullptr;
   void (*setOutputAllocator)(void *, const output_allocator_t *) = nullptr;
+  /// Optional runtime hooks of asynchronous runs: completion left to the
+  /// caller, and the code's stream.
+  int (*deferCompletion)(void *) = nullptr;
+  int (*finishCompletion)(void *) = nullptr;
+  void *(*getStream)(void *) = nullptr;
+  /// Asynchronous runs (on a caller's stream): the code's stream waits for
+  /// `before`, recorded on the caller's, and the caller's for `after`.
+  mutable hipEvent_t before = nullptr;
+  mutable hipEvent_t after = nullptr;
+  mutable const hipep_backend_code *inFlight = nullptr;
+  void finishRun() const {
+    if (!inFlight)
+      return;
+    int status = finishCompletion(state);
+    if (status && !inFlight->asyncError)
+      inFlight->asyncError = status;
+    inFlight = nullptr;
+  }
   /// The inputs' shapes (-1 where the code is symbolic) and element sizes,
   /// from the artifact's metadata.
   std::vector<std::vector<int64_t>> inputShapes;
@@ -238,6 +290,9 @@ struct Compiled {
   std::vector<int> donatedFrom;
   /// Which descriptions it runs.
   std::shared_ptr<const capture::SplitShapes> shapes;
+  /// The symbols it was compiled with (SymbolSpec JSON on one line), "" for
+  /// none.
+  std::string symbols;
   /// One run at a time: an artifact's state is its own.
   mutable std::mutex runMutex;
   /// Where an output is written first when ggml put it over one of the
@@ -250,11 +305,31 @@ struct Compiled {
   mutable std::vector<Staging> staging;
   /// Zeros: the rows of a padded input (Graph::padded).
   mutable Staging zeros;
+  /// What the last run handed the code (Engine::planRun), and the tensors'
+  /// memory it was worked out for.
+  struct RunPlan {
+    bool valid = false;
+    const hipep_backend_code *handle = nullptr;
+    std::vector<void *> data;
+    std::vector<std::vector<int64_t>> shapes;
+    std::vector<tensor_t> inputs;
+    std::vector<size_t> bytes;
+    std::vector<void *> targets;
+    std::vector<size_t> staged;
+  };
+  mutable RunPlan plan;
 
   Compiled() = default;
   Compiled(const Compiled &) = delete;
   Compiled &operator=(const Compiled &) = delete;
   ~Compiled() {
+    // Runs the caller did not wait for finish before their state goes.
+    if (inFlight && state && getStream)
+      (void)hipStreamSynchronize(static_cast<hipStream_t>(getStream(state)));
+    if (before)
+      (void)hipEventDestroy(before);
+    if (after)
+      (void)hipEventDestroy(after);
     if (state && cleanup)
       cleanup(state);
     for (Staging &buffer : staging)
@@ -421,22 +496,28 @@ Engine::Engine(int device, const char *cacheDir) : device_(device) {
   }
   packedEncodings_.insert(encodings.begin(), encodings.end());
   // Engines on different boards share a cache root but never a directory:
-  // each board's compiled code goes under a hash of what it compiles for.
-  // Rebuilding the library keeps the directory; the compiler identity in
-  // each result's stamp invalidates what an older library compiled.
+  // each board's compiled code goes under a hash of what it compiles for,
+  // and in it, each build of the library's under a hash of the compiler's
+  // identity - what an older library compiled is never looked at.
   const std::string boardIdentity =
       deviceIdentity(device_, llvm::join(encodings, ","));
-  compilerIdentity_ = compilerIdentity(boardIdentity);
-  const std::string boardDirectory =
-      "device-" + llvm::utohexstr(llvm::xxh3_64bits(boardIdentity),
-                                  /*LowerCase=*/true, /*Width=*/16);
-  cacheDir_ = (fs::path(cacheDir_) / boardDirectory).string();
+  const auto hashed = [](const std::string &identity) {
+    return llvm::utohexstr(llvm::xxh3_64bits(identity), /*LowerCase=*/true,
+                           /*Width=*/16);
+  };
+  const fs::path board =
+      fs::path(cacheDir_) / ("device-" + hashed(boardIdentity));
+  const fs::path build =
+      board / ("build-" + hashed(compilerIdentity(boardIdentity)));
+  cacheDir_ = build.string();
   std::error_code ec;
-  fs::create_directories(cacheDir_, ec);
+  fs::create_directories(build, ec);
+  pruneBuilds(board, build);
 }
 
 Engine::~Engine() {
   stop();
+  waitForWarmups();
   if (logging() || compiles_ > 0)
     std::fprintf(
         stderr,
@@ -472,8 +553,7 @@ Engine::signatureEntryOf(const std::string &signature) {
   std::shared_ptr<Compiled> code;
   if (fs::exists(directory / "model.bc")) {
     code = load(directory.string(), error);
-    // Compiled by another build (its kernel library is not this one's):
-    // compiled again.
+    // Damaged (a compile cut short): compiled again.
     if (!code) {
       if (logging())
         std::fprintf(stderr,
@@ -487,15 +567,9 @@ Engine::signatureEntryOf(const std::string &signature) {
   if (code) {
     entry->code = code;
     entry->state = SignatureEntry::State::Ready;
-  } else if (std::ifstream failed(fs::path(cacheDir_) /
-                                  (signature + ".failed"));
-             failed) {
-    std::string compiler;
-    std::getline(failed, compiler);
-    if (compiler == compilerIdentity_) {
-      entry->state = SignatureEntry::State::Failed;
-      entry->error = "refused in an earlier run";
-    }
+  } else if (fs::exists(fs::path(cacheDir_) / (signature + ".failed"))) {
+    entry->state = SignatureEntry::State::Failed;
+    entry->error = "refused in an earlier run";
   }
   return entry;
 }
@@ -528,18 +602,7 @@ Engine::dynamicCodeOf(const std::string &name) {
   }
   std::vector<DynamicCode::Variant> variants;
   for (auto it = generations.rbegin(); it != generations.rend(); ++it) {
-    const llvm::json::Value symbols = readJson(it->second / "symbols.json");
-    const std::string symbolsKey =
-        symbols.getAsObject() != nullptr ? printJson(symbols) : "";
     std::error_code ignored;
-    if (std::any_of(variants.begin(), variants.end(),
-                    [&](const DynamicCode::Variant &v) {
-                      return v.symbols == symbolsKey;
-                    })) {
-      // Covered by a later generation of these symbols.
-      fs::remove_all(it->second, ignored);
-      continue;
-    }
     std::string error;
     std::shared_ptr<Compiled> code = load(it->second.string(), error);
     if (!code) {
@@ -551,7 +614,17 @@ Engine::dynamicCodeOf(const std::string &name) {
       fs::remove_all(it->second, ignored);
       continue;
     }
-    variants.push_back({code, symbolsKey, it->second.filename().string()});
+    if (std::any_of(variants.begin(), variants.end(),
+                    [&](const DynamicCode::Variant &v) {
+                      return v.symbols == code->symbols;
+                    })) {
+      // Covered by a later generation of these symbols (one a process could
+      // not remove when it replaced it): unloaded before its files go.
+      code = nullptr;
+      fs::remove_all(it->second, ignored);
+      continue;
+    }
+    variants.push_back({code, code->symbols, it->second.filename().string()});
   }
   // The static-shape codes splits of it were compiled to, at sizes no code
   // of its fitted (an encoder's other image sizes): the latest few loaded
@@ -570,25 +643,21 @@ Engine::dynamicCodeOf(const std::string &name) {
         ++loaded;
     }
   }
-  const llvm::json::Value refused =
-      readJson(cache / ("d" + name + ".refused.json"));
+  // The symbols the compiler refused: one line each.
+  std::set<std::string> refused;
+  if (std::ifstream list(cache / ("d" + name + ".refused")); list)
+    for (std::string line; std::getline(list, line);)
+      if (!line.empty())
+        refused.insert(line);
   std::string failure;
-  if (std::ifstream failed(cache / ("d" + name + ".failed")); failed) {
-    std::string compiler;
-    std::getline(failed, compiler);
-    if (compiler == compilerIdentity_)
-      std::getline(failed, failure);
-  }
+  if (std::ifstream failed(cache / ("d" + name + ".failed")); failed)
+    if (!std::getline(failed, failure) || failure.empty())
+      failure = "refused in an earlier run";
   std::lock_guard<std::mutex> lock(mutex_);
   dynamic->failure = failure;
   dynamic->variants = std::move(variants);
   dynamic->generation = generations.empty() ? 0L : generations.rbegin()->first;
-  if (const llvm::json::Object *o = refused.getAsObject();
-      o != nullptr && o->getString("compiler") == compilerIdentity_)
-    if (const llvm::json::Array *list = o->getArray("refused"))
-      for (const llvm::json::Value &r : *list)
-        if (std::optional<llvm::StringRef> symbols = r.getAsString())
-          dynamic->refused.insert(symbols->str());
+  dynamic->refused.insert(refused.begin(), refused.end());
   return dynamic;
 }
 
@@ -621,6 +690,8 @@ hipep_backend_code *Engine::readyLocked(SignatureEntry &entry,
                      std::move(handle));
     handle = std::move(newHandle);
   }
+  if (!warmUpStarted_)
+    unrun_.push_back(handle.get());
   return handle.get();
 }
 
@@ -662,6 +733,8 @@ hipep_backend_code *Engine::find(const hipep_backend_split_desc &desc,
     return nullptr;
   }
   const std::string signature = capture::signature(graph->description);
+  // Before the split first runs, its code found ready (loaded) or not.
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic =
       dynamicCodeOf(capture::dynamicSignature(graph->description));
@@ -689,6 +762,7 @@ hipep_backend_code *Engine::compile(const hipep_backend_split_desc &desc,
   const std::string signature = capture::signature(graph->description);
   const std::string dynamicSignature =
       capture::dynamicSignature(graph->description);
+  warmEncoderProducts(device_, graph->description);
   std::shared_ptr<SignatureEntry> entry = signatureEntryOf(signature);
   std::shared_ptr<DynamicCode> dynamic = dynamicCodeOf(dynamicSignature);
   {
@@ -896,7 +970,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
   if (job.dynamic) {
     const std::string name = job.key.substr(1);
     std::shared_ptr<DynamicCode> dynamic = dynamicCodeOf(name);
-    llvm::json::Array refusedSymbols;
+    std::string refusedSymbols;
     std::string replaced;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -928,12 +1002,10 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
       std::lock_guard<std::mutex> lock(mutex_);
       (refused ? dynamic->refused : dynamic->failed).insert(job.symbols);
       for (const std::string &r : dynamic->refused)
-        refusedSymbols.push_back(r);
+        refusedSymbols += r + "\n";
     }
     if (refused)
-      writeJson(cache / (job.key + ".refused.json"),
-                llvm::json::Object{{"compiler", compilerIdentity_},
-                                   {"refused", std::move(refusedSymbols)}});
+      writeText(cache / (job.key + ".refused"), refusedSymbols);
     if (logging())
       std::fprintf(stderr, "hipep_backend: dynamic-shape code %s %s: %s\n",
                    name.substr(0, 12).c_str(), refused ? "refused" : "failed",
@@ -954,8 +1026,7 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
     recordStaticSize(cache, job.dynamicSignature, job.key);
   if (!code) {
     if (refused)
-      std::ofstream(cache / (job.key + ".failed")) << compilerIdentity_ << "\n"
-                                                   << error << "\n";
+      std::ofstream(cache / (job.key + ".failed")) << error << "\n";
     // Its dynamic-shape code failed it first: the structure has no code.
     if (!job.dynamicSignature.empty()) {
       std::shared_ptr<DynamicCode> dynamic =
@@ -966,7 +1037,6 @@ void Engine::finish(const Job &job, std::shared_ptr<Compiled> code,
       }
       if (refused)
         std::ofstream(cache / ("d" + job.dynamicSignature + ".failed"))
-            << compilerIdentity_ << "\n"
             << error << "\n";
     }
     if (logging())
@@ -1008,20 +1078,11 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
     return nullptr;
   }
   const auto start = std::chrono::steady_clock::now();
-  // The split's code, LLVM bitcode, and which compiler made it: code of
-  // another is compiled again.
+  // The split's code, LLVM bitcode.
   bool ok = true;
   try {
-    {
-      CurrentDevice current(device_);
-      capture::compileSplit(captured, work.string());
-    }
-    std::ofstream stamp(work / "compiler.txt");
-    stamp << compilerIdentity_ << "\n";
-    stamp.close();
-    if (!stamp)
-      throw std::runtime_error("cannot write " +
-                               (work / "compiler.txt").string());
+    CurrentDevice current(device_);
+    capture::compileSplit(captured, work.string(), dumping(), cacheDir_);
   } catch (const hip::ggml::Error &e) {
     ok = false;
     refused = true;
@@ -1044,7 +1105,13 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   }
   if (!ok) {
     // Why is the caller's to keep (`<signature>.failed`, when refused).
-    fs::remove_all(work, ec);
+    // Dumping, what the compile was given stays for a look.
+    if (dumping())
+      fs::rename(work,
+                 cache / (job.directory + ".refused-dump." + uniqueSuffix()),
+                 ec);
+    else
+      fs::remove_all(work, ec);
     return nullptr;
   }
   fs::rename(work, directory, ec);
@@ -1059,18 +1126,117 @@ std::shared_ptr<Compiled> Engine::build(const Job &job,
   return load(directory.string(), error);
 }
 
+namespace {
+
+class RuntimePreparation {
+public:
+  static RuntimePreparation &get() {
+    static RuntimePreparation preparation;
+    return preparation;
+  }
+
+  void start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (started_ || done_)
+      return;
+    if (!librariesLoaded_) {
+      std::fprintf(stderr, "hipep_backend: the runtime's libraries could not "
+                           "be loaded\n");
+      done_ = true;
+      return;
+    }
+    std::fprintf(
+        stderr, "hipep_backend: compiling the runtime in the background ...\n");
+    started_ = true;
+    thread_ = std::thread([this] {
+      const auto start = std::chrono::steady_clock::now();
+      const bool ready = LlvmIrJit::prepareSharedRuntime();
+      const double seconds = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+      std::fprintf(stderr,
+                   ready ? "hipep_backend: the runtime compiled in %.1f s\n"
+                         : "hipep_backend: the runtime could not be compiled "
+                           "(%.1f s)\n",
+                   seconds);
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+      finished_.notify_all();
+    });
+  }
+
+  void wait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!started_ || done_)
+      return;
+    const auto start = std::chrono::steady_clock::now();
+    finished_.wait(lock, [this] { return done_; });
+    std::fprintf(
+        stderr,
+        "hipep_backend: the first code waited %.1f s for the "
+        "runtime\n",
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count());
+  }
+
+  /// Waits for the compile, if under way.
+  void join() {
+    std::thread thread;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      thread = std::move(thread_);
+    }
+    if (thread.joinable())
+      thread.join();
+  }
+
+  ~RuntimePreparation() {
+    // Before LLVM's own statics go: a process that exits while it compiles
+    // waits for it.
+    join();
+  }
+
+private:
+  // Its libraries as it is made, on the thread that asks: their loading runs
+  // constructors that call HIP, which must not race the compile's HIP calls
+  // under the loader's lock. And what is made later is destroyed first at
+  // exit: the wait for the compile comes before LLVM closes the libraries
+  // (its handles are a static their loading makes), which the compile looks
+  // its symbols up in.
+  RuntimePreparation()
+      : librariesLoaded_(LlvmIrJit::loadSharedRuntimeLibraries()) {}
+
+  const bool librariesLoaded_;
+  std::mutex mutex_;
+  std::condition_variable finished_;
+  std::thread thread_;
+  bool started_ = false;
+  bool done_ = false;
+};
+
+/// Waits for the runtime's compile as its thread ends.
+struct RuntimeWaitAtExit {
+  ~RuntimeWaitAtExit() { RuntimePreparation::get().join(); }
+};
+
+} // namespace
+
+void prepareRuntime() {
+  RuntimePreparation::get().start();
+  // A process that exits while the runtime compiles: exit() runs its
+  // thread's thread-locals' destructors before any static's, and this one
+  // waits for the compile - which also uses statics LLVM makes as it goes
+  // (SelectionDAG's value types), made after RuntimePreparation and so
+  // destroyed before it.
+  static thread_local RuntimeWaitAtExit wait;
+  (void)wait;
+}
+
+void waitForRuntime() { RuntimePreparation::get().wait(); }
+
 std::shared_ptr<Compiled> Engine::load(const std::string &directory,
                                        std::string &error) {
   const fs::path dir(directory);
-  {
-    std::ifstream stamp(dir / "compiler.txt");
-    std::string compiler;
-    std::getline(stamp, compiler);
-    if (compiler != compilerIdentity_) {
-      error = "compiled by another build";
-      return nullptr;
-    }
-  }
   std::vector<uint8_t> bitcode;
   {
     std::ifstream in(dir / "model.bc", std::ios::binary);
@@ -1089,6 +1255,7 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
   // In-process, as the execution provider loads its models, the kernel
   // libraries found beside this library - but the runtime's bitcode compiled
   // once for every split's code, not once each.
+  waitForRuntime();
   code->jit = LlvmIrJit::createSharingRuntime(bitcode, "split");
   if (!code->jit) {
     error = "the code cannot be JIT-loaded";
@@ -1106,6 +1273,11 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
   code->setOutputAllocator =
       code->jit->get_method<void, void *, const output_allocator_t *>(
           abi::kSetOutputAllocator);
+  code->deferCompletion =
+      code->jit->get_method<int, void *>(abi::kStateDeferCompletion);
+  code->finishCompletion =
+      code->jit->get_method<int, void *>(abi::kStateFinishCompletion);
+  code->getStream = code->jit->get_method<void *, void *>(abi::kStateGetStream);
   if (!init || !metadataJson || !code->compute || !code->cleanup ||
       !code->setOutputAllocator) {
     error = "the code lacks an artifact entry point";
@@ -1128,10 +1300,23 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
     return nullptr;
   }
   const llvm::json::Object *metadata = metadataDocument->getAsObject();
-  const llvm::json::Value bindingsDocument = readJson(dir / "bindings.json");
-  const llvm::json::Object *bindings = bindingsDocument.getAsObject();
+  // What running it takes of the split, which the code carries
+  // (SplitCompiler.h).
+  const auto *infoText = static_cast<const char *>(
+      code->jit->lookup_raw(capture::kSplitInfoSymbol));
+  llvm::Expected<llvm::json::Value> infoDocument =
+      infoText ? llvm::json::parse(infoText)
+               : llvm::Expected<llvm::json::Value>(nullptr);
+  if (!infoDocument) {
+    error = "the code's split information: " +
+            llvm::toString(infoDocument.takeError());
+    return nullptr;
+  }
+  const llvm::json::Object *info = infoDocument->getAsObject();
+  const llvm::json::Object *bindings =
+      info != nullptr ? info->getObject("bindings") : nullptr;
   if (metadata == nullptr || bindings == nullptr) {
-    error = "no metadata or no bindings.json";
+    error = "the code carries no metadata or no split information";
     return nullptr;
   }
   const llvm::json::Array empty;
@@ -1173,15 +1358,17 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
       code->donatedFrom[output] =
           static_cast<int>((*pair)[1].getAsInteger().value_or(-1));
   }
-  if (fs::exists(dir / "shapes.json")) {
-    const llvm::json::Value shapes = readJson(dir / "shapes.json");
+  if (const llvm::json::Value *shapes = info->get("shapes")) {
     try {
-      code->shapes = std::make_shared<capture::SplitShapes>(shapes);
+      code->shapes = std::make_shared<capture::SplitShapes>(*shapes);
     } catch (const std::exception &e) {
-      error = std::string("shapes.json: ") + e.what();
+      error = std::string("the code's shapes: ") + e.what();
       return nullptr;
     }
   }
+  if (const llvm::json::Value *symbols = info->get("symbols");
+      symbols != nullptr && symbols->getAsObject() != nullptr)
+    code->symbols = printJson(*symbols);
   return code;
 }
 
@@ -1238,9 +1425,10 @@ bool overlaps(const void *a, size_t aBytes, const void *b, size_t bBytes) {
 
 } // namespace
 
-bool Engine::run(const hipep_backend_code &handle, void *const *data,
-                 std::string &error) {
+bool Engine::planRun(const hipep_backend_code &handle, void *const *data,
+                     std::string &error) {
   const Compiled &code = *handle.compiled;
+  Compiled::RunPlan &plan = code.plan;
   const SplitDescription &description = handle.description;
   const auto tensor = [&](int32_t index) -> const SplitDescription::Tensor & {
     return description.tensors.at(static_cast<size_t>(index));
@@ -1249,13 +1437,11 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     return std::binary_search(handle.padded.begin(), handle.padded.end(),
                               index);
   };
-  std::lock_guard<std::mutex> lock(code.runMutex);
-  if (hipSetDevice(device_) != hipSuccess) {
-    error = "cannot select HIP device " + std::to_string(device_);
-    return false;
-  }
-  std::vector<std::vector<int64_t>> shapes(code.inputs.size());
-  std::vector<tensor_t> inputs(code.inputs.size());
+  plan.valid = false;
+  std::vector<std::vector<int64_t>> &shapes = plan.shapes;
+  std::vector<tensor_t> &inputs = plan.inputs;
+  shapes.assign(code.inputs.size(), {});
+  inputs.assign(code.inputs.size(), tensor_t{});
   // Padded inputs read one buffer of zeros, as large as the largest of
   // them.
   size_t zeroBytes = 0;
@@ -1287,9 +1473,12 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     for (size_t i : zeroInputs)
       inputs[i].data = code.zeros.data;
   }
-  std::vector<size_t> bytes;
-  std::vector<void *> targets;
-  std::vector<size_t> staged;
+  std::vector<size_t> &bytes = plan.bytes;
+  std::vector<void *> &targets = plan.targets;
+  std::vector<size_t> &staged = plan.staged;
+  bytes.clear();
+  targets.clear();
+  staged.clear();
   code.staging.resize(code.outputs.size());
   for (size_t o = 0; o < code.outputs.size(); ++o) {
     void *target = data[code.outputs[o]];
@@ -1353,6 +1542,99 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     targets.push_back(buffer.data);
     staged.push_back(o);
   }
+  plan.handle = &handle;
+  plan.data.assign(data, data + description.tensors.size());
+  plan.valid = true;
+  return true;
+}
+
+bool Engine::synchronize(const hipep_backend_code &handle, std::string &error) {
+  const Compiled &code = *handle.compiled;
+  std::lock_guard<std::mutex> lock(code.runMutex);
+  if (hipSetDevice(device_) != hipSuccess) {
+    error = "cannot select HIP device " + std::to_string(device_);
+    return false;
+  }
+  if (code.inFlight == &handle)
+    code.finishRun();
+  if (!handle.asyncError)
+    return true;
+  error = "asynchronous inference failed: " + std::to_string(handle.asyncError);
+  handle.asyncError = 0;
+  return false;
+}
+
+bool Engine::run(const hipep_backend_code &handle, void *const *data,
+                 void *stream, std::string &error) {
+  if (!runOnce(handle, data, stream, error))
+    return false;
+  // After the run, its code's lock let go: a split warmed up may share it.
+  if (!warmUpStarted_.exchange(true))
+    warmUp(handle, data);
+  return true;
+}
+
+bool Engine::runOnce(const hipep_backend_code &handle, void *const *data,
+                     void *stream, std::string &error) {
+  const Compiled &code = *handle.compiled;
+  std::lock_guard<std::mutex> lock(code.runMutex);
+  if (hipSetDevice(device_) != hipSuccess) {
+    error = "cannot select HIP device " + std::to_string(device_);
+    return false;
+  }
+  handle.ran = true;
+  // The host's side of a run (the shapes it hands the code, its staging) is
+  // the code's one: a run waits for the code's last before it. Done already
+  // whenever the caller has waited for its stream since.
+  code.finishRun();
+  // A decode step runs the code over the tensors where the last one had
+  // them: what it hands the code is worked out again only when one moved.
+  Compiled::RunPlan &plan = code.plan;
+  const size_t tensorCount = handle.description.tensors.size();
+  if (!plan.valid || plan.handle != &handle ||
+      plan.data.size() != tensorCount ||
+      !std::equal(plan.data.begin(), plan.data.end(), data)) {
+    if (!planRun(handle, data, error))
+      return false;
+  }
+  // On a caller's stream the run is ordered after its work and its later
+  // work after the run, by events: nothing waits on the host.
+  const bool async = stream != nullptr;
+  if (async) {
+    if (!code.deferCompletion || !code.finishCompletion || !code.getStream ||
+        (!code.before &&
+         hipEventCreateWithFlags(&code.before, hipEventDisableTiming) !=
+             hipSuccess) ||
+        (!code.after &&
+         hipEventCreateWithFlags(&code.after, hipEventDisableTiming) !=
+             hipSuccess)) {
+      error = "cannot run the code asynchronously";
+      return false;
+    }
+  }
+  const auto codeStream = static_cast<hipStream_t>(
+      code.getStream ? code.getStream(code.state) : nullptr);
+  if (async && (hipEventRecord(code.before, static_cast<hipStream_t>(stream)) !=
+                    hipSuccess ||
+                hipStreamWaitEvent(codeStream, code.before, 0) != hipSuccess)) {
+    error = "cannot order the run after the caller's stream";
+    return false;
+  }
+  if (async && code.deferCompletion(code.state) != 0) {
+    error = "cannot defer completion";
+    return false;
+  }
+  const auto drainFailure = [&]() {
+    if (async)
+      (void)code.finishCompletion(code.state);
+    else
+      (void)hipStreamSynchronize(codeStream);
+    return false;
+  };
+  std::vector<tensor_t> &inputs = plan.inputs;
+  const std::vector<size_t> &bytes = plan.bytes;
+  const std::vector<void *> &targets = plan.targets;
+  const std::vector<size_t> &staged = plan.staged;
   TensorOutputs tensorOutputs{bytes, targets, {}};
   const output_allocator_t allocator{&tensorOutputs, &TensorOutputs::allocate};
   code.setOutputAllocator(code.state, &allocator);
@@ -1368,23 +1650,289 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
         "inference_compute failed: " + std::to_string(status) +
         (tensorOutputs.mismatch.empty() ? ""
                                         : " (" + tensorOutputs.mismatch + ")");
-    return false;
+    return drainFailure();
   }
-  // inference_compute returns with its stream synchronized.
+  // inference_compute returns with its stream synchronized, unless the code
+  // leaves completion to its caller: then the copies follow on its stream.
   for (size_t o : staged)
-    if (hipMemcpy(data[code.outputs[o]], targets[o], bytes[o],
-                  hipMemcpyDeviceToDevice) != hipSuccess) {
+    if (hipMemcpyAsync(data[code.outputs[o]], targets[o], bytes[o],
+                       hipMemcpyDeviceToDevice, codeStream) != hipSuccess) {
       error = "cannot copy output " + std::to_string(o);
-      return false;
+      return drainFailure();
     }
-  // A device-to-device hipMemcpy may return before it is done, and the
-  // caller's next work may be on a stream that does not wait for the null
-  // stream: the run is done when the null stream is.
-  if (hipStreamSynchronize(nullptr) != hipSuccess) {
+  if (async) {
+    if (hipEventRecord(code.after, codeStream) != hipSuccess ||
+        hipStreamWaitEvent(static_cast<hipStream_t>(stream), code.after, 0) !=
+            hipSuccess) {
+      error = "cannot order the caller's stream after the run";
+      return drainFailure();
+    }
+    code.inFlight = &handle;
+  } else if (hipStreamSynchronize(codeStream) != hipSuccess) {
+    // The caller's next work may be on a stream that does not wait for this
+    // one: the run is done when it is.
     error = "the run's copies did not finish";
     return false;
   }
   return true;
+}
+
+namespace {
+
+/// The most a warm-up's buffer takes: a code whose tensors but the weights
+/// need more is not warmed.
+constexpr size_t kMaxWarmUpBytes = size_t{1} << 30;
+
+/// Where the regions of a warm-up's buffer start: a multiple of this.
+constexpr size_t kWarmUpAlign = 256;
+
+/// The ggml types of an attention mask, and the bits of -inf in each.
+constexpr int32_t kGgmlF32 = 0, kGgmlF16 = 1;
+constexpr uint32_t kNegativeInfinityF32 = 0xff800000u;
+constexpr uint16_t kNegativeInfinityF16 = 0xfc00u;
+
+/// The leaves `description`'s attentions read their masks from (through
+/// views and copies): of a warm-up's zeros, a mask would let every query see
+/// every slot of the cache - a whole context's attention for each.
+std::set<int32_t> maskLeaves(const SplitDescription &description) {
+  const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
+  constexpr int kMaskSource = 3; // FLASH_ATTN_EXT: q, k, v, mask, sinks
+  std::set<int32_t> leaves;
+  for (const SplitDescription::Tensor &tensor : tensors) {
+    if (tensor.op != "FLASH_ATTN_EXT")
+      continue;
+    int32_t index = tensor.src[kMaskSource];
+    while (index >= 0) {
+      const SplitDescription::Tensor &source =
+          tensors.at(static_cast<size_t>(index));
+      if (source.viewSrc >= 0) {
+        index = source.viewSrc;
+      } else if (source.op == "CPY" || source.op == "CONT") {
+        index = source.src[0];
+      } else {
+        if (source.op == "NONE" && !source.weight &&
+            (source.type == kGgmlF32 || source.type == kGgmlF16))
+          leaves.insert(index);
+        break;
+      }
+    }
+  }
+  return leaves;
+}
+
+/// A weight the first run read: its tensor there, and where it was.
+struct WarmUpWeight {
+  const SplitDescription::Tensor *tensor = nullptr;
+  void *data = nullptr;
+};
+
+/// Whether `weight`, read by the first run, is `tensor`: one context serves
+/// every model on a device, and their weights' names repeat (blk.0...).
+bool sameWeight(const WarmUpWeight &weight,
+                const SplitDescription::Tensor &tensor) {
+  return weight.tensor->type == tensor.type &&
+         std::equal(std::begin(tensor.ne), std::end(tensor.ne),
+                    std::begin(weight.tensor->ne)) &&
+         std::equal(std::begin(tensor.nb), std::end(tensor.nb),
+                    std::begin(weight.tensor->nb));
+}
+
+/// Where a warm-up of a code finds its split's tensors, and what it fills
+/// in first.
+struct WarmUpLayout {
+  std::vector<void *> data;
+  /// The buffer the tensors but the weights are in: the caches and states
+  /// the split updates in place at its start, each over the others (their
+  /// values garbled, nothing more); then each other leaf it reads at a place
+  /// of its own (indices, positions: no write may turn them into ones out of
+  /// range); then the nodes it computes, each over the others (an output over
+  /// an input would be written aside, into a buffer its code then keeps);
+  /// the masks last.
+  size_t bytes = 0;
+  /// The masks: where each is, and its tensor.
+  std::vector<std::pair<size_t, int32_t>> masks;
+};
+
+/// The layout of a warm-up of `description`'s code: a weight (or a view of
+/// one) where `weights` has it, any other tensor in `buffer` (with `buffer`
+/// null, only the sizes) as WarmUpLayout says, at its view's offset. Nothing
+/// when a weight is not in `weights`, or is there of another type or shape.
+std::optional<WarmUpLayout>
+warmUpLayout(const SplitDescription &description,
+             const std::map<std::string, WarmUpWeight> &weights, char *buffer) {
+  const std::vector<SplitDescription::Tensor> &tensors = description.tensors;
+  const std::set<int32_t> masks = maskLeaves(description);
+  const auto aligned = [](size_t bytes) {
+    return (bytes + kWarmUpAlign - 1) / kWarmUpAlign * kWarmUpAlign;
+  };
+  const auto tensorAt = [&](int32_t index) -> const SplitDescription::Tensor & {
+    return tensors.at(static_cast<size_t>(index));
+  };
+  // ggml's view of a view is one of the first tensor, at the sum offset.
+  const auto rootOf = [&](size_t index) {
+    return tensors[index].viewSrc >= 0 ? tensors[index].viewSrc
+                                       : static_cast<int32_t>(index);
+  };
+  const auto endOf = [&](size_t index) {
+    return (tensors[index].viewSrc >= 0 ? tensors[index].viewOffs : 0) +
+           bytesOf(tensors[index]);
+  };
+  // How far each root is read, and the caches' and the nodes' extents.
+  std::map<int32_t, size_t> inputEnds;
+  size_t cacheBytes = 0, nodeBytes = 0;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const int32_t root = rootOf(i);
+    const SplitDescription::Tensor &rootTensor = tensorAt(root);
+    if (rootTensor.weight || masks.count(root))
+      continue;
+    if (rootTensor.op != "NONE")
+      nodeBytes = std::max(nodeBytes, endOf(i));
+    else if (rootTensor.cache)
+      cacheBytes = std::max(cacheBytes, endOf(i));
+    else
+      inputEnds[root] = std::max(inputEnds[root], endOf(i));
+  }
+  std::map<int32_t, size_t> starts;
+  size_t end = cacheBytes;
+  for (const auto &[root, bytes] : inputEnds) {
+    starts[root] = aligned(end);
+    end = starts[root] + bytes;
+  }
+  const size_t nodeStart = aligned(end);
+  WarmUpLayout layout;
+  layout.bytes = nodeStart + nodeBytes;
+  for (int32_t mask : masks) {
+    starts[mask] = aligned(layout.bytes);
+    layout.masks.emplace_back(starts[mask], mask);
+    layout.bytes = starts[mask] + bytesOf(tensorAt(mask));
+  }
+  layout.data.assign(tensors.size(), nullptr);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const int32_t root = rootOf(i);
+    const SplitDescription::Tensor &rootTensor = tensorAt(root);
+    const size_t offset = tensors[i].viewSrc >= 0 ? tensors[i].viewOffs : 0;
+    if (rootTensor.weight) {
+      auto found = weights.find(rootTensor.name);
+      if (found == weights.end() || !sameWeight(found->second, rootTensor))
+        return std::nullopt;
+      layout.data[i] = static_cast<char *>(found->second.data) + offset;
+      continue;
+    }
+    auto own = starts.find(root);
+    const size_t start = own != starts.end()       ? own->second
+                         : rootTensor.op != "NONE" ? nodeStart
+                                                   : 0;
+    layout.data[i] = buffer ? buffer + start + offset : nullptr;
+  }
+  return layout;
+}
+
+/// `layout`'s buffer as a warm-up reads it: zeros (indices and positions in
+/// range), and masks that let each query see the first slot alone, as a
+/// fresh sequence's first token's.
+bool fillWarmUp(const SplitDescription &description, const WarmUpLayout &layout,
+                char *buffer) {
+  if (hipMemset(buffer, 0, layout.bytes) != hipSuccess)
+    return false;
+  for (const auto &[offset, index] : layout.masks) {
+    const SplitDescription::Tensor &mask =
+        description.tensors.at(static_cast<size_t>(index));
+    const size_t rows =
+        static_cast<size_t>(mask.ne[1] * mask.ne[2] * mask.ne[3]);
+    const size_t elements = static_cast<size_t>(mask.ne[0]) * rows;
+    // Rows one after another (a leaf is dense): the first slot of each
+    // seen, the others hidden.
+    if (mask.nb[2] != mask.nb[1] * static_cast<size_t>(mask.ne[1]) ||
+        mask.nb[3] != mask.nb[2] * static_cast<size_t>(mask.ne[2]))
+      continue;
+    void *start = buffer + offset;
+    const hipError_t hidden =
+        mask.type == kGgmlF32
+            ? hipMemsetD32(reinterpret_cast<hipDeviceptr_t>(start),
+                           static_cast<int>(kNegativeInfinityF32), elements)
+            : hipMemsetD16(reinterpret_cast<hipDeviceptr_t>(start),
+                           kNegativeInfinityF16, elements);
+    if (hidden != hipSuccess ||
+        hipMemset2D(start, mask.nb[1], 0, mask.nb[0], rows) != hipSuccess)
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+void Engine::warmUp(const hipep_backend_code &first, void *const *data) {
+  if (environment("HIPEP_BACKEND_WARMUP", "1") == "0")
+    return;
+  std::vector<const hipep_backend_code *> handles;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    handles.swap(unrun_);
+  }
+  // The weights the first run read, and where, by name.
+  std::map<std::string, WarmUpWeight> weights;
+  const std::vector<SplitDescription::Tensor> &read = first.description.tensors;
+  for (size_t i = 0; i < read.size(); ++i)
+    if (read[i].weight && read[i].viewSrc < 0)
+      weights.emplace(read[i].name, WarmUpWeight{&read[i], data[i]});
+  // Each split not run yet whose weights (the same tensors) the first run
+  // read.
+  std::set<const hipep_backend_code *> seen;
+  std::vector<const hipep_backend_code *> warmed;
+  size_t bufferBytes = 256, unread = 0, large = 0;
+  for (const hipep_backend_code *handle : handles) {
+    if (handle->ran || !seen.insert(handle).second)
+      continue;
+    std::optional<WarmUpLayout> layout =
+        warmUpLayout(handle->description, weights, nullptr);
+    if (!layout) {
+      ++unread;
+      continue;
+    }
+    if (layout->bytes > kMaxWarmUpBytes) {
+      ++large;
+      continue;
+    }
+    warmed.push_back(handle);
+    bufferBytes = std::max(bufferBytes, layout->bytes);
+  }
+  if (logging() && (unread || large))
+    std::fprintf(stderr,
+                 "hipep_backend: not warmed up: %zu codes reading weights the "
+                 "first run did not, %zu needing more than %zu MiB\n",
+                 unread, large, kMaxWarmUpBytes >> 20);
+  if (warmed.empty())
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  char *buffer = nullptr;
+  if (hipMalloc(reinterpret_cast<void **>(&buffer), bufferBytes) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    return;
+  }
+  size_t done = 0;
+  for (const hipep_backend_code *handle : warmed) {
+    WarmUpLayout layout = *warmUpLayout(handle->description, weights, buffer);
+    std::string error;
+    if (!fillWarmUp(handle->description, layout, buffer) ||
+        !runOnce(*handle, layout.data.data(), nullptr, error)) {
+      (void)hipGetLastError();
+      if (logging())
+        std::fprintf(stderr, "hipep_backend: warming up a code failed: %s\n",
+                     error.c_str());
+    } else {
+      ++done;
+    }
+    // Its next run works out where the caller's tensors are.
+    std::lock_guard<std::mutex> lock(handle->compiled->runMutex);
+    handle->compiled->plan.valid = false;
+  }
+  (void)hipFree(buffer);
+  if (logging())
+    std::fprintf(
+        stderr, "hipep_backend: %zu codes warmed up in %.1f s\n", done,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count());
 }
 
 bool Engine::supports(const hipep_backend_split_desc &desc) const {

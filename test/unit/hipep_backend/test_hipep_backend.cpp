@@ -17,13 +17,23 @@
 #include "Ops.h"
 #include "ggml_graph_builder.h"
 
+#include "hip/Conversion/GgmlToHip/MulMatProducts.h"
 #include "hip/Conversion/GgmlToHip/PackedMatmulAdmission.h"
+#include "hip/Conversion/GgmlToHip/Passes.h"
+#include "hip/Dialect/Ggml/IR/GgmlDialect.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/IR/HipKQuant.h"
+#include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/Dialect/Hip/Transforms/Pipelines.h"
 #include "hip/Frontend/Ggml/GgmlEmitter.h"
 #include "hip/Frontend/Ggml/GgmlTensor.h"
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/kquant_abi.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/STLExtras.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -37,6 +47,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -323,6 +334,12 @@ Emitted emit(const SplitDescBuilder &split) {
   return {hip::ggml::emit::serializeModule(captured->graph, {})};
 }
 
+/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
+/// states copied into rows of it, and a copy of no states last. Each write
+/// of whole rows is the state with them replaced (ggml.store); the write of
+/// nothing leaves it as it was, the state the step hands on.
+/// Whole rows pooled and the functions GGML spells as operations of their own
+/// (attention temperature tuning, a squared ReLU): the module has them all.
 /// Whether `graph` exports the node of `t`'s name.
 bool isExported(const hipep_backend::Graph &graph, const Tensor *t) {
   for (size_t i = 0; i < graph.split.nodes.size(); ++i)
@@ -400,12 +417,6 @@ void testUnmarkedResults() {
         "an unread node that is its own operand is a result");
 }
 
-/// A recurrent state's step (llama.cpp's build_rs): a cell zeroed, the kept
-/// states copied into rows of it, and a copy of no states last. Each write
-/// of whole rows is the state with them replaced (ggml.store); the write of
-/// nothing leaves it as it was, the state the step hands on.
-/// Whole rows pooled and the functions GGML spells as operations of their own
-/// (attention temperature tuning, a squared ReLU): the module has them all.
 void testPooledRows() {
   Context c;
   Tensor *x = c.named(c.tensor(kF32, {64, 3}), "ROCm0#x#0");
@@ -516,6 +527,57 @@ void testRearrangedStateRows() {
         "and written into the state itself");
 }
 
+/// Products with quantization scales (ggml_mul_mat_ext,
+/// ggml_mul_mat_id_ext): the weight's multiplies the product - an expert's
+/// gathered by the routes' ids, as GGML spelled it before the products
+/// carried their scales - and the input's, which cancels, is left out.
+void testProductScales() {
+  const auto supported = [](const Tensor *op) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    return hipep_backend::supports(d.desc());
+  };
+  Context c;
+  Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
+  Tensor *routed = c.named(c.tensor(kF32, {256, 1, 3}), "ROCm0#routed#0");
+  Tensor *ids = c.named(c.tensor(kI32, {2, 3}), "ROCm0#ids#0");
+  const auto scaled = [&](Tensor *weightScale, Tensor *inputScale) {
+    Tensor *product = c.mulMatId(experts, routed, ids);
+    product->src[3] = weightScale;
+    product->src[4] = inputScale;
+    return product;
+  };
+  check(supported(scaled(c.tensor(kF32, {4}), nullptr)) &&
+            supported(scaled(c.tensor(kF32, {8, 4}), c.tensor(kF32, {1}))),
+        "experts' products with their scales");
+  check(!supported(scaled(c.tensor(kF16, {4}), nullptr)),
+        "none with an F16 scale");
+
+  const Emitted perExpert = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {4}), c.tensor(kF32, {1}))}),
+      {}));
+  check(perExpert.count("ggml.mul_mat_id") == 1 &&
+            perExpert.count("ggml.repeat") == 1 &&
+            perExpert.count("ggml.get_rows") == 1 &&
+            perExpert.count("ggml.mul ") == 1,
+        "an expert's scale gathered by the routes and multiplied");
+  check(perExpert.count("tensor<1x3x2x1xf32") >= 1, "one value a route");
+  const Emitted perChannel = emit(SplitDescBuilder(
+      Context::forward({scaled(c.tensor(kF32, {8, 4}), nullptr)}), {}));
+  check(perChannel.count("ggml.get_rows") == 1 &&
+            perChannel.count("tensor<1x3x2x8xf32") >= 1,
+        "an expert's output channels' scales: a row a route");
+
+  Tensor *product = c.mulMat(c.tensor(kQ4K, {256, 8}),
+                             c.named(c.tensor(kF32, {256, 4}), "ROCm0#b#0"));
+  product->src[2] = c.tensor(kF32, {8});
+  check(supported(product), "a product with its output channels' scales");
+  const Emitted plain = emit(SplitDescBuilder(Context::forward({product}), {}));
+  check(plain.count("ggml.mul_mat ") == 1 && plain.count("ggml.mul ") == 1 &&
+            plain.count("ggml.get_rows") == 0,
+        "multiplied by them as they are");
+}
+
 /// Rows written into some of a state's columns (an indexer's pooled keys
 /// beside its raw ones in one cache row): each written row's other columns
 /// read back and joined with the new ones, the rows written whole. A view of
@@ -563,6 +625,28 @@ void testCastIsItsOwnDestination() {
   const Emitted module = emit(split);
   check(module.count("implicit_destination = true") == 1,
         "a cast makes its own destination");
+}
+
+/// An input carries ggml's input flag, the scheduler's copy of it none: one
+/// split all the same, whose one constant is the weight.
+void testInputFlagIsNoSignature() {
+  Context c;
+  Tensor *w = c.named(c.tensor(kF32, {64, 32}), "blk.0.ffn.weight");
+  Tensor *input = c.named(c.tensor(kF32, {64, 7}), "inp_embd");
+  input->flags = 1; // GGML_TENSOR_FLAG_INPUT
+  Tensor *copy = c.named(c.tensor(kF32, {64, 7}), "ROCm0#inp_embd#0");
+  const SplitDescBuilder flagged({c.mulMat(w, input)}, {"blk.0.ffn.weight"});
+  const SplitDescBuilder unflagged({c.mulMat(w, copy)}, {"blk.0.ffn.weight"});
+  const hipep_backend::Graph a(flagged.desc());
+  const hipep_backend::Graph b(unflagged.desc());
+  check(capture::signature(a.description) == capture::signature(b.description),
+        "an input and the scheduler's copy of it are one split");
+  for (const SplitDescBuilder *split : {&flagged, &unflagged}) {
+    const Emitted module = emit(*split);
+    check(module.count("ggml.source_kind = \"constant\"") == 1 &&
+              module.count("ggml.source_kind = \"input\"") == 1,
+          "the weight is the one constant");
+  }
 }
 
 void testDescriptionOrder() {
@@ -682,6 +766,21 @@ void testDynamicSignature() {
   check(capture::dynamicSignature(topK(64, 64)) !=
             capture::dynamicSignature(topK(600, 512)),
         "a whole row's top-k and a part's are two");
+  // An attention over the caches of several sequences (a stream each) and
+  // one over a single cache are two; the number of streams is a size.
+  const auto streams = [](int64_t n) {
+    capture::SplitDescription d = attentionSplit(6, 256);
+    d.tensors[5].ne[3] = n; // the rotated queries
+    d.tensors[8].ne[3] = n; // the cache's window
+    d.tensors[9].ne[3] = n; // the attention
+    return d;
+  };
+  check(capture::dynamicSignature(streams(1)) !=
+            capture::dynamicSignature(streams(2)),
+        "an attention over one cache and one over several are two");
+  check(capture::dynamicSignature(streams(2)) ==
+            capture::dynamicSignature(streams(4)),
+        "attentions over any number of caches are one");
 }
 
 void testCompiledShapesFit() {
@@ -769,14 +868,40 @@ void testSupportedOps() {
         "a q4_K product of more than 2^20 rows only without a backend for it");
   Tensor *bound = c.tensor(kF32, {256, mlir::hip::kMaxPackedMatmulRows});
   check(supported(c.mulMat(a, bound)), "a q4_K product of 2^20 rows");
-  // MulMatToHip refuses another precision or a hint whatever the weight, so
-  // the backend never admits them (GLM4 and JAIS2 ask for F32 precision).
+  // A product's precisions choose its product (MulMatProducts.h;
+  // testMulMatProducts takes every combination): a product by a quantized
+  // weight reads its activations in Q8_1, so one whose activations are kept
+  // above 8 bits is left to ggml-hip, and a hint too.
   Tensor *precise = c.mulMat(a, b);
   precise->opParams[0] = 10; // GGML_PREC_F32
-  check(!supported(precise), "no product with F32 precision");
+  check(supported(precise), "a product with F32 accumulation");
   Tensor *preciseQ40 = c.mulMat(q40, b);
-  preciseQ40->opParams[0] = 10;
-  check(!supportedWith(preciseQ40, q40), "no q4_0 product with F32 precision");
+  preciseQ40->opParams[0] = 15; // GGML_PREC_BF16
+  check(supportedWith(preciseQ40, q40),
+        "a q4_0 product with BF16 accumulation");
+  Tensor *eightBits = c.mulMat(a, b);
+  eightBits->opParams[3] = 30; // GGML_PREC_Q8 for the activations
+  check(supported(eightBits), "a product whose activations may be 8 bits");
+  Tensor *keptF32 = c.mulMat(a, b);
+  keptF32->opParams[3] = 10; // GGML_PREC_F32 for the activations
+  check(!supported(keptF32), "no q4_K product of activations kept in F32");
+  // A dense weight's product may always be f32.
+  Tensor *half = Context::named(c.tensor(kF16, {256, 8}), "blk.0.f16.weight");
+  Tensor *halfKept = c.mulMat(half, b);
+  halfKept->opParams[3] = 10;
+  check(supportedWith(halfKept, half),
+        "an f16 weight's product of activations kept in F32");
+  Tensor *halfF32 = c.mulMat(half, b);
+  halfF32->opParams[0] = 10;
+  check(supportedWith(halfF32, half),
+        "an f16 weight's product with an F32 result");
+  Tensor *halfBF16 = c.mulMat(half, b);
+  halfBF16->opParams[0] = 15;
+  check(supportedWith(halfBF16, half), "an f16 product with BF16 accumulation");
+  Tensor *bf16Kept = c.mulMat(bf16, b);
+  bf16Kept->opParams[3] = 10;
+  check(supportedWith(bf16Kept, bf16),
+        "a product by a bf16 weight of activations kept in F32");
   Tensor *hinted = c.mulMat(q40, b);
   hinted->opParams[1] = 1;
   check(!supportedWith(hinted, q40), "no q4_0 product with a hint");
@@ -791,11 +916,22 @@ void testSupportedOps() {
     const auto accepts = [](llvm::StringRef) { return true; };
     check(!mlir::hip::packedMatmulRefusal(operands, accepts),
           "the shared admission takes a default q4_0 product");
-    operands.defaultPrecision = false;
+    operands.accumulation = mlir::hip::kGgmlPrecBF16;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes a BF16 accumulation (F32 allows it)");
+    operands.accumulation = 25;
     check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
-              llvm::StringRef("a precision other than the default"),
-          "the shared admission refuses another precision");
-    operands.defaultPrecision = true;
+              llvm::StringRef("a precision GGML does not define"),
+          "the shared admission refuses a precision GGML does not define");
+    operands.accumulation = mlir::hip::kGgmlPrecUndefined;
+    operands.activationPrecision = mlir::hip::kGgmlPrecQ8;
+    check(!mlir::hip::packedMatmulRefusal(operands, accepts),
+          "the shared admission takes activations allowed 8 bits");
+    operands.activationPrecision = mlir::hip::kGgmlPrecF16;
+    check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
+              llvm::StringRef("no product keeps the precisions it asks for"),
+          "the shared admission refuses activations kept in F16");
+    operands.activationPrecision = mlir::hip::kGgmlPrecUndefined;
     operands.hint = 1;
     check(mlir::hip::packedMatmulRefusal(operands, accepts) ==
               llvm::StringRef("a nonzero hint"),
@@ -833,12 +969,12 @@ void testSupportedOps() {
   }
   Tensor *experts = c.tensor(kQ4K, {256, 8, 4});
   Tensor *routed = c.tensor(kF32, {256, 1, 3});
-  Tensor *ids = c.tensor(kI32, {2, 3});
-  check(supported(c.mulMatId(experts, routed, ids)),
+  Tensor *expertIds = c.tensor(kI32, {2, 3});
+  check(supported(c.mulMatId(experts, routed, expertIds)),
         "the experts' products by packed experts");
-  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, ids)),
+  check(!supported(c.mulMatId(c.tensor(kF16, {256, 8, 4}), routed, expertIds)),
         "none by f16 experts (no lowering takes them)");
-  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), ids)),
+  check(!supported(c.mulMatId(experts, c.tensor(kF16, {256, 1, 3}), expertIds)),
         "none of f16 activations");
   check(supported(c.add(b, b)), "a sum");
   Tensor *h = c.tensor(kBF16, {256, 4});
@@ -863,26 +999,45 @@ void testSupportedOps() {
   check(supported(c.softMax(b)) && supported(c.argsortDescending(b)) &&
             supported(c.sumRows(b)) && supported(c.div(b, c.sumRows(b))),
         "a router's softmax, sort, sum and division");
-  Tensor *indices = c.tensor(kI32, {3});
-  check(supported(c.getRows(b, indices)), "f32 rows");
-  check(supported(c.getRows(c.tensor(kF16, {256, 8}), indices)),
+  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
+  Tensor *ids = c.tensor(kI32, {3});
+  check(supported(c.getRows(a, ids)), "a packed table's rows");
+  check(!supported(
+            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
+        "no rows of a packed table per batch row");
+  check(supported(c.getRows(b, ids)), "f32 rows");
+  check(supported(c.getRows(c.tensor(kF16, {256, 8}), ids)),
         "f16 rows (a cache's), as f32");
-  check(supported(c.getRows(c.tensor(kI32, {1, 8}), indices)),
+  check(supported(c.getRows(c.tensor(kI32, {1, 8}), ids)),
         "i32 rows (positions of the rows a step keeps)");
   check(
       !supported(c.getRows(c.tensor(kI32, {1, 8, 2}), c.tensor(kI32, {3, 2}))),
       "no i32 rows per batch row");
-  check(supported(c.repeat(c.tensor(kF32, {1, 4}), {16, 4})), "a repeat");
-  check(supported(c.getRows(a, indices)), "a packed table's rows");
-  check(!supported(
-            c.getRows(c.tensor(kQ4K, {256, 8, 2}), c.tensor(kI32, {3, 2}))),
-        "no rows of a packed table per batch row");
-  check(supported(c.cast(indices, kF32)), "i32 ids as f32 (ggml_cast)");
+  check(supported(c.cast(ids, kF32)), "i32 ids as f32 (ggml_cast)");
   check(supported(c.fillInPlace(c.viewOf(b), 0.0f)), "a state's cell zeroed");
   check(supported(c.fillInPlace(c.viewOf(c.tensor(kF16, {256, 4})), 0.0f)),
         "an f16 fill (an attention mask)");
   check(!supported(c.fillInPlace(c.viewOf(c.tensor(kI32, {256, 4})), 0.0f)),
         "no i32 fill (the lowering has none)");
+  // ggml 1.3's sources that no lowering reads: an attention's bias
+  // (ggml_flash_attn_ext_set_bias). A product's scales are read
+  // (testProductScales).
+  Tensor *q = c.tensor(kF32, {64, 4, 2});
+  Tensor *kv = c.tensor(kF16, {64, 32, 2});
+  Tensor *biased = c.flashAttn(q, kv, kv, c.tensor(kF16, {32, 4}), 0.125f);
+  check(supported(biased), "an attention");
+  biased->src[6] = c.tensor(kF32, {8, 2, 4});
+  check(!supported(biased), "no attention with a bias");
+  // A description of ggml 1.3 is read, one of another minor version is not.
+  const auto supportedAt = [](const Tensor *op, uint32_t version) {
+    SplitDescBuilder d({}, {});
+    d.addTensor(op, {op}, true);
+    hipep_backend_split_desc desc = d.desc();
+    desc.ggml_version = version;
+    return hipep_backend::supports(desc);
+  };
+  check(supportedAt(c.mulMat(a, b), 10300), "a split of ggml 1.3");
+  check(!supportedAt(c.mulMat(a, b), 10200), "no split of ggml 1.2");
 }
 
 /// ggml's type numbers (GgmlTensor.h) name types the dialect has a block
@@ -923,6 +1078,216 @@ void testTypeTable() {
   check(layout(9).typeSize == HIP_Q8_1_BLOCK_SIZE &&
             layout(9).blockElements == HIP_Q8_1_BLOCK_ELEMENTS,
         "Q8_1's blocks are the kernels'");
+}
+
+/// Which of a split's inputs are the model's weights: what another split
+/// computed is read from outside too, with other values each step.
+void testModelWeights() {
+  Context c;
+  Tensor *up = Context::named(c.tensor(kF32, {32, 64}), "up.weight");
+  Tensor *down = Context::named(c.tensor(kF32, {8, 16}), "down.weight");
+  Tensor *computed = Context::named(c.tensor(kF32, {64, 8}), "node_7");
+  Tensor *x = Context::named(c.tensor(kF32, {32, 1}), "inp");
+  const SplitDescBuilder desc(
+      Context::forward({c.mulMat(down, c.mulMat(computed, c.mulMat(up, x)))}),
+      {"up.weight", "down.weight"});
+  hipep_backend::Graph graph(desc.desc());
+  const auto captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  const std::string module =
+      hip::ggml::emit::serializeModule(captured->graph, {});
+  size_t marked = 0;
+  for (size_t at = 0;
+       (at = module.find("ggml.model_weight", at)) != std::string::npos; ++at)
+    ++marked;
+  check(marked == 2, "only the two weights are marked as weights");
+}
+
+/// The products the split of `builder` lowers to (convert-ggml-to-hip), by
+/// what each does to the numbers (MulMatProducts.h); nothing when the
+/// lowering fails, its first diagnostic in `error`. `symbolize`: with the
+/// symbols the backend derives for its extents, as it compiles a split.
+std::optional<std::vector<mlir::hip::MulMatProduct>>
+loweredProducts(const SplitDescBuilder &builder, std::string &error,
+                bool symbolize = true) {
+  using mlir::hip::MulMatProduct;
+  hipep_backend::Graph graph(builder.desc());
+  const auto captured =
+      capture::captureSplit(graph.split, graph.tensors, nullptr);
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::func::FuncDialect, mlir::ggml::GgmlDialect,
+                  mlir::hip::HipDialect>();
+  mlir::MLIRContext context(registry);
+  context.loadAllAvailableDialects();
+  // A refusal is an outcome here, not output.
+  mlir::ScopedDiagnosticHandler quiet(&context, [&](mlir::Diagnostic &d) {
+    if (error.empty())
+      error = d.str();
+    return mlir::success();
+  });
+  const std::string text =
+      captured->symbolized.empty() || !symbolize
+          ? hip::ggml::emit::serializeModule(captured->graph, {})
+          : captured->symbolized;
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!module)
+    return std::nullopt;
+  mlir::PassManager manager(&context);
+  manager.addPass(mlir::hip::createHipAddContextArgPass());
+  mlir::hip::ConvertGgmlToHipPassOptions options;
+  llvm::append_range(options.packedEncodings,
+                     mlir::hip::getPackedMatmulEncodings());
+  manager.addPass(mlir::hip::createConvertGgmlToHipPass(options));
+  if (mlir::failed(manager.run(*module)))
+    return std::nullopt;
+  std::vector<MulMatProduct> products;
+  module->walk([&](mlir::Operation *op) {
+    const llvm::StringRef name = op->getName().getStringRef();
+    if (name.starts_with("hip.kquant_m") || name == "hip.matmul_packed") {
+      products.push_back(MulMatProduct::Q8);
+      return;
+    }
+    if (name != "hip.matmul")
+      return;
+    // (context, A, B, output): rows of A's type, the runtime's product
+    // rounding an f16 B's many rows into f16 (runtimeMayScaleRows).
+    const auto a = mlir::cast<mlir::ShapedType>(op->getOperand(1).getType());
+    const auto b = mlir::cast<mlir::ShapedType>(op->getOperand(2).getType());
+    std::optional<int64_t> rows = 1;
+    for (int64_t extent : a.getShape().drop_back())
+      rows = mlir::ShapedType::isDynamic(extent) || !rows
+                 ? std::nullopt
+                 : std::optional<int64_t>(*rows * extent);
+    const bool oneMatrix = b.getDimSize(0) == 1 && b.getDimSize(1) == 1;
+    products.push_back(a.getElementType().isF16()    ? MulMatProduct::F16
+                       : a.getElementType().isBF16() ? MulMatProduct::BF16
+                       : b.getElementType().isF16() &&
+                               mlir::hip::runtimeMayScaleRows(rows, oneMatrix)
+                           ? MulMatProduct::ScaledF16
+                           : MulMatProduct::F32);
+  });
+  return products;
+}
+
+/// Every precision of a product by every kind of weight, in a decode step,
+/// an encoder and a prompt, through the backend's admission and the
+/// lowering (MulMatProducts.h): the backend admits exactly what the table
+/// takes, and a node it admits lowers, by the product the table picks,
+/// which keeps what the precisions ask for.
+void testMulMatProducts() {
+  using mlir::hip::MulMatProduct;
+  using mlir::hip::MulMatWeight;
+  for (MulMatWeight weight : {MulMatWeight::F32, MulMatWeight::F16,
+                              MulMatWeight::BF16, MulMatWeight::Quantized}) {
+    const auto with = mlir::hip::mulMatProducts(weight, true);
+    const auto without = mlir::hip::mulMatProducts(weight, false);
+    check(!without.empty() && with.take_back(without.size()) == without,
+          "a weight's products without halfRows are a tail of those with it");
+  }
+  // Each precision GGML defines, and one it does not.
+  constexpr int32_t kPrecisions[] = {0, 10, 15, 20, 30, 40, 25};
+  struct Weight {
+    int32_t type;
+    MulMatWeight kind;
+    const char *name;
+  };
+  const Weight weights[] = {{kF32, MulMatWeight::F32, "f32"},
+                            {kF16, MulMatWeight::F16, "f16"},
+                            {kBF16, MulMatWeight::BF16, "bf16"},
+                            {kQ4K, MulMatWeight::Quantized, "q4_K"},
+                            {kQ40, MulMatWeight::Quantized, "q4_0"}};
+  enum class Site { Decode, Encoder, Prompt };
+  int lowered = 0;
+  for (const Weight &weight : weights)
+    for (Site site : {Site::Decode, Site::Encoder, Site::Prompt})
+      for (int32_t accumulation : kPrecisions)
+        for (int32_t activations : kPrecisions) {
+          const std::string what =
+              std::string(weight.name) + " weight, accumulation " +
+              std::to_string(accumulation) + ", activations " +
+              std::to_string(activations) + ", " +
+              (site == Site::Decode    ? "decode"
+               : site == Site::Encoder ? "encoder"
+                                       : "prompt");
+          Context c;
+          Tensor *w =
+              Context::named(c.tensor(weight.type, {256, 64}), "blk.0.weight");
+          const int64_t rows = site == Site::Decode ? 1 : 128;
+          Tensor *product = c.mulMat(w, c.tensor(kF32, {256, rows}));
+          product->opParams[0] = accumulation;
+          product->opParams[3] = activations;
+          std::vector<const Tensor *> nodes = Context::forward({product});
+          // A graph that writes a cache is a decoder's: its products are
+          // the runtime's.
+          if (site != Site::Encoder) {
+            Tensor *cache =
+                Context::named(c.tensor(kF32, {64, 1024}), "cache_k_l0");
+            Tensor *slots = Context::named(c.tensor(kI64, {rows}), "idxs");
+            nodes =
+                Context::forward({product, c.setRows(cache, product, slots)});
+          }
+          // The backend is asked node by node.
+          SplitDescBuilder node({}, {w->name});
+          node.addTensor(product, {product}, true);
+          const bool admitted = hipep_backend::supports(node.desc());
+          const SplitDescBuilder desc(nodes, {w->name}, {"cache_k_l0"});
+          check(admitted == !mlir::hip::mulMatRefusal(weight.kind, accumulation,
+                                                      activations, 0),
+                "the backend admits by the table: " + what);
+          if (!admitted)
+            continue;
+          ++lowered;
+          std::string error;
+          const auto products = loweredProducts(desc, error);
+          if (!products || products->size() != 1) {
+            check(false,
+                  "an admitted product lowers, once: " + what + ": " + error);
+            continue;
+          }
+          const MulMatProduct made = products->front();
+          check(mlir::hip::allowsProduct(made, accumulation, activations),
+                "the product keeps the precisions: " + what);
+          // The runtime's ScaledF16 product of few rows is an f32 one.
+          const auto picks = [&](bool halfRows) {
+            const auto picked = mlir::hip::selectMulMatProduct(
+                weight.kind, halfRows, accumulation, activations);
+            return made == picked || (picked == MulMatProduct::ScaledF16 &&
+                                      made == MulMatProduct::F32);
+          };
+          check(picks(false) || picks(true),
+                "the product is the one the table picks: " + what);
+        }
+  // The experts' products by packed experts.
+  for (int32_t accumulation : kPrecisions)
+    for (int32_t activations : kPrecisions) {
+      const std::string what = "experts, accumulation " +
+                               std::to_string(accumulation) + ", activations " +
+                               std::to_string(activations);
+      Context c;
+      Tensor *experts = Context::named(c.tensor(kQ4K, {256, 32, 4}),
+                                       "blk.0.ffn_up_exps.weight");
+      Tensor *routed = c.mulMatId(experts, c.tensor(kF32, {256, 1, 3}),
+                                  c.tensor(kI32, {2, 3}));
+      routed->opParams[0] = accumulation;
+      routed->opParams[3] = activations;
+      const SplitDescBuilder desc(Context::forward({routed}), {experts->name});
+      const bool admitted = hipep_backend::supports(desc.desc());
+      check(admitted == !mlir::hip::mulMatRefusal(MulMatWeight::Quantized,
+                                                  accumulation, activations, 0),
+            "the backend admits by the table: " + what);
+      if (!admitted)
+        continue;
+      ++lowered;
+      // Static: ids handed in, rather than picked by the graph, leave the
+      // routes' extents nothing to derive them from.
+      std::string error;
+      const auto products = loweredProducts(desc, error, /*symbolize=*/false);
+      check(products && products->size() == 1 &&
+                products->front() == MulMatProduct::Q8,
+            "admitted experts lower to a Q8_1 product: " + what + ": " + error);
+    }
+  std::printf("  %d admitted products lowered\n", lowered);
 }
 
 /// Compiles one packed projection per GGML block encoding, at M = 1 and
@@ -977,22 +1342,26 @@ int main(int argc, char **argv) {
   testEqualExtentsAreSeparateSymbols();
   testSingleTokenIsStatic();
   testSchedulerCopyInput();
+  testInputFlagIsNoSignature();
   testReshapeFixesWidth();
   testMergedViewFixesHeads();
   testRoutingSymbols();
   testViewsBoundSymbol();
-  testUnmarkedResults();
   testPooledRows();
+  testUnmarkedResults();
   testRecurrentStateWrites();
   testEmptyViews();
   testRearrangedStateRows();
   testColumnRowWrites();
+  testProductScales();
   testCastIsItsOwnDestination();
   testPartialRowWrites();
   testDescriptionOrder();
+  testModelWeights();
   testDynamicSignature();
   testCompiledShapesFit();
   testSupportedOps();
+  testMulMatProducts();
   testTypeTable();
   if (failures != 0) {
     std::printf("%d check(s) failed\n", failures);

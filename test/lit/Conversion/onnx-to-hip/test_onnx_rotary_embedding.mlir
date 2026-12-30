@@ -100,3 +100,33 @@ module {
   // CHECK: hip.rope(%[[CTX]]) ins(%[[X]], %[[COS]], %[[SIN]] : tensor<1x16x8x256xf16>, tensor<1x8x128xf16>, tensor<1x8x128xf16>) outs(%[[INIT]] : tensor<1x16x8x256xf16>) {interleaved = 0 : i64, num_heads = 16 : i64, rotary_embedding_dim = 256 : i64} : tensor<1x16x8x256xf16>
   // CHECK-NOT: onnx.RotaryEmbedding
 }
+
+// -----
+
+// ===== 3D input with dynamic hidden, rotary_embedding_dim=0 =====
+module {
+  func.func @main_graph(%x: tensor<1x?x?xf16>,
+                        %cos: tensor<8192x64xf16>,
+                        %sin: tensor<8192x64xf16>,
+                        %pos: tensor<1x?xi64>)
+      -> tensor<1x?x?xf16> {
+    // Whole heads rotate: hidden = num_heads * rotary_dim = 32 * 128 = 4096.
+    %y = "onnx.RotaryEmbedding"(%x, %cos, %sin, %pos) {
+      interleaved = 0 : si64,
+      num_heads = 32 : si64,
+      rotary_embedding_dim = 0 : si64
+    } : (tensor<1x?x?xf16>, tensor<8192x64xf16>,
+         tensor<8192x64xf16>, tensor<1x?xi64>)
+        -> tensor<1x?x?xf16>
+    return %y : tensor<1x?x?xf16>
+  }
+
+  // CHECK-LABEL: func.func @main_graph
+  // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[X:.*]]: tensor<1x?x?xf16>, %[[COS:.*]]: tensor<8192x64xf16>, %[[SIN:.*]]: tensor<8192x64xf16>, %[[POS:.*]]: tensor<1x?xi64>) -> tensor<1x?x?xf16>
+  // CHECK: %[[CAST:.*]] = tensor.cast %[[X]] : tensor<1x?x?xf16> to tensor<1x?x4096xf16>
+  // CHECK: %[[INIT:.*]] = tensor.empty(%{{.*}}) : tensor<1x?x4096xf16>
+  // CHECK: %[[ROPE:.*]] = hip.rope(%[[CTX]]) ins(%[[CAST]], %[[COS]], %[[SIN]] : tensor<1x?x4096xf16>, tensor<8192x64xf16>, tensor<8192x64xf16>) position_ids(%[[POS]] : tensor<1x?xi64>) outs(%[[INIT]] : tensor<1x?x4096xf16>) {interleaved = 0 : i64, num_heads = 32 : i64, rotary_embedding_dim = 128 : i64} : tensor<1x?x4096xf16>
+  // CHECK: %[[OUT:.*]] = tensor.cast %[[ROPE]] : tensor<1x?x4096xf16> to tensor<1x?x?xf16>
+  // CHECK: return %[[OUT]] : tensor<1x?x?xf16>
+  // CHECK-NOT: onnx.RotaryEmbedding
+}

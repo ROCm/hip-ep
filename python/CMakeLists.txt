@@ -3,12 +3,22 @@
 # ** Licensed under the MIT License.
 ##
 
-if(NOT WIN32)
-  message(FATAL_ERROR
-    "BUILD_PYTHON_WHEEL is Windows-only; re-configure without it.")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# The pytorch-hip wheel (target 'pytorch_wheel') builds on Windows and Linux.
+if(TARGET hipep_pytorch)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/PyTorchWheel.cmake")
 endif()
 
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
+# The onnxruntime-ep-hip wheel (target 'wheel') is Windows-only.
+if(NOT WIN32)
+  if(NOT TARGET hipep_pytorch)
+    message(STATUS
+      "BUILD_PYTHON_WHEEL on Linux packages only the PyTorch backend; "
+      "no wheel without HIPDNN_EP_BUILD_PYTORCH=ON")
+  endif()
+  return()
+endif()
 
 # Build out-of-source: never write into the source python/ tree. The package is
 # staged under the build dir, the wheel lands in <build>/python/dist.

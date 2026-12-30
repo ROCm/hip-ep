@@ -15,23 +15,22 @@
 #include "OperatorProvider.h"
 #include "PackedCompiler.h"
 #include "PackedMatmulLowering.h"
+#include "PackedToolchain.h"
 #include "Providers.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 
 #include <map>
 #include <optional>
-#include <tuple>
 
 namespace mlir::hip::loom {
 namespace {
-
-namespace fs = std::filesystem;
 
 /// The only arithmetic the recipes implement.
 constexpr Arithmetic kArithmetic = Arithmetic::F16OperandsF32AccumulateReassoc;
@@ -55,64 +54,182 @@ bool hasDenseRows(MemRefType type) {
          strides[0] == type.getDimSize(1);
 }
 
-/// Symbols of one compiled (encoding, N, K, storage) product.
+/// Symbols for the image and grid function of one invocation.
 struct CompiledSymbols {
   std::string image, grid;
 };
 
-/// Compiles |op|'s projection and adds the image global and the host grid
-/// function to |module|.
-FailureOr<CompiledSymbols> compileProjection(PackedMatmulOp op, ModuleOp module,
-                                             const DeviceTarget &device,
-                                             int64_t format, StringRef storage,
-                                             unsigned sequence,
-                                             const fs::path &package) {
+ProjectionSpec projectionSpec(PackedMatmulOp op, const DeviceTarget &device,
+                              int64_t format, StringRef storage) {
   int64_t blockElements = op.getGroupSize();
   int64_t n = op.getN(), k = op.getK();
   int64_t rowBytes = cast<MemRefType>(op.getPacked().getType()).getDimSize(1);
   // The op verifier has checked the row size against the encoding and N * row
   // bytes for overflow.
-  ProjectionSpec spec{device.processor,
-                      storage.str(),
-                      device.computeUnits,
-                      format,
-                      n,
-                      k,
-                      blockElements,
-                      rowBytes / (k / blockElements),
-                      n * rowBytes};
-  auto compiled = compilePackedProjection(package, spec);
-  if (!compiled) {
-    op.emitOpError("Loom compilation failed: ")
-        << llvm::toString(compiled.takeError());
-    return failure();
-  }
+  return {device.processor,
+          storage.str(),
+          device.computeUnits,
+          format,
+          n,
+          k,
+          blockElements,
+          rowBytes / (k / blockElements),
+          n * rowBytes};
+}
 
+struct PackedProduct {
+  std::vector<uint8_t> image;
+  OwningOpRef<LLVM::LLVMFuncOp> grid;
+};
+
+/// A cache hit must supply both a valid device image and a lowerable host
+/// graph. Keep the grid detached until every scheduled invocation has joined.
+llvm::Expected<PackedProduct> buildProduct(const std::filesystem::path &package,
+                                           const ProjectionSpec &spec,
+                                           const RecipeOutputs &outputs,
+                                           Location location, size_t sequence) {
+  auto compiled = assemblePackedProjection(package, spec, outputs);
+  if (!compiled)
+    return compiled.takeError();
+  auto grid =
+      buildHostLaunch(compiled->host, location,
+                      "__hip_packed_" + std::to_string(sequence) + "_grid");
+  if (!grid)
+    return grid.takeError();
+  return PackedProduct{std::move(compiled->image), std::move(*grid)};
+}
+
+/// Add one compiled image and grid function in product order on the pass
+/// thread.
+CompiledSymbols addCompiledProjection(PackedMatmulOp op, ModuleOp module,
+                                      PackedProduct &compiled,
+                                      size_t sequence) {
   // The symbol table renames either symbol if the module already has it.
   SymbolTable table(module);
   OpBuilder builder(module.getContext());
   builder.setInsertionPointToStart(module.getBody());
   const std::string base = "__hip_packed_" + std::to_string(sequence);
-  auto grid =
-      lowerHostLaunch(compiled->host, builder, op.getLoc(), base + "_grid");
-  if (failed(grid))
-    return op.emitOpError("cannot lower the Loom host launch function");
-  grid->setLinkage(LLVM::Linkage::Internal);
+  auto grid = compiled.grid.release();
+  builder.insert(grid);
+  grid.setLinkage(LLVM::Linkage::Internal);
   auto bytes = builder.getStringAttr(
-      llvm::toStringRef(llvm::ArrayRef<uint8_t>(compiled->image)));
+      llvm::toStringRef(llvm::ArrayRef<uint8_t>(compiled.image)));
   auto image = LLVM::GlobalOp::create(
       builder, op.getLoc(),
       LLVM::LLVMArrayType::get(builder.getI8Type(), bytes.size()),
       /*isConstant=*/true, LLVM::Linkage::Internal, base + "_image", bytes,
       /*alignment=*/16);
   CompiledSymbols symbols;
-  symbols.grid = table.insert(*grid).str();
+  symbols.grid = table.insert(grid).str();
   symbols.image = table.insert(image).str();
   return symbols;
 }
 
+class PackedMatmulPlan final : public CompilePlan {
+public:
+  explicit PackedMatmulPlan(std::filesystem::path package)
+      : package(std::move(package)) {}
+
+  llvm::Error addOperations(ArrayRef<Operation *> operations,
+                            CompileSession &session) {
+    std::map<RecipeCompiler *, size_t> indices;
+    for (Operation *operation : operations) {
+      auto op = cast<PackedMatmulOp>(operation);
+      unsigned bits =
+          cast<MemRefType>(op.getInput().getType()).getElementTypeBitWidth();
+      auto spec = projectionSpec(op, session.getTarget(),
+                                 *decoderFormat(op.getEncoding()),
+                                 bits == 16 ? "f16" : "f32");
+      auto invocation = makePackedInvocation(package, spec);
+      if (!invocation)
+        return invocation.takeError();
+      auto *work = session
+                       .internRecipe(package, HIP_LOOM_PACKAGE_ID,
+                                     std::move(*invocation))
+                       .first;
+      auto [it, inserted] = indices.try_emplace(work, specs.size());
+      if (inserted) {
+        firstUse.push_back(op);
+        specs.push_back(std::move(spec));
+        workItems.push_back(work);
+        auto &product = cachedProducts.emplace_back();
+        if (!session.lookup(work,
+                            [&](RecipeOutputs &&outputs) {
+                              auto assembled =
+                                  buildProduct(package, specs.back(), outputs,
+                                               op.getLoc(), it->second);
+                              if (!assembled) {
+                                llvm::consumeError(assembled.takeError());
+                                return false;
+                              }
+                              product.emplace(std::move(*assembled));
+                              return true;
+                            }) &&
+            session.schedule(work))
+          planned.push_back({work, operation});
+      }
+      ops.push_back(operation);
+      operationProducts.push_back(it->second);
+    }
+    return llvm::Error::success();
+  }
+
+  ArrayRef<PlannedProduct> getProducts() const override { return planned; }
+
+  LogicalResult materialize(CompileSession &session) override {
+    SmallVector<CompiledSymbols> products;
+    for (auto [index, work] : llvm::enumerate(workItems)) {
+      auto &product = cachedProducts[index];
+      if (!product) {
+        auto outputs = work->collect();
+        if (!outputs)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(outputs.takeError());
+        auto location = firstUse[index].getLoc();
+        auto assembled =
+            buildProduct(package, specs[index], *outputs, location, index);
+        if (!assembled)
+          return firstUse[index].emitOpError("Loom compilation failed: ")
+                 << llvm::toString(assembled.takeError());
+        product.emplace(std::move(*assembled));
+        session.stage(work, std::move(*outputs),
+                      [package = package, spec = specs[index], location,
+                       index = index](const RecipeOutputs &existing) {
+                        auto other = buildProduct(package, spec, existing,
+                                                  location, index);
+                        if (other)
+                          return true;
+                        llvm::consumeError(other.takeError());
+                        return false;
+                      });
+      }
+      products.push_back(addCompiledProjection(
+          firstUse[index], session.getModule(), *product, index));
+    }
+    for (auto [op, index] : llvm::zip_equal(ops, operationProducts)) {
+      op->setAttr(
+          "hip.packed.image",
+          FlatSymbolRefAttr::get(op->getContext(), products[index].image));
+      op->setAttr(
+          "hip.packed.grid",
+          FlatSymbolRefAttr::get(op->getContext(), products[index].grid));
+    }
+    return success();
+  }
+
+private:
+  SmallVector<Operation *> ops;
+  std::filesystem::path package;
+  SmallVector<PackedMatmulOp> firstUse;
+  SmallVector<ProjectionSpec> specs;
+  SmallVector<size_t> operationProducts;
+  SmallVector<RecipeCompiler *> workItems;
+  SmallVector<std::optional<PackedProduct>> cachedProducts;
+  SmallVector<PlannedProduct> planned;
+};
+
 /// Packed matmul as a Loom operator: it owns hip.matmul_packed, compiles one
-/// product per (encoding, N, K, storage bits) and lowers the operations to
+/// image per distinct recipe invocation and lowers the operations to
 /// wrap_packed_matmul.
 class PackedMatmulProvider final : public OperatorProvider {
 public:
@@ -157,39 +274,15 @@ public:
     return {};
   }
 
-  LogicalResult compile(ArrayRef<Operation *> ops,
-                        CompileSession &session) const override {
-    // One product per (encoding, N, K, storage bits).
-    using Key = std::tuple<std::string, int64_t, int64_t, unsigned>;
-    std::map<Key, CompiledSymbols> products;
-    std::optional<fs::path> package;
-    for (Operation *operation : ops) {
-      auto op = cast<PackedMatmulOp>(operation);
-      unsigned bits =
-          cast<MemRefType>(op.getInput().getType()).getElementTypeBitWidth();
-      Key key{op.getEncoding().str(), op.getN(), op.getK(), bits};
-      auto it = products.find(key);
-      if (it == products.end()) {
-        if (!package) {
-          auto installed = verifiedCompilerPackage();
-          if (!installed)
-            return op.emitOpError() << llvm::toString(installed.takeError());
-          package = std::move(*installed);
-        }
-        auto symbols = compileProjection(
-            op, session.getModule(), session.getTarget(),
-            *decoderFormat(op.getEncoding()), bits == 16 ? "f16" : "f32",
-            products.size(), *package);
-        if (failed(symbols))
-          return failure();
-        it = products.emplace(key, std::move(*symbols)).first;
-      }
-      op->setAttr("hip.packed.image",
-                  FlatSymbolRefAttr::get(op.getContext(), it->second.image));
-      op->setAttr("hip.packed.grid",
-                  FlatSymbolRefAttr::get(op.getContext(), it->second.grid));
-    }
-    return success();
+  llvm::Expected<std::unique_ptr<CompilePlan>>
+  plan(ArrayRef<Operation *> ops, CompileSession &session) const override {
+    auto package = verifiedCompilerPackage();
+    if (!package)
+      return package.takeError();
+    auto plan = std::make_unique<PackedMatmulPlan>(std::move(*package));
+    if (auto error = plan->addOperations(ops, session))
+      return error;
+    return std::unique_ptr<CompilePlan>(std::move(plan));
   }
 
   void populateLoweringPatterns(const LLVMTypeConverter &converter,

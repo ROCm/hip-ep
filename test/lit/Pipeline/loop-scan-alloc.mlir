@@ -10,7 +10,7 @@
 // and is not freed.
 //===----------------------------------------------------------------------===//
 
-// RUN: hip-mlir-opt --onnx-to-hip-pipeline %s | FileCheck %s
+// RUN: hip-mlir-opt --onnx-to-hip-pipeline --hip-verify-pool-domains %s | FileCheck %s
 
 module {
   func.func @main_graph(%A: tensor<4xf32>) -> tensor<?x4xf32> {

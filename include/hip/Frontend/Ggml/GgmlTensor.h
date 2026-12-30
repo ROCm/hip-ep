@@ -28,8 +28,7 @@ inline constexpr int kMaxDims = 4;
 inline constexpr int kMaxSources = 10;
 inline constexpr int kOpParams = 16;
 
-/// ggml's tensor flags, as a description carries them.
-inline constexpr int32_t kFlagInput = 1;
+/// ggml's tensor flag a description carries: read after the split.
 inline constexpr int32_t kFlagOutput = 2;
 
 /// A tensor of a split: its metadata, never its data.
