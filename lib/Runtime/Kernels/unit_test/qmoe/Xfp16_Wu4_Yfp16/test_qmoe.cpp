@@ -1415,8 +1415,11 @@ int main(int argc, char **argv) {
 #define hip_qmoe_decode_geglu_supports_shape utGegluSupportsShape
 #define hip_qmoe_decode_geglu utGegluDecode
 #include "../../../../real/qmoe.cpp"
-int qmoe_expert_cache_bind(RuntimeState *, const hipdnn_qmoe_offload_t *,
-                           int64_t, const void *[6], const QMoEExpertHook **) {
+int qmoe_expert_cache_run(RuntimeState *, const hipdnn_qmoe_offload_t *,
+                          int64_t,
+                          int (*)(void *, const void *const[6],
+                                  const QMoEExpertHook *),
+                          void *) {
   return -1;
 }
-void qmoe_expert_cache_release(RuntimeState *) {}
+bool qmoe_expert_cache_planned(const RuntimeState *) { return true; }

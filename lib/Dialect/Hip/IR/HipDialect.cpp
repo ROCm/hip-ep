@@ -27,6 +27,7 @@
 #include "hip/Dialect/Hip/IR/HipShapeUtils.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 using namespace mlir;
@@ -147,6 +148,32 @@ LogicalResult PackedViewOp::verify() {
                << sourceType.getNumElements() << " elements";
     }
   }
+  return success();
+}
+
+LogicalResult IsContiguousOp::verify() {
+  if (!isa<MemRefType>(getSource().getType()))
+    return emitOpError("requires a ranked memref source");
+  int64_t alignment = getAlignment();
+  if (alignment <= 0 || !llvm::isPowerOf2_64(alignment))
+    return emitOpError("alignment must be a positive power of two");
+  return success();
+}
+
+Value ContiguousAliasOp::getViewSource() { return getSource(); }
+
+LogicalResult ContiguousAliasOp::verify() {
+  auto sourceType = dyn_cast<MemRefType>(getSource().getType());
+  auto resultType = dyn_cast<MemRefType>(getResult().getType());
+  if (!sourceType || !resultType)
+    return emitOpError("requires ranked memref source and result");
+  if (!resultType.getLayout().isIdentity())
+    return emitOpError("requires an identity-layout result");
+  if (sourceType.getShape() != resultType.getShape() ||
+      sourceType.getElementType() != resultType.getElementType() ||
+      sourceType.getMemorySpace() != resultType.getMemorySpace())
+    return emitOpError(
+        "source and result shape, element type and memory space must match");
   return success();
 }
 
@@ -633,6 +660,40 @@ LogicalResult IfOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
   return success();
 }
 
+LogicalResult IfResultDimOp::verify() {
+  if (getResultIndexAttr().getInt() < 0)
+    return emitOpError("result_index must be non-negative, got ")
+           << getResultIndexAttr().getInt();
+  if (getDimAttr().getInt() < 0)
+    return emitOpError("dim must be non-negative, got ")
+           << getDimAttr().getInt();
+  return success();
+}
+
+LogicalResult
+IfResultDimOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  for (auto [role, sym] : {std::make_pair("then_func", getThenFuncAttr()),
+                           std::make_pair("else_func", getElseFuncAttr())}) {
+    auto fn = symbolTable.lookupNearestSymbolFrom<func::FuncOp>(*this, sym);
+    if (!fn)
+      return emitOpError() << role << " '" << sym.getValue()
+                           << "' does not reference a func.func";
+    ArrayRef<Type> results = fn.getFunctionType().getResults();
+    int64_t idx = getResultIndexAttr().getInt();
+    if (idx < 0 || idx >= static_cast<int64_t>(results.size()))
+      return emitOpError("result_index ")
+             << idx << " is out of range: " << sym.getValue() << " returns "
+             << results.size() << " values";
+    int64_t dim = getDimAttr().getInt();
+    if (auto ty = dyn_cast<RankedTensorType>(results[idx]))
+      if (dim < 0 || dim >= ty.getRank())
+        return emitOpError("dim ")
+               << dim << " is out of range for result " << idx << " of "
+               << sym.getValue() << " (" << ty << ")";
+  }
+  return success();
+}
+
 LogicalResult
 IfOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
                        ValueRange operands, DictionaryAttr attributes,
@@ -1085,6 +1146,51 @@ void ConvTransposeOp::getEffects(
 // ReduceProductOp: ins(lhs, rhs), outs(output)
 // Sum or mean of lhs * rhs along one run of axes
 //===----------------------------------------------------------------------===//
+
+MutableOperandRange SinkhornNormOp::getDpsInitsMutable() {
+  return getOutputMutable();
+}
+
+void SinkhornNormOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  emitDpsMemoryEffects(getDpsInputOperands(), getDpsInitsMutable(), effects);
+}
+
+LogicalResult SinkhornNormOp::verify() {
+  if (failed(verifyDpsComputeOp(*this, {getInput(), getOutput()},
+                                /*numInits=*/1)))
+    return failure();
+
+  auto inputType = dyn_cast<ShapedType>(getInput().getType());
+  auto outputType = dyn_cast<ShapedType>(getOutput().getType());
+  if (!inputType || !outputType || !inputType.hasRank() ||
+      !outputType.hasRank() || inputType.getRank() != 4 ||
+      outputType.getRank() != 4)
+    return emitOpError("expected rank-4 input and output");
+  if (inputType.getShape() != outputType.getShape() ||
+      inputType.getElementType() != outputType.getElementType() ||
+      !inputType.getElementType().isF16())
+    return emitOpError("expected same-shaped FP16 input and output");
+  if (inputType.getDimSize(2) != 4 || inputType.getDimSize(3) != 4)
+    return emitOpError("expected trailing dimensions 4x4");
+  if (getIterations() <= 0)
+    return emitOpError("iterations must be positive");
+  auto axes = getAxesAttr();
+  if (!axes)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  ArrayRef<int64_t> axisValues = axes.asArrayRef();
+  if (axisValues.size() != 2 || axisValues[0] != 2 || axisValues[1] != 3)
+    return emitOpError("axes must be the alternating pair [2, 3]");
+  const int64_t epsilonBits = getEpsilonBits();
+  if (epsilonBits < 0 || epsilonBits > 0xffff)
+    return emitOpError("epsilon_bits must fit in a binary16 value");
+  const uint16_t epsilon = static_cast<uint16_t>(epsilonBits);
+  if ((epsilon & 0x8000u) != 0 || (epsilon & 0x7fffu) == 0 ||
+      (epsilon & 0x7c00u) == 0x7c00u)
+    return emitOpError("epsilon_bits must encode a finite positive value");
+  return success();
+}
 
 MutableOperandRange ReduceProductOp::getDpsInitsMutable() {
   return getOutputMutable();
@@ -1916,6 +2022,8 @@ static LogicalResult verifyQuantOutputs(OpT op, Value source,
 LogicalResult SkipRmsNormOp::verify() {
   if (getOutputs().empty())
     return emitOpError("expected at least one output");
+  if (getRoundSum() && !getQuantOutputs().empty())
+    return emitOpError("round_sum excludes quant_outputs");
   return verifyQuantOutputs(*this, getOutputs()[0]);
 }
 
@@ -2288,9 +2396,8 @@ LogicalResult GatedRmsNormOp::verify() {
   }
   auto gateType = dyn_cast<ShapedType>(getGate().getType());
   if (!gateType || !gateType.hasRank() ||
-      gateType.getShape() != inputType.getShape() ||
-      gateType.getElementType() != inputType.getElementType()) {
-    return emitOpError("gate shape and element type must match the input");
+      gateType.getShape() != inputType.getShape()) {
+    return emitOpError("gate shape must match the input");
   }
   int64_t last = inputType.getDimSize(inputType.getRank() - 1);
   int64_t groupWidth = scaleType.getDimSize(0);
@@ -4748,20 +4855,34 @@ void GemmOp::getEffects(
 //===----------------------------------------------------------------------===//
 
 MutableOperandRange LinearAttentionOp::getDpsInitsMutable() {
-  // Operand segments:
-  //   ctx(1), query(1), key(1), value(1),
-  //   past_state(0|1), decay(0|1), beta(0|1),
-  //   output(1), present_state(1)
-  unsigned numInputs = 4; // ctx, query, key, value
-  if (getPastState())
-    ++numInputs;
-  if (getDecay())
-    ++numInputs;
-  if (getBeta())
-    ++numInputs;
+  return MutableOperandRange(
+      *this, /*start=*/getOutputMutable().getOperandNumber(), /*length=*/2);
+}
 
-  // DPS inits: output, present_state (always 2)
-  return MutableOperandRange(*this, /*start=*/numInputs, /*length=*/2);
+LogicalResult LinearAttentionOp::verify() {
+  Value bias = getDecayBias();
+  Value scale = getDecayScale();
+  if (!bias && !scale)
+    return success();
+  if (!bias || !scale || !getDecay())
+    return emitOpError("decay_bias and decay_scale require each other and "
+                       "decay");
+  auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
+  int64_t heads = static_cast<int64_t>(getKvNumHeads());
+  for (Value v : {bias, scale})
+    if (shaped(v).getRank() != 1 || shaped(v).getDimSize(0) != heads ||
+        !shaped(v).getElementType().isF32())
+      return emitOpError("decay_bias and decay_scale must be [kv_num_heads] "
+                         "f32");
+  ShapedType decay = shaped(getDecay());
+  int64_t last = decay.getRank() ? decay.getDimSize(decay.getRank() - 1) : 0;
+  if (last != heads)
+    return emitOpError("a gated decay must be per head [B, T, kv_num_heads]");
+  if (decay.getElementType() != shaped(getQuery()).getElementType())
+    return emitOpError("a gated decay has the query element type");
+  if (!shaped(getPresentState()).getElementType().isF32())
+    return emitOpError("a gated decay requires an f32 state");
+  return success();
 }
 
 void LinearAttentionOp::getEffects(

@@ -54,7 +54,22 @@ description of any other ggml minor version. ggml 1.3 adds sources to some
 operations. A `MUL_MAT`'s or `MUL_MAT_ID`'s quantization scales (dense F32)
 are read by the emitter: the weight's multiplies the product - an expert's
 scale picked by each route's expert, as GGML's `GET_ROWS` of it - and the
-input's, which cancels, is left out. No lowering reads a `FLASH_ATTN_EXT`'s
+input's, which cancels, is left out. Their precisions (`ggml_prec_set_acc`,
+`ggml_prec_set_src`) choose the product (`MulMatProducts.h`): each product
+the lowering can compute states the ggml_prec ranks it converts its
+activations and its result to - f32 rows (`F32`), many rows by an f16 weight
+scaled into f16 and back (`ScaledF16`: nothing overflows, but values far below
+a row's largest lose their precision, f16's range row by row), an encoder's
+rows and result in f16 or bf16 (`F16`, `BF16`, an f16 weight narrowed to bf16
+for the latter), rows quantized to Q8_1 (`Q8`) - and a node takes the fastest product
+of its weight that keeps both precisions. The backend admits a node and the
+lowering picks its product by that one table (an f32 product by an f16
+weight of rows that may be many widens the weight before the runtime's
+product, which would otherwise scale them into f16; a decode step's few
+rows read the f16 weight as stored, in f32); a
+node no product keeps (activations kept above Q8 by a quantized weight) or
+with a precision GGML does not define is left to ggml-hip. No lowering reads a
+`FLASH_ATTN_EXT`'s
 bias or a `GATED_DELTA_NET`'s replay of pending tokens, and the library
 refuses a node that has one.
 
@@ -99,7 +114,10 @@ attention sinks, the key and value widths of llama.cpp's tile kernel,
 whose first columns are its values, with any number of query heads a key head;
 unmasked - an image's attention over all its patches, its keys and values f16
 copies or not - as the execution provider's token-major flash prefill,
-`hip.multi_head_attention`),
+`hip.multi_head_attention`; a query that is no dense tensor, its heads read
+out of wider rows such as a fused QKV projection's, is taken as it lies and
+copied into dense rows where it is read, by `hip-promote-strided-operands`;
+keys and values read in place, a KV cache window, must be dense),
 the views (`VIEW`, `RESHAPE`, `PERMUTE`, `TRANSPOSE`), a router's `SOFT_MAX`,
 `ARGSORT`, `TOP_K` (more than 32 a row of F32 by a radix selection, others by
 sorting each row whole; as many as the row, each row's indices), `SUM_ROWS`,
@@ -206,7 +224,21 @@ caches from attention over a single cache.
    code, and its signature is listed in `d<dynamic signature>.static`: the
    latest of those (`HIPEP_BACKEND_PRELOAD_SIZES`, 8; 0 none) are loaded with
    the structure's dynamic-shape code - when a reserved graph is prepared,
-   not in the first run of that size. A split that could be compiled neither with dynamic shapes nor
+   not in the first run of that size. The context's first run (llama.cpp's
+   warm-up step, as the model loads) then runs once each other split handed
+   out before it - a reserved graph's: the prompt's - that has not run, so
+   what code does the first time it runs a split of the sizes (kernels'
+   code objects loaded, hipBLASLt's kernels of a type, its pools grown) is
+   done before a request's first step, not in it. That run reads the weights
+   where the first run read them, zeros for every other tensor (each index,
+   position or other input apart from the caches and states it updates, so
+   that no write can make one out of range), and masks that hide every cache
+   slot but the first (an attention's over a whole context would take
+   seconds), and writes into a buffer of its own: no tensor of the caller's
+   changes. A split reading a weight the first run did not (by name, of the
+   same type, extents and strides: a context serves every model on its
+   device, and their weights' names repeat), or needing more than 1 GiB
+   besides its weights, is not warmed up. A split that could be compiled neither with dynamic shapes nor
    with its own refuses its structure: a split of it at another size runs
    on ggml-hip without a compile. The cache keeps only what the compiler
    refused (`<signature>.failed`, `d<dynamic signature>.failed`,
@@ -241,7 +273,14 @@ caches from attention over a single cache.
    threads; early, `hipep_backend_prepare`), and each code in a JITDylib of
    its own linking against it (`LlvmIrJit::createSharingRuntime`: a code's
    load is its own bitcode's compile, without an optimizing code generator -
-   host code that hands tensors to kernels - not the runtime's again), and run
+   host code that hands tensors to kernels - not the runtime's again). As a
+   split of a graph without state (an encoder's) is found or compiled, a
+   background product of each hipBLASLt type its products by dense weights
+   run - the products the lowering picks by their precisions
+   (`MulMatProducts.h`): f16 or bf16, or f32 for a weight widened - loads
+   hipBLASLt's kernels for it (`BlasWarmup.cpp`), which hipBLASLt would
+   otherwise load in the encoder's first product of the type; closing the
+   library waits for them. The code is run
    through the artifact ABI (`inference_init`, `inference_compute`, the output
    allocator) on the split's tensors where ggml put them - inputs read in
    place, outputs written to their tensors' memory (first to a buffer of the
@@ -418,7 +457,7 @@ kernels (`lib/Runtime/Kernels/hip/kquant`, `token_major_gqa`,
 | `hip.kquant_mul_mat_id_q8_1` | each route by its expert's matrix (MUL_MAT_ID; MMQ over expert-sorted rows for a prompt), with the expert's bias (ADD_ID) |
 | `hip.kquant_mul_mat_id_swiglu_q8_1` | the experts' gate and up projections, their biases and their SwiGLU, SWIGLU_OAI or GEGLU; the gate and up rows of one fused gate-up weight too |
 | `hip.kquant_mul_mat_id_weighted_sum_q8_1` | the experts' down projections and biases summed by the routes' weights, plus a shared expert's output - or its down projection (Q8_0), made here |
-| `hip.row_program` | a chain of row-wise ops - RMS and mean-centred norms, products by weight vectors and scalars, sums of rows, GELU, F32, F16 and Q8_1 stores, F32 or F16 rows read - in one launch, the rows in registers throughout |
+| `hip.row_program` | a chain of row-wise ops - RMS and mean-centred norms, products by weight vectors and scalars, sums of rows, GELU, minima and maxima by scalars (clamps), F32, F16 and Q8_1 stores, F32 or F16 rows read - in one launch, the rows in registers throughout |
 | `hip.prefetch` | a projection's leading weights read into the last-level cache on a side stream while latency-bound work runs (read-only buffer from GGML conversion) |
 | `hip.token_major_gqa` | grouped-query attention over a token-major F16 KV cache under an additive mask, with attention sinks, its values the cache's or the keys' first columns (the matrix-core kernel for prompts and for a decode step of many query heads a key head, its keys split over blocks; a streaming decode kernel for other decode steps of keys and values of one width - blocks of contiguous cache rows of every KV head, read a stage ahead, stages the mask hides skipped; llama.cpp's tile kernel for the rest) |
 | `hip.set_rows` | rows written into a cache or state at row indices, rounded to its type as they are written, and rotated first when a RoPE's only reader is the write (a key cache's update); a state written twice in one step is written in place, and rows gathered from a range of its columns are gathered whole, so no step copies a state |
@@ -439,8 +478,10 @@ The packed-weight kernels read the K-quants Q4_K, Q5_K and Q6_K with products
 of their own and every other format through one decoder of 32 values
 (`kquant_group_view.h`); MMQ takes every format but IQ1_M, and a K of 32-value
 blocks that is no whole number of its 256-value steps with its last step
-shifted back to end with the rows. A dense product of few tiles over a long K is
-split over K: each part a sample of the launch, its sums in the MMQ scratch,
+shifted back to end with the rows. A tile narrower than the widest reads a
+step's first activations before it stores the step's weights, so both are one
+trip to memory (not for formats whose loaders read a lookup table). A dense
+product of few tiles over a long K is split over K: each part a sample of the launch, its sums in the MMQ scratch,
 added after in part order (the scratch sized for them too). An ADD_ID of an
 expert product's bias is
 converted to a gather and an add, which `KQuantMoeFusion.cpp` folds into the
@@ -466,14 +507,22 @@ is there, so work only moves earlier; a sandwich-norm block's post-norms,
 residual adds, layer scale and the next norm's quantization become one launch.
 
 An encoder's products by f16 weights - a graph without state, its rows dynamic
-or at least 64 - are f16 products (`MatmulConversion.cpp`): the rows are
+or at least 64 - are f16 products where their precisions allow one
+(`MulMatProducts.h`; BF16 accumulation asks for more range than f16's and
+takes a bf16 product, the weight narrowed to bf16, as ggml-hip computes it):
+the rows are
 narrowed to f16 and the product, hipBLASLt's f16 GEMM, is widened back. Those
 conversions join the row programs around the product: the norm, bias or GELU
 before it stores f16 rows, and the bias, GELU or residual add after it reads
 the f16 product; an f16 product reshaped and narrowed again (attention's keys
-and values) is the f16 product reshaped. Layer norms and GELU, and widths not a
-multiple of 32, join a program only next to such a conversion, so a decoder's
-row programs are as before.
+and values) is the f16 product reshaped. A clamp (Gemma 4's clippable
+projections clamp each product's operand and result) is a minimum and a
+maximum by scalars in the same programs, and repeats of an elementwise op of
+the same rows by the same values (one norm's rows clamped alike for the
+query, key and value products) are computed once. Layer norms and GELU, and
+widths not a multiple of 32, join a program only next to such a conversion,
+directly or through a few elementwise ops (a GELU between clamps), so a
+decoder's row programs are as before.
 
 At the end of `convert-ggml-to-hip`, the scheduler inserts a read-only
 `bufferization.to_buffer` for each eligible weight and a prefetch of the next dense
@@ -543,4 +592,5 @@ with every split run by compiled code.
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |
 | `HIPEP_BACKEND_PROFILE=1` | where the time went (ggml-hip) |
 | `HIPEP_BACKEND_COMPILE=0` | code from the cache only |
+| `HIPEP_BACKEND_WARMUP=0` | no warm-up run of the splits not run yet at the first run |
 | `HIPEP_BACKEND_DUMP=1` | each compile also keeps, beside its code, the `ggml` module it compiled (`model.ggml.mlir`), the split's description (`split.json`) and the compiler's constants manifest (`model.constants.json`); a compile that fails is kept in `<key>.refused-dump.<n>/` |

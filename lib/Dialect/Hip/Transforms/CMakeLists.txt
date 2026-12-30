@@ -25,6 +25,7 @@ add_library(HipDialectTransforms STATIC
   # Native C++ rewrites driven by hip-fusion-transform alongside the PDLL
   # ones. Each is a .hpp/.cpp pair so that HipFusionTransform.cpp, which
   # instantiates the driver, only ever sees their populate declarations.
+  fusion_pattern/linear_attention_cast_fold.cpp
   fusion_pattern/linear_attention_group_fold.cpp
   fusion_pattern/matmul_nbits_group.cpp
   fusion_pattern/mla_attention_fusion.cpp
@@ -38,6 +39,7 @@ add_library(HipDialectTransforms STATIC
   fusion_pattern/runtime_shape.cpp
   fusion_pattern/swiglu_fusion.cpp
   fusion_pattern/scaled_masked_softmax_fusion.cpp
+  fusion_pattern/sinkhorn_norm_fusion.cpp
   fusion_pattern/decomposed_attention_fusion.cpp
   fusion_pattern/transpose_removal/transpose_removal.cpp
   fusion_pattern/vision_attention_fusion.cpp
@@ -46,7 +48,9 @@ add_library(HipDialectTransforms STATIC
   AssignOpStateSlots.cpp
   BufferUtils.cpp
   CollectPoolMetadata.cpp
+  DeclarePoolBounds.cpp
   DecomposeConvTranspose.cpp
+  UnpackAttentionInputs.cpp
   ExternalizeConstants.cpp
   FixLoopAccumulatorOffset.cpp
   FoldBatchNorm.cpp
@@ -81,6 +85,7 @@ add_library(HipDialectTransforms STATIC
   RecognizeNearestUpsample.cpp
   RelaxMultiDynExpandShape.cpp
   ResolveExternConstants.cpp
+  ResolveIfResultDims.cpp
   ResolveMemRefDims.cpp
   ResolvePoolDomainConflicts.cpp
   ResolveTensorDims.cpp

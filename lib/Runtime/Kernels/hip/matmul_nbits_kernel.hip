@@ -18,6 +18,9 @@
  *      with double-buffered shared memory, grid swizzling, and inline-asm
  *      batched dequant. Requires gfx11xx/gfx12xx.
  *
+ *   1a. Direct-B WMMA for 8..16 int4 rows (Section 2b-smallm-dense), ahead
+ *      of 1 and 2: one weight read per 16-row tile, no LDS staging.
+ *
  *   2. GEMV col-major path (batch==1, K%32==0, 1 < M < kWmmaMinM):
  *      Transposes A/C internally. K-parallel reduction GEMV with
  *      COL_MAJOR=true, autotuned (BLOCK_SIZE, TILE_N). One block per row,
@@ -4028,11 +4031,9 @@ static const int* findDp4aGroupConfig(const Dp4aGroupKey& key) {
 // HIPDNN_EP_MATMUL_DP4A_CFG takes the seed as is, as it pins every other dp4a
 // GEMV. Otherwise the candidates are timed, in lookup mode too: the LUT has no
 // group shapes, and decode measured slower on the seed alone than on the timed
-// pick. Candidates keep the seed's block size and vary only tile_n: the block
-// size alone fixes the summation order, so while the seed itself is the same,
-// a timing that differs from run to run (other load, pinned clocks under a
-// profiler) changes speed, not the result. Another config replaces the seed
-// only when at least 5% faster. Segment order follows the graph, so the
+// pick. Another config replaces the seed only when at least 5% faster, so a
+// shape whose candidates time within noise keeps the same config, and the same
+// summation order, from run to run. Segment order follows the graph, so the
 // seed is the widest segment's rather than the first's: a narrow first
 // segment's config can leave the whole group slow yet under the 0.1 ms
 // floor below, where no candidate is timed.
@@ -4121,8 +4122,6 @@ static int getOrTuneDp4aGroupConfig(hipStream_t stream, const int8_t* a_qb,
     std::vector<int> cand{seed};
     if (seed_samples[kSeedSamples / 2] >= 0.1f) {
         for (int cid = 0; cid < kNumGemvConfigs; cid++) {
-            if (kGemvConfigs[cid].threads != kGemvConfigs[seed].threads)
-                continue;
             bool dup = false;
             for (int c : cand)
                 dup = dup || kernel_id(c) == kernel_id(cid);
@@ -6356,29 +6355,26 @@ __device__ __forceinline__ void smallmDequant8(uint32_t packed, uint32_t bias_pk
 constexpr int kSmallMZpFp16 = 1;
 constexpr int kSmallMZpU4 = 2;
 
+// Adds the wave's chunks [c0, c0 + cnt) (cnt <= CPW; FULL means cnt == CPW) to
+// acc. Shared by the one-run-per-wave kernels and the dense kernel, whose
+// waves walk a longer K range as several runs.
 template <int TM, int TN, int CPW, int DB, int DA, bool FULL, bool GATHER = false>
-__device__ __forceinline__ void SmallMWmmaImpl(
-    float* red, int M, int N, int K, int row0, int col0,
+__device__ __forceinline__ void SmallMWmmaAccum(
+    float8 (&acc)[TM][TN], int c0, int cnt, int M, int N, int row0, int col0,
     const _Float16* __restrict__ A, int lda,
     const unsigned char* __restrict__ B, int b_row_bytes,
     const _Float16* __restrict__ scales,
     const void* __restrict__ zeros, int zp_mode, int zp_stride,
-    const _Float16* __restrict__ bias,
     int group_shift, int num_groups_k,
-    _Float16* __restrict__ C, int ldc,
     const int32_t* __restrict__ a_row_ids = nullptr)
 {
     // Fragment words: a gfx11 lane holds the whole 16-wide K step (8 dwords of
     // fp16), a gfx12-style lane half of it (4 dwords).
     constexpr int FRAG_U32 = HIPDNN_WMMA_FRAG_ELEMS / 2;
-    constexpr int T = TM * TN;
 
     const int lid  = threadIdx.x & 31;
-    const int wid  = threadIdx.x >> 5;
     const int lane = lid & 15;
     const int k_off = hipdnn_wmma_k_off(lid >> 4);
-    const int c0 = wid * CPW;
-    const int cnt = FULL ? CPW : min(CPW, (K >> 5) - c0);
 
     // Source A rows, before the scale loads: waiting for a load also waits
     // for every load issued before it, so ids loaded after the scales would
@@ -6470,14 +6466,6 @@ __device__ __forceinline__ void SmallMWmmaImpl(
                 }
     };
 
-    float8 acc[TM][TN];
-#pragma unroll
-    for (int tm = 0; tm < TM; tm++)
-#pragma unroll
-        for (int tn = 0; tn < TN; tn++)
-#pragma unroll
-            for (int e = 0; e < 8; e++) acc[tm][tn][e] = 0.0f;
-
     constexpr int PRO = DB > DA ? DB : DA;
 #pragma unroll
     for (int j = 0; j < PRO && j < CPW; j++) {
@@ -6522,7 +6510,18 @@ __device__ __forceinline__ void SmallMWmmaImpl(
         if (j + DB < CPW) issueB(sb, j + DB);
         if (j + DA < CPW) issueA(sa, j + DA);
     }
+}
 
+// Sums the waves' acc through red ([waves][TM*TN][8][32] floats) and writes
+// rows [row0, row0 + TM*16) x columns [col0, col0 + TN*16) of C, plus bias.
+template <int TM, int TN>
+__device__ __forceinline__ void SmallMWmmaReduceStore(
+    float* red, const float8 (&acc)[TM][TN], int M, int N, int row0, int col0,
+    const _Float16* __restrict__ bias, _Float16* __restrict__ C, int ldc)
+{
+    constexpr int T = TM * TN;
+    const int lid = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
 #pragma unroll
     for (int t = 0; t < T; t++)
 #pragma unroll
@@ -6544,6 +6543,34 @@ __device__ __forceinline__ void SmallMWmmaImpl(
             C[static_cast<size_t>(row) * ldc + col] = static_cast<_Float16>(v);
         }
     }
+}
+
+// One run of CPW chunks per wave: wave w owns chunks [w * CPW, w * CPW + CPW).
+template <int TM, int TN, int CPW, int DB, int DA, bool FULL, bool GATHER = false>
+__device__ __forceinline__ void SmallMWmmaImpl(
+    float* red, int M, int N, int K, int row0, int col0,
+    const _Float16* __restrict__ A, int lda,
+    const unsigned char* __restrict__ B, int b_row_bytes,
+    const _Float16* __restrict__ scales,
+    const void* __restrict__ zeros, int zp_mode, int zp_stride,
+    const _Float16* __restrict__ bias,
+    int group_shift, int num_groups_k,
+    _Float16* __restrict__ C, int ldc,
+    const int32_t* __restrict__ a_row_ids = nullptr)
+{
+    const int c0 = static_cast<int>(threadIdx.x >> 5) * CPW;
+    const int cnt = FULL ? CPW : min(CPW, (K >> 5) - c0);
+    float8 acc[TM][TN];
+#pragma unroll
+    for (int tm = 0; tm < TM; tm++)
+#pragma unroll
+        for (int tn = 0; tn < TN; tn++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[tm][tn][e] = 0.0f;
+    SmallMWmmaAccum<TM, TN, CPW, DB, DA, FULL, GATHER>(
+        acc, c0, cnt, M, N, row0, col0, A, lda, B, b_row_bytes, scales, zeros,
+        zp_mode, zp_stride, group_shift, num_groups_k, a_row_ids);
+    SmallMWmmaReduceStore<TM, TN>(red, acc, M, N, row0, col0, bias, C, ldc);
 }
 
 // Ragged expert batch over a device-built row-tile list: blockIdx.y is a tile
@@ -6717,6 +6744,243 @@ extern "C" int hip_matmul_nbits_wmma_smallm_grouped(
 }
 
 #undef SMALLM_WMMA_CASES
+
+/* -----------------------------------------------------------------------
+ * Section 2b-smallm-dense: the direct-B WMMA core for a dense MatMulNBits of
+ * a few rows (8..16 by default: a block drafter's block, a wide verify call).
+ *
+ * The LDS-staged WMMA tiles this M range otherwise takes stream the weight at
+ * a fraction of the bus: their smallest tiles compute 32-64 rows whatever M
+ * is, keep little weight in flight per workgroup and wait on a barrier every
+ * K step. Here every row tile reads the weight once, straight into registers,
+ * as in the expert kernel above. What differs is K: a wave owns a contiguous
+ * range of `per` chunks and walks it as runs of CPW, so a long K (a down
+ * projection, or the context projection of a drafter) keeps at most 16 waves
+ * per workgroup instead of needing one wave per CPW chunks. Rows start at
+ * blockIdx.y * TM * 16; rows past M read zero and are not stored.
+ *
+ * B rows are num_groups_k * (group_size / 2) bytes apart, which is K / 2 only
+ * when group_size divides K.
+ * ----------------------------------------------------------------------- */
+template <int TM, int TN, int CPW, int DB, int DA, bool FULL>
+__global__ __launch_bounds__(512)
+void MatMulNBitsWMMA_SmallM_Dense(
+    int M, int N, int K, int per,
+    const _Float16* __restrict__ A,
+    const unsigned char* __restrict__ B, int b_row_bytes,
+    const _Float16* __restrict__ scales,
+    const void* __restrict__ zeros, int zp_mode, int zp_stride,
+    const _Float16* __restrict__ bias,
+    int group_shift, int num_groups_k,
+    _Float16* __restrict__ C)
+{
+    extern __shared__ float smallm_red[];
+    const int row0 = static_cast<int>(blockIdx.y) * TM * 16;
+    const int col0 = static_cast<int>(blockIdx.x) * TN * 16;
+    const int nchunk = K >> 5;
+    const int begin = static_cast<int>(threadIdx.x >> 5) * per;
+    const int end = min(nchunk, begin + per);
+    float8 acc[TM][TN];
+#pragma unroll
+    for (int tm = 0; tm < TM; tm++)
+#pragma unroll
+        for (int tn = 0; tn < TN; tn++)
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[tm][tn][e] = 0.0f;
+    for (int c0 = begin; c0 < end; c0 += CPW)
+        SmallMWmmaAccum<TM, TN, CPW, DB, DA, FULL>(
+            acc, c0, FULL ? CPW : min(CPW, end - c0), M, N, row0, col0, A, K,
+            B, b_row_bytes, scales, zeros, zp_mode, zp_stride, group_shift,
+            num_groups_k);
+    SmallMWmmaReduceStore<TM, TN>(smallm_red, acc, M, N, row0, col0, bias, C, N);
+}
+
+// (id, TM, TN, CPW, DB, DA). Register use grows with DB * TN (weight words in
+// flight) and DA * TM (activation words), so the wider tiles carry fewer
+// chunks in flight to stay spill-free under the 1024-VGPR budget of
+// gfx11-generic.
+#define SMALLM_DENSE_CASES(X)                                                 \
+    X(0, 1, 1, 8, 8, 2) X(1, 1, 2, 8, 8, 2) X(2, 1, 2, 12, 12, 2)             \
+    X(3, 1, 1, 6, 6, 2) X(4, 1, 1, 10, 10, 2) X(5, 1, 1, 18, 18, 2)           \
+    X(6, 2, 2, 8, 8, 1) X(7, 2, 1, 8, 8, 1) X(8, 2, 1, 18, 18, 1)
+
+static constexpr SmallMWmmaConfig kSmallMDenseConfigs[] = {
+#define SMALLM_DENSE_ENTRY(ID, TM, TN, CPW, DB, DA) {TM, TN, CPW, DB, DA},
+    SMALLM_DENSE_CASES(SMALLM_DENSE_ENTRY)
+#undef SMALLM_DENSE_ENTRY
+};
+static constexpr int kNumSmallMDenseConfigs = static_cast<int>(
+    sizeof(kSmallMDenseConfigs) / sizeof(kSmallMDenseConfigs[0]));
+
+// HIPDNN_EP_MATMUL_WMMA_SMALLM=0 keeps these rows on the paths they took
+// before (the A/B control); _MIN_M / _MAX_M move the row window; _CFG pins an
+// entry of kSmallMDenseConfigs; _WAVES caps the waves per workgroup.
+//
+// The default window is the rows of one 16-row tile, where every row tile
+// reads the weight once and no rows are computed in vain. With two row tiles
+// (17..32) the weight is read twice, and the 64-row LDS tile, which reads it
+// once, is faster on some shapes, so those rows stay opt-in. Rows the dp4a
+// kernels take (HIPDNN_EP_MATMUL_DP4A_MAX_M) stay on them: at a few rows they
+// are faster, and a group of projections shares one activation quantization.
+static bool smallMDenseEnabled() {
+    static const bool on = dp4aEnvInt("HIPDNN_EP_MATMUL_WMMA_SMALLM", 1) != 0;
+    return on;
+}
+static int smallMDenseMinM() {
+    static const int v = [] {
+        const int m = dp4aEnvInt("HIPDNN_EP_MATMUL_WMMA_SMALLM_MIN_M", 8);
+        return m < 2 ? 2 : m;
+    }();
+    return v;
+}
+static int smallMDenseMaxM() {
+    static const int v = [] {
+        const int m = dp4aEnvInt("HIPDNN_EP_MATMUL_WMMA_SMALLM_MAX_M", 16);
+        return m > 64 ? 64 : m;
+    }();
+    return v;
+}
+static int smallMDenseForcedConfig() {
+    static const int v = [] {
+        const int c = dp4aEnvInt("HIPDNN_EP_MATMUL_WMMA_SMALLM_CFG", -1);
+        return c >= 0 && c < kNumSmallMDenseConfigs ? c : -1;
+    }();
+    return v;
+}
+static int smallMDenseMaxWaves() {
+    static const int v = [] {
+        const int w = dp4aEnvInt("HIPDNN_EP_MATMUL_WMMA_SMALLM_WAVES", 16);
+        return w < 1 ? 1 : (w > 16 ? 16 : w);
+    }();
+    return v;
+}
+
+// From the sweep above. One row tile: a K long enough for several runs per
+// wave favours two column tiles with more chunks in flight; a very wide N two
+// column tiles, which halves how often the rows are re-read from L2.
+static int smallMDenseDefaultConfig(int64_t M, int64_t N, int64_t K) {
+    if (M <= 16) {
+        if (K >= 16384) return 2;
+        if (N >= 65536) return 1;
+        return 0;
+    }
+    return K <= 4096 ? 7 : 6;
+}
+
+struct SmallMDenseLaunch {
+    SmallMWmmaConfig c;
+    int waves, per, group_shift, ngk, b_row_bytes, zp_stride;
+    bool full;
+    size_t lds_bytes;
+};
+
+static bool smallMDensePlan(int cfg, int64_t M, int64_t N, int64_t K,
+                            int64_t block_size, int zp_packed_u4,
+                            SmallMDenseLaunch* p) {
+    if (hipdnn_device_is_wave64() || M <= 0 || N <= 0 || K <= 0 ||
+        (K % 32) != 0 || K > INT32_MAX || N > INT32_MAX || M > INT32_MAX ||
+        block_size < 32 || block_size > (1LL << 30) ||
+        (block_size & (block_size - 1)) != 0)
+        return false;
+    const int64_t ngk = (K + block_size - 1) / block_size;
+    if (ngk * (block_size / 2) > INT32_MAX) return false;
+    if (cfg < 0 || cfg >= kNumSmallMDenseConfigs) return false;
+    p->c = kSmallMDenseConfigs[cfg];
+    const int64_t nchunk = K / 32;
+    const int64_t tile = static_cast<int64_t>(p->c.tm) * p->c.tn;
+    int64_t waves = (nchunk + p->c.cpw - 1) / p->c.cpw;
+    waves = std::min<int64_t>(waves, smallMDenseMaxWaves());
+    waves = std::min<int64_t>(waves, (64 * 1024) / (tile * 256 * sizeof(float)));
+    if (waves < 1) return false;
+    // Whole runs per wave, so only the last wave can end on a partial run.
+    int64_t per = (nchunk + waves - 1) / waves;
+    per = (per + p->c.cpw - 1) / p->c.cpw * p->c.cpw;
+    p->per = static_cast<int>(per);
+    p->waves = static_cast<int>((nchunk + per - 1) / per);
+    // Runs start at multiples of CPW, so every run is whole when CPW divides
+    // the chunk count.
+    p->full = (nchunk % p->c.cpw) == 0;
+    p->lds_bytes = static_cast<size_t>(p->waves) * tile * 256 * sizeof(float);
+    p->group_shift = 0;
+    while ((32LL << p->group_shift) < block_size) p->group_shift++;
+    p->ngk = static_cast<int>(ngk);
+    p->b_row_bytes = static_cast<int>(ngk * (block_size / 2));
+    p->zp_stride = zp_packed_u4 ? (p->ngk + 1) / 2 : p->ngk;
+    return true;
+}
+
+static int forcedWmmaConfig();
+
+extern "C" int hip_matmul_nbits_wmma_smallm_config_count() {
+    return kNumSmallMDenseConfigs;
+}
+
+// A config pinned with HIPDNN_MATMUL_NBITS_WMMA_CFG keeps its rows on the
+// LDS-staged tile it names, so measurements of that tile are not redirected.
+extern "C" int hip_matmul_nbits_wmma_smallm_claims(int64_t M, int64_t N,
+                                                   int64_t K, int64_t bits,
+                                                   int64_t block_size,
+                                                   int64_t element_size_bytes) {
+    if (!smallMDenseEnabled() || bits != 4 || element_size_bytes != 2 ||
+        M < smallMDenseMinM() || M > smallMDenseMaxM() ||
+        forcedWmmaConfig() >= 0)
+        return 0;
+    const int forced = smallMDenseForcedConfig();
+    SmallMDenseLaunch p;
+    return smallMDensePlan(forced >= 0 ? forced
+                                       : smallMDenseDefaultConfig(M, N, K),
+                           M, N, K, block_size, 0, &p)
+               ? 1
+               : 0;
+}
+
+extern "C" int hip_matmul_nbits_wmma_smallm(
+    void* stream, int cfg, const void* A, const void* B, const void* scales,
+    const void* zero_points, int zp_packed_u4, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K, int64_t block_size) {
+    if (cfg < 0) cfg = smallMDenseForcedConfig();
+    if (cfg < 0) cfg = smallMDenseDefaultConfig(M, N, K);
+    SmallMDenseLaunch p;
+    if (!smallMDensePlan(cfg, M, N, K, block_size, zp_packed_u4, &p)) return -1;
+    const int zp_mode =
+        !zero_points ? 0 : zp_packed_u4 ? kSmallMZpU4 : kSmallMZpFp16;
+
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(
+        static_cast<unsigned>((N + p.c.tn * 16 - 1) / (p.c.tn * 16)),
+        static_cast<unsigned>((M + p.c.tm * 16 - 1) / (p.c.tm * 16)));
+    const dim3 block(static_cast<unsigned>(p.waves * 32));
+
+#define SMALLM_DENSE_LAUNCH_ONE(TM, TN, CPW, DB, DA, FULL)                      \
+    hipLaunchKernelGGL(                                                       \
+        HIP_KERNEL_NAME(MatMulNBitsWMMA_SmallM_Dense<TM, TN, CPW, DB, DA, FULL>), \
+        grid, block, p.lds_bytes, s, static_cast<int>(M), static_cast<int>(N), \
+        static_cast<int>(K), p.per, static_cast<const _Float16*>(A),          \
+        static_cast<const unsigned char*>(B), p.b_row_bytes,                  \
+        static_cast<const _Float16*>(scales), zero_points, zp_mode,           \
+        p.zp_stride, static_cast<const _Float16*>(bias), p.group_shift, p.ngk, \
+        static_cast<_Float16*>(C))
+#define SMALLM_DENSE_LAUNCH(ID, TM, TN, CPW, DB, DA)                            \
+    case ID:                                                                  \
+        if (p.full)                                                           \
+            SMALLM_DENSE_LAUNCH_ONE(TM, TN, CPW, DB, DA, true);               \
+        else                                                                  \
+            SMALLM_DENSE_LAUNCH_ONE(TM, TN, CPW, DB, DA, false);              \
+        break;
+    (void)hipGetLastError();
+    switch (cfg) { SMALLM_DENSE_CASES(SMALLM_DENSE_LAUNCH) }
+#undef SMALLM_DENSE_LAUNCH
+#undef SMALLM_DENSE_LAUNCH_ONE
+
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+        fprintf(stderr,
+                "[custom_kernels] hip_matmul_nbits_wmma_smallm failed: %s\n",
+                hipGetErrorString(err));
+    return static_cast<int>(err);
+}
+
+#undef SMALLM_DENSE_CASES
 
 // Tall row tiles over the same device-built tile list: one workgroup computes
 // a whole (expert, row0, rows) slot x BN columns with the LDS-staged core, so
@@ -7536,11 +7800,15 @@ static hipError_t scratchMalloc(T** ptr, size_t bytes) {
 // Grows a cached scratch buffer to `need` elements. Null when the device is
 // full; the buffer is then empty, so the next call tries again.
 template <typename T>
-static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
+static T* ensureScratch(T*& buf, size_t& elems, size_t need,
+                        hipError_t* status = nullptr) {
+    if (status) *status = hipSuccess;
     if (buf && elems >= need) return buf;
     if (buf) hipFree(buf);
     elems = 0;
-    if (scratchMalloc(&buf, need * sizeof(T)) != hipSuccess) return nullptr;
+    const hipError_t err = scratchMalloc(&buf, need * sizeof(T));
+    if (status) *status = err;
+    if (err != hipSuccess) return nullptr;
     elems = need;
     return buf;
 }
@@ -7549,8 +7817,15 @@ static T* ensureScratch(T*& buf, size_t& elems, size_t need) {
 static _Float16* g_dq_buf = nullptr;
 static size_t    g_dq_buf_elems = 0;
 
-static _Float16* ensureDqBuffer(int N, int K) {
-    return ensureScratch(g_dq_buf, g_dq_buf_elems, static_cast<size_t>(N) * K);
+static _Float16* ensureDqBuffer(int N, int K,
+                                const HipMatmulNbitsWorkspace* workspace,
+                                bool required) {
+    const size_t elems = static_cast<size_t>(N) * K;
+    if (workspace) {
+        return static_cast<_Float16*>(workspace->acquire(
+            workspace->context, elems * sizeof(_Float16), required));
+    }
+    return ensureScratch(g_dq_buf, g_dq_buf_elems, elems);
 }
 
 /* -----------------------------------------------------------------------
@@ -7662,13 +7937,14 @@ static int tuneWmmaConfig(
     const unsigned char* B,
     const _Float16* scales, const _Float16* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0)
+    _Float16* C, int ldc, bool has_zp, int b_row_bytes, const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
     hipEventCreate(&ev1);
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = b_row_bytes == 0
+        ? ensureDqBuffer(N, K, workspace, /*required=*/false) : nullptr;
 
     float best_ms = 1e30f;
     int   best_id = wmmaFallbackConfig(N, K, gs);
@@ -7818,7 +8094,8 @@ static int getOrTuneWmmaConfig(
     const unsigned char* B,
     const _Float16* scales, const _Float16* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0)
+    _Float16* C, int ldc, bool has_zp, int b_row_bytes = 0,
+    const HipMatmulNbitsWorkspace* workspace = nullptr)
 {
     const int forced = forcedWmmaConfig();
     // A forced config at a padded stride must still read B directly; the
@@ -7846,7 +8123,7 @@ static int getOrTuneWmmaConfig(
 
     int best = tuneWmmaConfig(stream, M, N, K, A, lda, B,
                                scales, zeros, gs, ngk, C, ldc, has_zp,
-                               b_row_bytes);
+                               b_row_bytes, workspace);
     wmma_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -9464,7 +9741,8 @@ static int tuneWmmaConfigU3(
     const unsigned char* B,
     const _Float16* scales, const unsigned char* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
@@ -9476,7 +9754,7 @@ static int tuneWmmaConfigU3(
     constexpr int ITERS  = 7;
 
     // Scratch fp16 buffer for the separate-dequant configs (fused=false).
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K, workspace, /*required=*/false);
 
     // --- Clock settle -------------------------------------------------------
     // Autotune compares configs by wall-time, so every config must be measured
@@ -9575,7 +9853,8 @@ static int getOrTuneWmmaConfigU3(
     const unsigned char* B,
     const _Float16* scales, const unsigned char* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     std::string key = wmmaU3CacheKey(M, N, K, gs, has_zp);
 
@@ -9586,7 +9865,7 @@ static int getOrTuneWmmaConfigU3(
         return it->second;
 
     int best = tuneWmmaConfigU3(stream, M, N, K, A, lda, B,
-                                 scales, zeros, gs, ngk, C, ldc, has_zp);
+                                 scales, zeros, gs, ngk, C, ldc, has_zp, workspace);
     wmma_u3_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -10184,7 +10463,8 @@ static int tuneWmmaConfigU2(
     const unsigned char* B,
     const _Float16* scales, const ZPT* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     hipEvent_t ev0, ev1;
     hipEventCreate(&ev0);
@@ -10195,7 +10475,7 @@ static int tuneWmmaConfigU2(
     constexpr int WARMUP = 2;
     constexpr int ITERS  = 7;
 
-    _Float16* dq_buf = ensureDqBuffer(N, K);
+    _Float16* dq_buf = ensureDqBuffer(N, K, workspace, /*required=*/false);
 
     // --- Clock settle (see tuneWmmaConfigU3 for rationale) ---------------
     {
@@ -10285,7 +10565,8 @@ static int getOrTuneWmmaConfigU2(
     const unsigned char* B,
     const _Float16* scales, const ZPT* zeros,
     int gs, int ngk,
-    _Float16* C, int ldc, bool has_zp)
+    _Float16* C, int ldc, bool has_zp,
+    const HipMatmulNbitsWorkspace* workspace)
 {
     // fp16 (fractional) and uint8 (integer) zero-points compile to distinct
     // kernels, so they must not share a tuned config.
@@ -10301,7 +10582,7 @@ static int getOrTuneWmmaConfigU2(
     int best = matmulNbitsLutWmmaConfigU2(M, N, K, gs, has_zp);
     if (best < 0)
         best = tuneWmmaConfigU2<ZPT>(stream, M, N, K, A, lda, B,
-                                   scales, zeros, gs, ngk, C, ldc, has_zp);
+                                   scales, zeros, gs, ngk, C, ldc, has_zp, workspace);
     wmma_u2_cache[key] = best;
 
     MATMUL_NBITS_AUTOTUNE_LOG(
@@ -10605,17 +10886,11 @@ extern "C" void hip_matmul_nbits_convert_scale_fp32_to_fp16(
 
 static _Float16* g_fp32cast_a_buf = nullptr;
 static size_t    g_fp32cast_a_elems = 0;
-static _Float16* ensureFp32CastABuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems, elems);
-}
 
 static _Float16* g_fp32cast_c_buf = nullptr;
 static size_t    g_fp32cast_c_elems = 0;
-static _Float16* ensureFp32CastCBuffer(size_t elems) {
-    return ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems, elems);
-}
 
-extern "C" int hip_matmul_nbits(
+extern "C" int hip_matmul_nbits_with_workspace(
     void* stream,
     const void* A,
     const void* B,
@@ -10630,7 +10905,8 @@ extern "C" int hip_matmul_nbits(
     int64_t element_size_bytes,
     int64_t zp_elem_size,
     const void* pre_unpacked_zp_u8,
-    const void* pre_unpacked_zp_fp16) {
+    const void* pre_unpacked_zp_fp16,
+    const HipMatmulNbitsWorkspace* workspace) {
   if (bits != 2 && bits != 3 && bits != 4 && bits != 8) {
     fprintf(stderr,
             "[custom_kernels] hip_matmul_nbits: only bits=2, bits=3, bits=4 "
@@ -10650,21 +10926,28 @@ extern "C" int hip_matmul_nbits(
     const int64_t a_elems = batch_count * M * K;
     const int64_t c_elems = batch_count * M * N;
 
-    _Float16* a_fp16 = ensureFp32CastABuffer(static_cast<size_t>(a_elems));
-    _Float16* c_fp16 = ensureFp32CastCBuffer(static_cast<size_t>(c_elems));
-    if (!a_fp16 || !c_fp16) {
+    hipError_t cast_alloc = hipSuccess;
+    _Float16* a_fp16 = ensureScratch(g_fp32cast_a_buf, g_fp32cast_a_elems,
+                                    static_cast<size_t>(a_elems), &cast_alloc);
+    _Float16* c_fp16 = a_fp16
+        ? ensureScratch(g_fp32cast_c_buf, g_fp32cast_c_elems,
+                        static_cast<size_t>(c_elems), &cast_alloc)
+        : nullptr;
+    if (!c_fp16) {
+      if (cast_alloc == hipSuccess) cast_alloc = hipErrorInvalidValue;
       fprintf(stderr,
-              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed\n");
-      return -1;
+              "[custom_kernels] hip_matmul_nbits: fp32 cast scratch alloc failed: %s\n",
+              hipGetErrorString(cast_alloc));
+      return static_cast<int>(cast_alloc);
     }
 
     launchCastFp32ToFp16(cast_stream, static_cast<const float*>(A), a_fp16, a_elems);
 
-    int rc = hip_matmul_nbits(
+    int rc = hip_matmul_nbits_with_workspace(
         stream, a_fp16, B, scales, zero_points, bias, c_fp16,
         M, N, K, batch_count, bits, block_size,
         /*element_size_bytes=*/2, zp_elem_size,
-        pre_unpacked_zp_u8, pre_unpacked_zp_fp16);
+        pre_unpacked_zp_u8, pre_unpacked_zp_fp16, workspace);
     if (rc != 0) return rc;
 
     launchCastFp16ToFp32(cast_stream, c_fp16, static_cast<float*>(output), c_elems);
@@ -10919,9 +11202,9 @@ extern "C" int hip_matmul_nbits(
         const auto* z_ptr = static_cast<const _Float16*>(z_u2);
         int cfg_id = getOrTuneWmmaConfigU2<_Float16>(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2<_Float16>(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda,
@@ -10931,9 +11214,9 @@ extern "C" int hip_matmul_nbits(
         const auto* z_ptr = static_cast<const unsigned char*>(z_u2);
         int cfg_id = getOrTuneWmmaConfigU2(
             hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+            s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
         _Float16* dq_buf = kWmmaU2Configs[cfg_id].fused
-                               ? nullptr : ensureDqBuffer(iN, iK);
+                               ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
         if (!kWmmaU2Configs[cfg_id].fused && !dq_buf)
           return static_cast<int>(hipErrorOutOfMemory);
         launchWmmaConfigU2(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11091,7 +11374,7 @@ extern "C" int hip_matmul_nbits(
       bool has_zp = (z_ptr != nullptr);
       int cfg_id = getOrTuneWmmaConfigU3(
           hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-          s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp);
+          s_ptr, z_ptr, gs, ngk, o_ptr, ldc, has_zp, workspace);
 
       CUSTOM_KERNELS_DEBUG_LOG(
           "[custom_kernels] hip_matmul_nbits: u3 WMMA M=%d N=%d K=%d "
@@ -11100,7 +11383,7 @@ extern "C" int hip_matmul_nbits(
           bias ? "yes" : "null", cfg_id);
 
       _Float16* dq_buf = kWmmaU3Configs[cfg_id].fused
-                             ? nullptr : ensureDqBuffer(iN, iK);
+                             ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
       if (!kWmmaU3Configs[cfg_id].fused && !dq_buf)
         return static_cast<int>(hipErrorOutOfMemory);
       launchWmmaConfigU3(cfg_id, hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
@@ -11165,6 +11448,19 @@ extern "C" int hip_matmul_nbits(
               hipGetErrorString(err));
     }
     return static_cast<int>(err);
+  }
+
+  // 8..16 rows: the direct-B WMMA kernel (Section 2b-smallm-dense). It reads
+  // packed uint4 zero points as they arrive, so it runs before the unpacked
+  // copies below are required and the caller need not build them.
+  if (batch_count == 1 && (K % 32 == 0) &&
+      hip_matmul_nbits_wmma_smallm_claims(M, N, K, bits, block_size,
+                                          element_size_bytes)) {
+    const bool zp_u4 = zero_points && zp_elem_size == 1;
+    const int rc = hip_matmul_nbits_wmma_smallm(
+        hip_stream, -1, A, B, scales, zero_points, zp_u4 ? 1 : 0, bias,
+        output, M, N, K, block_size);
+    if (rc != -1) return rc;
   }
 
   // Packed nibble ZPs [N, ceil(k_blocks/2)] must be unpacked before use:
@@ -11317,9 +11613,9 @@ extern "C" int hip_matmul_nbits(
 
     int wmma_cfg = getOrTuneWmmaConfig(hip_stream, iM, iN, K_pad, a_pad, K_pad,
                                        b_ptr, s_ptr, z_ptr, gs, ngk, out_ptr,
-                                       ldc, has_zp);
+                                       ldc, has_zp, /*b_row_bytes=*/0, workspace);
     _Float16* dq_buf =
-        kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad);
+        kWmmaConfigs[wmma_cfg].fused ? nullptr : ensureDqBuffer(iN, K_pad, workspace, /*required=*/true);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream, iM, iN, K_pad, a_pad, K_pad, b_ptr,
@@ -11374,10 +11670,10 @@ extern "C" int hip_matmul_nbits(
     bool has_zp = (z_ptr != nullptr);
     int wmma_cfg = getOrTuneWmmaConfig(
         hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
-        s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp);
+        s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp, /*b_row_bytes=*/0, workspace);
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
-                           ? nullptr : ensureDqBuffer(iN, iK);
+                           ? nullptr : ensureDqBuffer(iN, iK, workspace, /*required=*/true);
     if (!kWmmaConfigs[wmma_cfg].fused && !dq_buf)
       return static_cast<int>(hipErrorOutOfMemory);
     launchWmmaConfig(wmma_cfg, hip_stream,
@@ -11664,5 +11960,27 @@ extern "C" int hip_matmul_nbits(
             hipGetErrorString(err));
   }
   return static_cast<int>(err);
+}
+
+extern "C" int hip_matmul_nbits(
+    void* stream,
+    const void* A,
+    const void* B,
+    const void* scales,
+    const void* zero_points,
+    const void* bias,
+    void* output,
+    int64_t M, int64_t N, int64_t K,
+    int64_t batch_count,
+    int64_t bits,
+    int64_t block_size,
+    int64_t element_size_bytes,
+    int64_t zp_elem_size,
+    const void* pre_unpacked_zp_u8,
+    const void* pre_unpacked_zp_fp16) {
+  return hip_matmul_nbits_with_workspace(
+      stream, A, B, scales, zero_points, bias, output, M, N, K, batch_count,
+      bits, block_size, element_size_bytes, zp_elem_size, pre_unpacked_zp_u8,
+      pre_unpacked_zp_fp16, nullptr);
 }
 #endif // !defined(HIP_EP_DEVICE_ONLY)

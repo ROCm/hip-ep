@@ -434,6 +434,14 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
                              const std::string &output_path,
                              const mlir::hip::CompilationOptionsT &options,
                              std::string &error_message) {
+  return compile(input_mlir, output_path, options, error_message, {});
+}
+
+bool CompilerDriver::compile(llvm::StringRef input_mlir,
+                             const std::string &output_path,
+                             const mlir::hip::CompilationOptionsT &options,
+                             std::string &error_message,
+                             llvm::StringRef boardCacheDirectory) {
   hip::compiler::registerAllPasses();
   // Run every statically-linked plugin's registration (idempotent across
   // compile() calls; no-op when none were selected). Plugin passes must land in
@@ -470,7 +478,8 @@ bool CompilerDriver::compile(llvm::StringRef input_mlir,
     return false;
   }
 
-  return compileImpl(*module, output_path, options, error_message);
+  return compileImpl(*module, output_path, options, error_message, nullptr,
+                     boardCacheDirectory);
 }
 
 bool CompilerDriver::compileFromModule(
@@ -517,7 +526,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
                                  const std::string &output_path,
                                  const mlir::hip::CompilationOptionsT &options,
                                  std::string &error_message,
-                                 llvm::raw_ostream *hipBitcode) {
+                                 llvm::raw_ostream *hipBitcode,
+                                 llvm::StringRef boardCacheDirectory) {
   const bool timing = hipdnn_ep_timing_enabled();
   auto phaseStart = timing_now();
   auto totalStart = phaseStart;
@@ -532,7 +542,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
   if (timing)
     llvm::errs() << "[CompilerDriver] === Compilation phases ===\n";
 
-  if (!runMLIRPasses(module, options, error_message, hipBitcode != nullptr))
+  if (!runMLIRPasses(module, options, error_message, hipBitcode != nullptr,
+                     boardCacheDirectory))
     return false;
   logPhase("runMLIRPasses");
 
@@ -635,7 +646,8 @@ bool CompilerDriver::compileImpl(mlir::ModuleOp module,
 
 bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
-    std::string &error_message, bool hipInput) {
+    std::string &error_message, bool hipInput,
+    llvm::StringRef boardCacheDirectory) {
   mlir::PassManager pm(module.getContext());
   // Resolved once here and passed down, so the pipeline choice, the autotune
   // space and the LUT decision all see the same session values.
@@ -671,6 +683,9 @@ bool CompilerDriver::runMLIRPasses(
   tailOpts.skipConstantData = options.skip_constant_data;
   tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
   tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
+  // The EP injects a FileSystem and keeps the importer's memory-backed
+  // initializers alive for the whole compile.
+  tailOpts.allowMemoryShapeConstants = fileSystem_ != nullptr;
   if ((hipInput || !overridePipeline) && !options.resolve_pool_domain_conflicts)
     llvm::errs() << "warning: resolve_pool_domain_conflicts=0 disables pool "
                     "protection across calls; results may be incorrect\n";
@@ -1050,6 +1065,7 @@ bool CompilerDriver::runMLIRPasses(
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
+    hipToLlvmOpts.loomCompileCache = boardCacheDirectory.str();
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
 #endif
   } else {
@@ -1058,6 +1074,7 @@ bool CompilerDriver::runMLIRPasses(
 
     mlir::hip::HipToLLVMPipelineOptions hipToLlvmOpts;
     hipToLlvmOpts.constantsFile = options.constants_file;
+    hipToLlvmOpts.loomCompileCache = boardCacheDirectory.str();
     mlir::hip::buildHipToLLVMPipeline(pm, hipToLlvmOpts);
   }
 

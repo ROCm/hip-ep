@@ -13,6 +13,9 @@
  */
 
 #include "autotune/gqa/gqa_autotune.h"
+#include "autotune/sparse_paged_attention/sparse_paged_attention_autotune.h"
+#include <array>
+#include <unordered_map>
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
 
@@ -1289,10 +1292,101 @@ extern "C" int hip_dynamic_sparse_attention(
   return 0;
 }
 
+
+namespace {
+using hipdnn_ep::SparsePagedConfig;
+using hipdnn_ep::SparsePagedRequest;
+thread_local SparsePagedConfig sparse_last_config{};
+thread_local const char* sparse_last_source="uninitialized";
+thread_local bool sparse_last_valid=false;
+
+enum class SparseMode { Lookup, Online, Heuristic };
+SparseMode sparseMode() {
+  static const SparseMode mode=[] {
+    const char* p=std::getenv("HIPDNN_SPARSE_PAGED_ATTENTION_AUTOTUNE_MODE");
+    if(p && !std::strcmp(p,"online")) return SparseMode::Online;
+    if(p && !std::strcmp(p,"heuristic")) return SparseMode::Heuristic;
+    return SparseMode::Lookup;
+  }();
+  return mode;
+}
+struct SparseMemoKey {
+  std::array<int,10> fields;
+  bool operator==(const SparseMemoKey& x) const {return fields==x.fields;}
+};
+struct SparseMemoHash {
+  size_t operator()(const SparseMemoKey& k) const {
+    size_t h=1469598103934665603ull;
+    for(int v:k.fields) h=(h^static_cast<unsigned>(v))*1099511628211ull;
+    return h;
+  }
+};
+struct SparseSelection {SparsePagedConfig config;const char* source;};
+thread_local std::unordered_map<SparseMemoKey,SparseSelection,SparseMemoHash> sparse_memo;
+
+// This is the cold production configuration sampler, not UT/performance
+// evidence. The owning native UT timer independently ranks and verifies all
+// candidates. No device scalar is read back to choose a cached configuration.
+template<class Launch>
+int tuneSparsePaged(hipStream_t stream,const SparsePagedRequest& request,
+                    Launch&& launch,SparsePagedConfig& selected,const char*& source) {
+  source="heuristic:invalid-timing";
+  selected=hipdnn_ep::sparsePagedDefault(request);
+  const auto configs=hipdnn_ep::sparsePagedCandidates(request);
+  if(configs.size()==1) {
+    source="heuristic:single-candidate";return 0;
+  }
+  hipEvent_t start=nullptr,end=nullptr;
+  hipError_t error=hipEventCreate(&start);
+  if(error!=hipSuccess) return static_cast<int>(error);
+  error=hipEventCreate(&end);
+  if(error!=hipSuccess) {hipEventDestroy(start);return static_cast<int>(error);}
+  const auto cleanup=[&]{hipEventDestroy(end);hipEventDestroy(start);};
+  std::vector<std::array<float,3>> samples(configs.size());
+  for(size_t i=0;i<configs.size();++i) {
+    error=launch(configs[i]);
+    if(error!=hipSuccess) {cleanup();return static_cast<int>(error);}
+  }
+  for(int round=0;round<3;++round) {
+    for(size_t j=0;j<configs.size();++j) {
+      const size_t i=(j+size_t(round))%configs.size();
+      error=hipEventRecord(start,stream);
+      if(error==hipSuccess) error=launch(configs[i]);
+      if(error==hipSuccess) error=hipEventRecord(end,stream);
+      if(error==hipSuccess) error=hipEventSynchronize(end);
+      float ms=0;
+      if(error==hipSuccess) error=hipEventElapsedTime(&ms,start,end);
+      if(error!=hipSuccess) {
+        cleanup();return static_cast<int>(error);
+      }
+      if(!(ms>0) || !std::isfinite(ms)) {
+        // A timestamp failure is not an attention failure. Discard the entire
+        // incomplete ranking and retain the original legal configuration.
+        std::fprintf(stderr,"[sparse-paged-tune] invalid timestamps candidate=%zu "
+            "round=%d elapsed_ms=%g; using legacy configuration\n",
+            i,round,double(ms));
+        cleanup();return 0;
+      }
+      samples[i][round]=ms;
+    }
+  }
+  cleanup();
+  size_t best=0;
+  for(auto& sample:samples) std::sort(sample.begin(),sample.end());
+  for(size_t i=1;i<samples.size();++i)
+    if(samples[i][1]<samples[best][1]) best=i;
+  if(samples[best][1]>=samples[0][1]*0.98f) best=0;
+  selected=configs[best];source="autotune:capacity";return 0;
+}
+} // namespace
+
 extern "C" size_t hip_sparse_paged_attention_workspace_size(
     int64_t tokens, int64_t num_heads, int64_t kv_num_heads, int64_t head_size,
     int64_t max_selected) {
-  const int splits = numSplits(tokens, kv_num_heads, max_selected);
+  if(tokens<=0 || num_heads<=0 || kv_num_heads<=0 || head_size<=0 ||
+     max_selected<0) return 0;
+  const int splits = hipdnn_ep::sparsePagedSplitCapacity(tokens, kv_num_heads,
+                                                       max_selected);
   if (splits == 1) {
     return 0;
   }
@@ -1300,8 +1394,8 @@ extern "C" size_t hip_sparse_paged_attention_workspace_size(
          sizeof(float);
 }
 
-extern "C" int hip_sparse_paged_attention(
-    void *stream, const void *query, const void *key, const void *value,
+static int sparsePagedAttentionImpl(
+void *stream, const void *query, const void *key, const void *value,
     const void *key_cache, const void *value_cache,
     const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
     const int32_t *block_table, const int32_t *selected_indices,
@@ -1309,7 +1403,10 @@ extern "C" int hip_sparse_paged_attention(
     void *value_cache_out, void *workspace, size_t workspace_bytes,
     int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
     int64_t head_size, int64_t num_blocks, int64_t block_size,
-    int64_t max_blocks, int64_t max_selected, float scale) {
+    int64_t max_blocks, int64_t max_selected, float scale,
+    const hip_sparse_paged_attention_config* forced) {
+  sparse_last_valid=false;
+  sparse_last_source="declined";
   // Token tensors are empty, hence possibly null, for a step without tokens.
   if (!key_cache || !value_cache || !key_cache_out || !value_cache_out ||
       !cumulative_sequence_length || !past_seqlens || !block_table ||
@@ -1322,9 +1419,11 @@ extern "C" int hip_sparse_paged_attention(
   if (tokens < 0 || tokens > INT32_MAX || batch <= 0 || batch > INT32_MAX ||
       kv_num_heads <= 0 || num_heads % kv_num_heads != 0 ||
       num_heads / kv_num_heads < 1 || num_heads / kv_num_heads > kTile ||
-      (head_size != 128 && head_size != 256) || num_blocks <= 0 ||
+      (head_size != 128 && head_size != 256) ||
+      num_heads > INT32_MAX / head_size || kv_num_heads > INT32_MAX ||
+      num_blocks <= 0 ||
       block_size <= 0 || max_blocks <= 0 || max_selected < 0 ||
-      max_selected > INT32_MAX || !(scale >= 0.0f) ||
+      max_selected > INT32_MAX || !(scale >= 0.0f) || !std::isfinite(scale) ||
       block_size > INT32_MAX / num_blocks ||
       max_blocks > INT32_MAX / block_size) {
     fprintf(stderr,
@@ -1362,7 +1461,13 @@ extern "C" int hip_sparse_paged_attention(
                     "wave32 device with WMMA\n");
     return -1;
   }
-  const int splits = numSplits(tokens, kv_num_heads, max_selected);
+  const SparsePagedRequest request{
+      int(batch),int(tokens),int(num_heads),int(kv_num_heads),int(head_size),
+      int(block_size),int(max_selected),scale==0.0f,int(max_blocks*block_size)};
+  if(forced && !hipdnn_ep::sparsePagedConfigValid(request,*forced)) {
+    fprintf(stderr,"[custom_kernels] hip_sparse_paged_attention: invalid config\n");
+    return -1;
+  }
   const size_t needed = hip_sparse_paged_attention_workspace_size(
       tokens, num_heads, kv_num_heads, head_size, max_selected);
   if (needed > workspace_bytes || (needed > 0 && !workspace)) {
@@ -1401,6 +1506,9 @@ extern "C" int hip_sparse_paged_attention(
     return static_cast<int>(err);
   }
   if (tokens == 0) {
+    sparse_last_config={head_size==256?4:2,1};
+    sparse_last_source="empty";
+    sparse_last_valid=true;
     return 0;
   }
 
@@ -1417,23 +1525,72 @@ extern "C" int hip_sparse_paged_attention(
       static_cast<int>(block_size), static_cast<int>(num_blocks),
       chunks_per_row);
   err = hipGetLastError();
+
   if (err == hipSuccess) {
-    float *partials = static_cast<float *>(workspace);
-    auto attend = [&](auto launcher) {
-      return launcher(
-          s, query, key_cache_out, value_cache_out, selected_indices,
-          selected_counts, past_seqlens, nullptr, output, partials,
-          static_cast<int>(num_heads * head_size), static_cast<int>(tokens),
-          /*seq_len=*/0, static_cast<int>(num_heads),
-          static_cast<int>(kv_num_heads),
-          static_cast<int>(max_blocks * block_size),
-          static_cast<int>(max_selected), splits, scale, /*dense_rows=*/0,
-          /*routed_rows=*/0, /*routed_total=*/0, cumulative_sequence_length,
-          block_table, static_cast<int>(batch), static_cast<int>(max_blocks),
-          static_cast<int>(block_size), static_cast<int>(num_blocks));
+    float *partials=static_cast<float*>(workspace);
+    auto launch=[&](const SparsePagedConfig& config)->hipError_t {
+      const int splits=hipdnn_ep::sparsePagedSplits(request,config);
+      auto attend=[&](auto launcher) {
+        return launcher(
+            s,query,key_cache_out,value_cache_out,selected_indices,
+            selected_counts,past_seqlens,nullptr,output,partials,
+            static_cast<int>(num_heads*head_size),static_cast<int>(tokens),
+            /*seq_len=*/0,static_cast<int>(num_heads),
+            static_cast<int>(kv_num_heads),
+            static_cast<int>(max_blocks*block_size),
+            static_cast<int>(max_selected),splits,scale,/*dense_rows=*/0,
+            /*routed_rows=*/0,/*routed_total=*/0,cumulative_sequence_length,
+            block_table,static_cast<int>(batch),static_cast<int>(max_blocks),
+            static_cast<int>(block_size),static_cast<int>(num_blocks));
+      };
+      return head_size==256?attend(launchAttention<256,4,true>):
+                            attend(launchAttention<128,2,true>);
     };
-    err = head_size == 256 ? attend(launchAttention<256, 4, true>)
-                           : attend(launchAttention<128, 2, true>);
+    SparsePagedConfig selected=hipdnn_ep::sparsePagedDefault(request);
+    const char* source="heuristic:mode";
+    if(forced) {selected=*forced;source="fixed:configured";}
+    else if(sparseMode()!=SparseMode::Heuristic) {
+      int device=0;
+      err=hipGetDevice(&device);
+      if(err!=hipSuccess) return static_cast<int>(err);
+      const SparseMemoKey key{{device,request.batch,request.tokens,
+          request.heads,request.kv_heads,request.dim,request.page_size,
+          request.selected_capacity,request.zero_scale,request.kv_capacity}};
+      const auto found=sparse_memo.find(key);
+      if(found!=sparse_memo.end()) {
+        selected=found->second.config;source=found->second.source;
+      } else {
+        bool tune=true;
+        if(sparseMode()==SparseMode::Lookup) {
+          const auto resolved=hipdnn_ep::resolveSparsePagedAttention(request,device);
+          if(resolved.source!=hipdnn_ep::SparsePagedSource::Missing) {
+            selected=resolved.config;
+            source=resolved.source==hipdnn_ep::SparsePagedSource::Exact?
+                "lookup:exact":"lookup:nearest";
+            tune=false;
+          }
+        }
+        hipStreamCaptureStatus capture=hipStreamCaptureStatusNone;
+        if(tune) {
+          err=hipStreamIsCapturing(s,&capture);
+          if(err!=hipSuccess) return static_cast<int>(err);
+          if(capture==hipStreamCaptureStatusNone) {
+            const int rc=tuneSparsePaged(s,request,launch,selected,source);
+            if(rc) return rc;
+          } else source="heuristic:stream-capture";
+        }
+        if(capture==hipStreamCaptureStatusNone) {
+          if(sparse_memo.size()>=256) sparse_memo.erase(sparse_memo.begin());
+          sparse_memo.emplace(key,SparseSelection{selected,source});
+        }
+      }
+    }
+    err=launch(selected);
+    if(err==hipSuccess) {
+      sparse_last_config={selected.waves,
+                          hipdnn_ep::sparsePagedSplits(request,selected)};
+      sparse_last_source=source;sparse_last_valid=true;
+    }
   }
   if (err != hipSuccess) {
     fprintf(stderr,
@@ -1443,4 +1600,42 @@ extern "C" int hip_sparse_paged_attention(
     return static_cast<int>(err);
   }
   return 0;
+}
+
+
+extern "C" int hip_sparse_paged_attention(
+    void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale) {
+  return sparsePagedAttentionImpl(stream, query, key, value, key_cache, value_cache, cumulative_sequence_length, past_seqlens, block_table, selected_indices, selected_counts, output, key_cache_out, value_cache_out, workspace, workspace_bytes, tokens, batch, num_heads, kv_num_heads, head_size, num_blocks, block_size, max_blocks, max_selected, scale,nullptr);
+}
+
+extern "C" int hip_sparse_paged_attention_configured(
+void *stream, const void *query, const void *key, const void *value,
+    const void *key_cache, const void *value_cache,
+    const int32_t *cumulative_sequence_length, const int32_t *past_seqlens,
+    const int32_t *block_table, const int32_t *selected_indices,
+    const int32_t *selected_counts, void *output, void *key_cache_out,
+    void *value_cache_out, void *workspace, size_t workspace_bytes,
+    int64_t tokens, int64_t batch, int64_t num_heads, int64_t kv_num_heads,
+    int64_t head_size, int64_t num_blocks, int64_t block_size,
+    int64_t max_blocks, int64_t max_selected, float scale,
+    const hip_sparse_paged_attention_config* config) {
+  if(!config) return -1;
+  return sparsePagedAttentionImpl(stream, query, key, value, key_cache, value_cache, cumulative_sequence_length, past_seqlens, block_table, selected_indices, selected_counts, output, key_cache_out, value_cache_out, workspace, workspace_bytes, tokens, batch, num_heads, kv_num_heads, head_size, num_blocks, block_size, max_blocks, max_selected, scale,config);
+}
+
+extern "C" int hip_sparse_paged_attention_last_config(
+    hip_sparse_paged_attention_config* config) {
+  if(!config || !sparse_last_valid) return -1;
+  *config=sparse_last_config;return 0;
+}
+extern "C" const char* hip_sparse_paged_attention_last_source() {
+  return sparse_last_source;
 }

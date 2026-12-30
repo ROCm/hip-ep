@@ -54,6 +54,8 @@ collectHostScalarValues(ModuleOp module,
 inline constexpr const char *kHipMalloc = "hip_device_malloc";
 inline constexpr const char *kHipFree = "hip_device_free";
 inline constexpr const char *kHipGetPoolBase = "hipdnn_ep_get_pool_base";
+inline constexpr const char *kHipDeclarePoolBound =
+    "hipdnn_ep_declare_pool_bound";
 inline constexpr const char *kHipGetHostScratch =
     "hipdnn_ep_get_host_scratch_base";
 inline constexpr const char *kHipAllocOutput = "hipdnn_ep_alloc_output";
@@ -72,6 +74,7 @@ inline constexpr const char *kWrapRocMlir = "wrap_rocmlir";
 inline constexpr const char *kWrapWinogradConv = "wrap_winograd_conv";
 inline constexpr const char *kWrapRocMlirPrefill = "wrap_rocmlir_prefill";
 inline constexpr const char *kWrapRmsNorm = "wrap_rms_norm";
+inline constexpr const char *kWrapRmsNormSteps = "wrap_rms_norm_steps";
 inline constexpr const char *kWrapSkipSimplifiedLayerNorm =
     "wrap_skip_simplified_layer_norm";
 inline constexpr const char *kWrapSkipSimplifiedLayerNormMixed =
@@ -295,6 +298,7 @@ inline constexpr const char *kWrapNonMaxSuppression =
 inline constexpr const char *kWrapSize = "wrap_size";
 inline constexpr const char *kWrapQElementwise = "wrap_qelementwise";
 inline constexpr const char *kWrapReduceProduct = "wrap_reduce_product";
+inline constexpr const char *kWrapSinkhornNorm = "wrap_sinkhorn_norm";
 inline constexpr const char *kWrapQMatMul = "wrap_qmatmul";
 inline constexpr const char *kWrapQGemm = "wrap_qgemm";
 inline constexpr const char *kWrapQConv = "wrap_qconv";
@@ -898,6 +902,8 @@ void populateGlobalPoolLoweringPatterns(const LLVMTypeConverter &converter,
                                         RewritePatternSet &patterns);
 void populateReduceProductLoweringPatterns(const LLVMTypeConverter &converter,
                                            RewritePatternSet &patterns);
+void populateSinkhornNormLoweringPatterns(const LLVMTypeConverter &converter,
+                                          RewritePatternSet &patterns);
 void populateQElementwiseLoweringPatterns(const LLVMTypeConverter &converter,
                                           RewritePatternSet &patterns);
 void populateQMatMulLoweringPatterns(const LLVMTypeConverter &converter,

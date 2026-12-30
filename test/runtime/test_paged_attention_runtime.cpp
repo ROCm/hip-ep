@@ -314,6 +314,104 @@ static void testRuntimeLutKey() {
   CHECK(std::string(capacityKey).find("_maxkv") == std::string::npos);
   CHECK(std::string(capacityKey).find("_maxq") == std::string::npos);
 }
+
+static void testRuntimeNearestKeyContract() {
+  using hipdnn_ep::detail::pagedParseRuntimeLookupKey;
+  using hipdnn_ep::detail::PagedRuntimeLookupShape;
+  using hipdnn_ep::detail::pagedRuntimeNearestDistance;
+  hip_paged_attention_f16_desc d{};
+  d.phase = HIP_PAGED_ATTENTION_PREFILL;
+  d.batch = 1;
+  d.tokens = 512;
+  d.num_heads = 24;
+  d.kv_num_heads = 4;
+  d.head_dim = 256;
+  d.num_pages = 151;
+  d.page_size = 256;
+  d.table_columns = 151;
+  d.local_window_size = -1;
+  d.scale = 0.0625f;
+  const hip_paged_attention_runtime_info info{0, 512, 34917, 34405};
+  char key[768];
+  CHECK(hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, info, nullptr, false));
+  PagedRuntimeLookupShape query;
+  CHECK(pagedParseRuntimeLookupKey(key, query));
+  CHECK(query.pages == 151 && query.maxkv == 34917 && query.maxq == 512);
+  auto point = query;
+  point.pages = 85;
+  point.columns = 85;
+  point.maxkv = 18397;
+  double distance = 0, capacity = 0;
+  CHECK(pagedRuntimeNearestDistance(query, point, distance, capacity));
+  CHECK(distance > 0 && capacity > 0);
+  auto closest = query;
+  closest.pages = 150;
+  closest.columns = 150;
+  double near_distance = 0, near_capacity = 0;
+  CHECK(pagedRuntimeNearestDistance(query, closest, near_distance,
+                                    near_capacity));
+  CHECK(near_distance == 0 && near_capacity < capacity);
+  auto rejects = [&](PagedRuntimeLookupShape other) {
+    double x = 0, y = 0;
+    return !pagedRuntimeNearestDistance(query, other, x, y);
+  };
+  auto other = point;
+  other.window = 1024;
+  CHECK(rejects(other));
+  other = point;
+  other.page_size = 32;
+  CHECK(rejects(other));
+  other = point;
+  other.heads = 16;
+  CHECK(rejects(other));
+  other = point;
+  other.kv_heads = 2;
+  CHECK(rejects(other));
+  other = point;
+  other.dim = 128;
+  CHECK(rejects(other));
+  other = point;
+  other.scale = 1;
+  CHECK(rejects(other));
+  other = point;
+  other.batch = 2;
+  CHECK(rejects(other));
+  other = point;
+  other.phase = HIP_PAGED_ATTENTION_DECODE;
+  CHECK(rejects(other));
+  CHECK(!pagedParseRuntimeLookupKey(nullptr, other));
+  CHECK(!pagedParseRuntimeLookupKey("prefill_B1_H24_G4_D256_seed1", other));
+  CHECK(!pagedParseRuntimeLookupKey((std::string(key) + "_mrope_r256").c_str(),
+                                    other));
+  auto broken = std::string(key);
+  auto pos = broken.find("_p151_");
+  CHECK(pos != std::string::npos);
+  broken.replace(pos, 6, "_p2147483648_");
+  CHECK(!pagedParseRuntimeLookupKey(broken.c_str(), other));
+  broken = std::string(key);
+  broken.replace(broken.find("_p151_"), 6, "_p999999999999999999999999_");
+  CHECK(!pagedParseRuntimeLookupKey(broken.c_str(), other));
+  CHECK(hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, info, nullptr, true));
+  CHECK(!pagedParseRuntimeLookupKey(key,
+                                    other)); // Explicit online never borrows.
+  CHECK(
+      hipdnn_ep::pagedRuntimeCapacityKey(key, sizeof(key), d, nullptr, false));
+  CHECK(!pagedParseRuntimeLookupKey(key,
+                                    other)); // Bounds are not measured lengths.
+  d.batch = 2;
+  CHECK(hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, info, nullptr, false));
+  CHECK(!pagedParseRuntimeLookupKey(
+      key, other)); // Ragged batches keep exact/fallback.
+  d.batch = 1;
+  d.phase = HIP_PAGED_ATTENTION_DECODE;
+  d.tokens = 1;
+  const hip_paged_attention_runtime_info decode{0, 1, 34917, 34916};
+  CHECK(
+      hipdnn_ep::pagedRuntimeKey(key, sizeof(key), d, decode, nullptr, false));
+  CHECK(pagedParseRuntimeLookupKey(key, other));
+  CHECK(other.phase == HIP_PAGED_ATTENTION_DECODE && other.maxq == 1);
+}
+
 // Online-tuning reuse classes for CI-shaped growing contexts: chunk-512
 // prefill then 127 single-token decode steps (Qwen3.8-27B Page geometry and
 // CI runner pools). Exact keys are one per call and overflow the 256-entry
@@ -475,6 +573,7 @@ void testGenericRuntimeCacheCapacity() {
 int main() {
   testGenericRuntimeCacheCapacity();
   testRuntimeLutKey();
+  testRuntimeNearestKeyContract();
   testRuntimeTuningClassKey();
   testCompiledPageBoundary();
   testCompiledCacheOutputBinding();

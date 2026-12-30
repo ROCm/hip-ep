@@ -62,6 +62,53 @@ jobs:
       && (github.event.action != 'labeled' || github.event.label.name == 'ci-priority')
     uses: ./.github/workflows/build-required.yml
 
+  # Whether this run may use the self-hosted GPU runners. A pull request from
+  # a fork may only when its author has write access to this repository, as
+  # ROCm members do. author_association is not used: event payloads report a
+  # member whose organization membership is private as CONTRIBUTOR.
+  # A failed lookup fails this job, and the GPU callers below then do not run,
+  # so the required gpu_test / test stays unreported instead of passing.
+  # This saves GPU time but is not a security boundary: PRs use their own workflows.
+  # Requiring maintainer approval for every outside collaborator's fork workflow
+  # depends on enabling "Require approval for all outside collaborators" in
+  # Settings > Actions > General.
+  board_access:
+    needs: build_required
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check access to the self-hosted GPU runners
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          allowed=true
+          if [ "$EVENT" = "pull_request" ] && [ "$HEAD_REPO" != "$REPO" ]; then
+            permission=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission)
+            case "$permission" in
+              admin | write) ;;
+              read | none)
+                allowed=false
+                echo "::notice title=GPU tests skipped::$AUTHOR has no write access to $REPO. The merge queue runs the GPU tests."
+                ;;
+              *)
+                echo "::error::Unexpected permission '$permission' for $AUTHOR"
+                exit 1
+                ;;
+            esac
+          fi
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+
   prebuild:
     needs: build_required
     if: needs.build_required.outputs.run == 'true'
@@ -104,6 +151,16 @@ jobs:
       llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
       ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
 
+  # PyTorch frontend, off by default: built and tested without a GPU only
+  # when build-required.yml reports a PyTorch input (see windows-pytorch.yml).
+  build_pytorch:
+    needs: [build_required, prebuild]
+    if: needs.build_required.outputs.pytorch == 'true'
+    uses: ./.github/workflows/windows-pytorch.yml
+    with:
+      llvm_cache_key: ${{ needs.prebuild.outputs.llvm_cache_key }}
+      ort_cache_key: ${{ needs.prebuild.outputs.ort_cache_key }}
+
   # A push of a commit that the merge queue already tested skips the GPU
   # suites: the queue fast-forwards main to the exact commit its merge_group
   # run tested, and that run's artifacts serve as the main baselines (see
@@ -134,18 +191,21 @@ jobs:
   # the callee's GPU jobs. Skipping this caller leaves that name unreported.
   # A diff that cannot change what the GPU suites run (documentation, or
   # build-required.yml's gpu output is false) still runs the callee, which
-  # records success without them.
+  # records success without them. So does a pull request that board_access
+  # keeps off the GPU runners; its merge group runs the suites.
   gpu_test:
-    needs: [build_required, build_real, queue_tested, board_route]
+    needs: [build_required, board_access, build_real, queue_tested, board_route]
     if: >-
       !cancelled() &&
+      needs.board_access.result == 'success' &&
       needs.queue_tested.outputs.tested != 'true' &&
       (needs.build_real.result == 'success' ||
        (needs.build_required.result == 'success' &&
         needs.build_required.outputs.run == 'false'))
     uses: ./.github/workflows/windows-gpu-test.yml
     with:
-      docs_only: ${{ needs.build_required.outputs.run == 'false' || needs.build_required.outputs.gpu == 'false' }}
+      docs_only: ${{ needs.build_required.outputs.run == 'false' || needs.build_required.outputs.gpu == 'false' || needs.board_access.outputs.allowed != 'true' }}
+      skip_reason: ${{ needs.board_access.outputs.allowed != 'true' && 'Pull request from a fork whose author has no write access; the merge queue runs the GPU suites.' || '' }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}
       board_queue_attempt: ${{ needs.board_route.outputs.attempt }}
       package_url: ${{ needs.build_real.outputs.package_url }}
@@ -157,9 +217,10 @@ jobs:
       actions: read
 
   kernel_ut:
-    needs: [build_real, queue_tested, board_route]
+    needs: [board_access, build_real, queue_tested, board_route]
     if: >-
       !cancelled() &&
+      needs.board_access.outputs.allowed == 'true' &&
       needs.build_real.result == 'success' &&
       needs.queue_tested.outputs.tested != 'true'
     uses: ./.github/workflows/windows-kernel-ut.yml
@@ -199,11 +260,12 @@ jobs:
   # not re-measured), so the gate always reports. A pull request measures only
   # when it changes an RMT input; see build-required.yml.
   rmt_test:
-    needs: [build_required, build_rmt, board_route_rmt]
-    if: ${{ !cancelled() && needs.build_required.result == 'success' }}
+    needs: [build_required, board_access, build_rmt, board_route_rmt]
+    if: ${{ !cancelled() && needs.build_required.result == 'success' && needs.board_access.result == 'success' }}
     uses: ./.github/workflows/windows-rmt-test.yml
     with:
-      docs_only: ${{ needs.build_required.outputs.run == 'false' }}
+      docs_only: ${{ needs.build_required.outputs.run == 'false' || needs.board_access.outputs.allowed != 'true' }}
+      skip_reason: ${{ needs.board_access.outputs.allowed != 'true' && 'Pull request from a fork whose author has no write access.' || '' }}
       rmt_changed: ${{ needs.build_required.outputs.rmt != 'false' }}
       board_queue_attempt: ${{ needs.board_route_rmt.outputs.attempt }}
       priority: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-priority') }}

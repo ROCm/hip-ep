@@ -43,9 +43,14 @@ on:
         description: >-
           Record success without the GPU suites. Set when the diff cannot
           change what they run: documentation only, or build-required.yml's
-          gpu output is false.
+          gpu output is false. Also set, with skip_reason, for a pull request
+          that may not use the GPU runners (board_access in windows-build.yml).
         type: boolean
         default: false
+      skip_reason:
+        description: Why docs_only is set, when it is not the diff.
+        type: string
+        default: ""
       priority:
         description: >-
           Use StrixHalo-PQ for gpu_suites and vlm_benchmark and Strix-PQ for
@@ -148,8 +153,10 @@ jobs:
       - name: Diff does not need the GPU suites
         if: ${{ inputs.docs_only }}
         shell: bash
+        env:
+          SKIP_REASON: ${{ inputs.skip_reason }}
         run: |
-          echo "No change to what the GPU suites run; see build_required / detect."
+          echo "${SKIP_REASON:-No change to what the GPU suites run; see build_required / detect.}"
           echo "gpu_test / gpu_suites succeeded without the GPU suites."
 
       - name: Clean workspace
@@ -590,7 +597,8 @@ jobs:
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
 
           # Helper: build table rows from a results dir.
           # Each file: extract Number of inferences per second / Session
@@ -724,6 +732,8 @@ jobs:
               Write-Host "WARNING: gh api unreachable, skipping PR comment"
             }
           }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0
 
       - name: Check DLL sizes vs main
         if: ${{ !inputs.docs_only && !cancelled() }}
@@ -735,7 +745,8 @@ jobs:
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
           $eventName = "${{ github.event_name }}"
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
           $currentRun = "${{ github.run_id }}"
           $gate = ($eventName -eq "pull_request") -or ($eventName -eq "merge_group")
           $threshold = 1MB
@@ -900,9 +911,8 @@ jobs:
             Write-Host "ERROR: one or more watched DLLs grew by more than 1 MiB vs main"
             exit 1
           }
-          if (-not $gotBaseline) {
-            exit 0
-          }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0
 
   # VLM benchmark, split out of test so it runs on its own GPU box in
   # parallel with the perf / OGA suites. Two benchmarks must never share one
@@ -1160,7 +1170,8 @@ jobs:
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
 
           function Get-MatchKey($name) {
             return ($name.ToLowerInvariant() -replace '[^a-z0-9]', '')
@@ -1378,6 +1389,8 @@ jobs:
               Write-Host "WARNING: gh api unreachable, skipping TTFT / TPS PR comment"
             }
           }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0
 
       - name: Upload perf results
         if: ${{ !cancelled() }}
@@ -1569,7 +1582,8 @@ jobs:
           $ErrorActionPreference = "Continue"
           $repo = "${{ github.repository }}"
           $eventName = "${{ github.event_name }}"
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
           $models = @("${{ matrix.models }}" -split "\s+" | Where-Object { $_ })
           $artifactName = "${{ matrix.artifact_name }}"
           $baselineDir = "genai-accuracy-baseline"
@@ -1660,6 +1674,8 @@ jobs:
               exit 1
             }
           }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0
 
   # Single required check for the GenAI accuracy matrix: gpu_test /
   # genai_accuracy_gate. The matrix job names embed the model list, so
@@ -1676,10 +1692,11 @@ jobs:
       - name: Check GenAI accuracy results
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
           RESULT: ${{ needs.genai_accuracy.result }}
         run: |
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "No change to what the GPU suites run: GenAI accuracy skipped."
+            echo "GenAI accuracy skipped: ${SKIP_REASON:-no change to what the GPU suites run.}"
             exit 0
           fi
           if [ "$RESULT" = "success" ]; then
@@ -1707,6 +1724,7 @@ jobs:
         shell: bash
         env:
           DOCS_ONLY: ${{ inputs.docs_only }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
           GPU_SUITES: ${{ needs.gpu_suites.result }}
           VLM_BENCHMARK: ${{ needs.vlm_benchmark.result }}
           PERF_SUMMARY: ${{ needs.perf_summary.result }}
@@ -1722,7 +1740,7 @@ jobs:
           }
           check gpu_suites "$GPU_SUITES"
           if [ "$DOCS_ONLY" = "true" ]; then
-            echo "No change to what the GPU suites run: they were skipped."
+            echo "GPU suites skipped: ${SKIP_REASON:-no change to what they run.}"
             exit "$failed"
           fi
           check vlm_benchmark "$VLM_BENCHMARK"

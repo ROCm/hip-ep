@@ -10,6 +10,13 @@
 
 namespace mlir::hip {
 
+/// Marks each quantize and dequantize whose 8-bit values
+/// `rebiasUnsignedQuantizedTrees` retyped from ui8 to i8. A pass that needs
+/// ORT's ui8 arithmetic reads it as proof that a signed byte is a ui8 code
+/// lowered by 128, which an i8 the graph itself holds is not.
+inline constexpr llvm::StringLiteral kRebiasedFromUnsignedAttr =
+    "hip.rebiased_from_ui8";
+
 /// Retypes each connected tree of ui8 quantized values that reaches an integer
 /// anchor to i8 and lowers every zero point in it by 128, so the anchor reads
 /// signed bytes with no shift. The tree runs from quantizes and QLinear

@@ -60,8 +60,22 @@ inline int skip_block_size(int64_t norm_size) {
 __device__ inline float skip_load(const float *p) { return *p; }
 __device__ inline float skip_load(const __half *p) { return __half2float(*p); }
 
-__device__ inline void skip_store(float *p, float v) { *p = v; }
-__device__ inline void skip_store(__half *p, float v) { *p = __float2half(v); }
+// FOLDED_CAST rounds v to f32 before it converts, as an f32 norm followed by a
+// Cast does. Without it the compiler may fuse the last multiply with the
+// conversion into a single-rounded v_fma_mixlo_f16; the kernels that replace no
+// Cast store that way.
+template <bool FOLDED_CAST = false>
+__device__ inline void skip_store(float *p, float v) {
+  *p = v;
+}
+template <bool FOLDED_CAST = false>
+__device__ inline void skip_store(__half *p, float v) {
+#ifdef __AMDGCN__
+  if constexpr (FOLDED_CAST)
+    asm("" : "+v"(v));
+#endif
+  *p = __float2half(v);
+}
 
 __device__ inline float skip_block_sum(float partial, float *s_reduce) {
   s_reduce[threadIdx.x] = partial;
@@ -215,7 +229,11 @@ hip_skip_rms_norm_device(const TIn *__restrict__ input,
         if (bias)
           t += skip_load(bias + i);
       }
-      skip_store(y_row + i, t * inv_rms * skip_load(gamma + i));
+      // An f32 gamma over f16 rows comes from folding the norm's Casts.
+      constexpr bool kFoldedCast = std::is_same<TOut, __half>::value &&
+                                   std::is_same<TG, float>::value;
+      skip_store<kFoldedCast>(y_row + i,
+                              t * inv_rms * skip_load(gamma + i));
     }
   }
 }
@@ -307,7 +325,8 @@ hip_skip_rms_norm_row_device(const TIn *__restrict__ input,
                              const TSkip *__restrict__ bias,
                              TOut *__restrict__ output,
                              TSum *__restrict__ sum_out, int64_t norm_size,
-                             float epsilon, int8_t *__restrict__ a_quant,
+                             float epsilon,
+                             int8_t *__restrict__ a_quant,
                              float *__restrict__ a_scale) {
   static_assert(!QUANT || std::is_same<TOut, __half>::value,
                 "QUANT quantizes the fp16 output");
@@ -590,7 +609,12 @@ extern "C" int hip_skip_rms_norm_mixed(
     void *stream, const void *input, const void *skip, const void *gamma,
     const void *bias, void *output, void *input_skip_bias_sum, int64_t outer,
     int64_t norm_size, float epsilon, int input_dtype, int skip_dtype,
-    int gamma_dtype, int output_dtype, int sum_dtype) {
+    int gamma_dtype, int output_dtype, int sum_dtype, int round_sum) {
+  if (round_sum)
+    return hip_add_rms_norm(stream, input, skip, gamma, bias, output,
+                            input_skip_bias_sum, outer, norm_size, epsilon,
+                            input_dtype, skip_dtype, gamma_dtype, output_dtype,
+                            sum_dtype);
   if (input_dtype == skip_dtype && input_dtype == gamma_dtype &&
       input_dtype == output_dtype && input_dtype == sum_dtype)
     return hip_skip_rms_norm(stream, input, skip, gamma, bias, output,
@@ -598,12 +622,19 @@ extern "C" int hip_skip_rms_norm_mixed(
                              input_dtype);
   if (outer <= 0 || norm_size <= 0)
     return 0;
-  if (input_dtype == HIP_DTYPE_FLOAT32 && skip_dtype == HIP_DTYPE_FLOAT16 &&
-      gamma_dtype == HIP_DTYPE_FLOAT16 && output_dtype == HIP_DTYPE_FLOAT16 &&
-      sum_dtype == HIP_DTYPE_FLOAT32)
+  hipStream_t s = static_cast<hipStream_t>(stream);
+  constexpr int kF16 = HIP_DTYPE_FLOAT16;
+  constexpr int kF32 = HIP_DTYPE_FLOAT32;
+  if (input_dtype == kF32 && skip_dtype == kF16 && gamma_dtype == kF16 &&
+      output_dtype == kF16 && sum_dtype == kF32)
     return launch_skip_rms_norm<float, __half, __half, __half, float>(
-        static_cast<hipStream_t>(stream), input, skip, gamma, bias, output,
-        input_skip_bias_sum, outer, norm_size, epsilon);
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon);
+  if (input_dtype == kF16 && skip_dtype == kF16 && gamma_dtype == kF32 &&
+      output_dtype == kF16 && sum_dtype == kF16)
+    return launch_skip_rms_norm<__half, __half, float, __half, __half>(
+        s, input, skip, gamma, bias, output, input_skip_bias_sum, outer,
+        norm_size, epsilon);
   fprintf(stderr,
           "[custom_kernels] hip_skip_rms_norm_mixed: unsupported dtypes "
           "in/skip/gamma/out/sum=%d/%d/%d/%d/%d\n",
@@ -662,7 +693,8 @@ extern "C" int hip_skip_rms_norm_quant(void *stream, const void *input,
       static_cast<const __half *>(input), static_cast<const __half *>(skip),
       static_cast<const __half *>(gamma), static_cast<const __half *>(bias),
       static_cast<__half *>(output), static_cast<__half *>(input_skip_bias_sum),
-      outer, norm_size, epsilon, static_cast<int8_t *>(a_quant),
+      outer, norm_size, epsilon,
+      static_cast<int8_t *>(a_quant),
       static_cast<float *>(a_scale));
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {

@@ -60,8 +60,8 @@ SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
 
 /// Compiles the operations Loom's operator providers own ahead of time,
 /// after bufferization and before op-state slots are assigned.
-void addCompilePasses(OpPassManager &pm) {
-  pm.addPass(loom::createCompilePass());
+void addCompilePasses(OpPassManager &pm, StringRef boardCacheDirectory) {
+  pm.addPass(loom::createCompilePass(boardCacheDirectory));
 }
 
 void registerPasses() {
@@ -79,7 +79,7 @@ std::string identity() { return {}; }
 SmallVector<mlir::hip::HipToLLVMPatternPopulator> loweringPatterns() {
   return {};
 }
-void addCompilePasses(OpPassManager &) {}
+void addCompilePasses(OpPassManager &, StringRef) {}
 void registerPasses() {}
 } // namespace
 } // namespace compiler_backends
@@ -148,6 +148,12 @@ struct VerifyNoConstantCarriersPass
                    "at BeforeBufferization");
       found = true;
     });
+    // Bufferization would size the o_init by an index nothing computes.
+    getOperation().walk([&](mlir::hip::IfResultDimOp op) {
+      op.emitError("hip.if_result_dim survived past "
+                   "hip-resolve-if-result-dims");
+      found = true;
+    });
     if (found)
       signalPassFailure();
   }
@@ -181,6 +187,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // The rocMLIR path runs the same pass in its separate pre-fusion head.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
 
+  // The runtime attention kernel reads separate Q, K and V. In the tail, so
+  // that on the rocMLIR path it follows the fusion: an attention kernel reads
+  // a packed operand itself, and only the attentions left as HIP ops unpack.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createUnpackAttentionInputsPass());
+
   // 1a*. Resolve constant-index `tensor.extract` of assembled constant
   //      vectors (ONNX shape vectors) to the scalar they read, so 1b sees
   //      them as constants and no host readback is left for them. Reads
@@ -203,8 +214,30 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   //     the reference cases.
   pm.addPass(mlir::hip::createInferShapesPass());
 
+  // 1b-if. Size each dynamic hip.if output. onnx-if-outline left a
+  //        `hip.if_result_dim` placeholder per `?` dim; the branch bodies are
+  //        now lowered, so each size is host arithmetic on the captures.
+  //        Runs before hip-externalize-constants, which moves the shape
+  //        constants that arithmetic reads out of the IR.
+  pm.addPass(mlir::hip::createResolveIfResultDimsPass(
+      options.allowMemoryShapeConstants));
+
   // 1b*. HIP-to-HIP pattern rewriting, Such as Q/DQ fusion
   pm.addPass(mlir::hip::createHipFusionTransformPass());
+
+  // 1b**. Sibling fp16 hip.matmul projections of one activation with exclusive
+  //      constant weights become one wider matmul plus slices, so a single-row
+  //      decode step reads the activation once and launches one GEMV. Runs
+  //      after hip-fusion-transform so matmul-matching patterns see the
+  //      unsliced ops, and before externalization, which hides weights behind
+  //      carriers this pass cannot read.
+  {
+    mlir::hip::MergeSiblingMatmulsPassOptions mergeOptions;
+    mergeOptions.requireKernelReaders = false;
+    mergeOptions.decodeGemvOnly = true;
+    pm.addNestedPass<func::FuncOp>(
+        mlir::hip::createMergeSiblingMatmulsPass(mergeOptions));
+  }
 
   // Fold the hip.batch_norm ops that hip-fusion-transform recovered from
   // elementwise chains. It must precede externalization, which turns the
@@ -437,6 +470,8 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // Assignment verifies the proposed IDs before applying them.
   if (options.resolvePoolDomainConflicts)
     pm.addPass(mlir::hip::createResolvePoolDomainConflictsPass());
+
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createDeclarePoolBoundsPass());
 
   // hip-pool-allocs records each function's pool summary on that function (a
   // function pass may not write the module that sibling threads share). Copy
@@ -688,7 +723,7 @@ void mlir::hip::buildHipToLLVMPipeline(
   // no-ops on modules with no stateful ops.
   // Compile backend operations (Loom: each hip.matmul_packed) ahead of time;
   // they then lower to runtime calls. Runs before op-state slots are assigned.
-  compiler_backends::addCompilePasses(pm);
+  compiler_backends::addCompilePasses(pm, options.loomCompileCache);
   pm.addPass(createAssignOpStateSlotsPass());
   pm.addPass(createGenerateOpStateInitPass());
 

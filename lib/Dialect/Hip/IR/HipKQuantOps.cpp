@@ -474,6 +474,8 @@ LogicalResult RowProgramOp::verify() {
     case HIP_ROW_MUL_VECTOR:
     case HIP_ROW_MUL_SCALAR:
     case HIP_ROW_ADD_VECTOR:
+    case HIP_ROW_MIN_SCALAR:
+    case HIP_ROW_MAX_SCALAR:
       ok = reg(dst) && reg(a) && b >= 0 &&
            b < static_cast<int>(getVectors().size());
       break;

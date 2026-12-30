@@ -766,7 +766,7 @@ def run_rank_build(args):
     records = ut_rank_tools.evidence(args.rank_log)
     if any(not r["leaf"].startswith("gqa/") or ("/prefill/" in r["leaf"] and ("_Wi8_" in r["leaf"]) != (args.prefill_kv == "int8")) for r in records):
         raise ValueError("select one prefill KV input policy for its Fp16 lookup keys")
-    summary = ut_lut_from_table.update_points(args.op, doc, records)
+    summary = ut_lut_from_table.update_points(args.op, doc, records, versioned=args.versioned)
     output = ut_rank_tools.private_path(args.out, LUT_DIR)
     output.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     output.with_suffix(".rank-report.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -781,6 +781,8 @@ import ut_lut_from_table
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--versioned', action='store_true',
+                    help='rank-build/seed/report: select additive v2 points; retain legacy records')
     ap.add_argument('command',
                     choices=['plan', 'measure', 'build', 'compile', 'all', 'rank-catalog', 'rank-candidates', 'rank-measure', 'rank-build', 'rank-reference-candidates', 'rank-seed', 'rank-report'])
     ap.add_argument('--arch', default='1151', help='GPU arch suffix (default: 1151)')

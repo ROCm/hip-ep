@@ -9,6 +9,10 @@
 
 #include <cstdint>
 
+// Most slot rows a slot pool holds: hip_qmoe_bucket_tokens_ragged keeps a
+// num_experts-entry LDS histogram and rejects more than this many experts.
+constexpr int64_t kQMoEMaxPoolSlots = 1024;
+
 // Replaces the expert operands of one hip.qmoe call with a slot pool.
 // `prepare` runs after routing, with the num_tokens * k device expert indices
 // on the state stream. It makes those experts resident, rewrites the indices
@@ -23,17 +27,20 @@ struct QMoEExpertHook {
   void *ctx;
 };
 
-// Resolves the expert operands of one offloaded wrap_qmoe call. Resident
-// tables come back in `tables` (fc1 weights, scales, bias, fc2 weights,
-// scales, bias) with `hook` null; otherwise `hook` points to a slot hook that
-// stays valid for the session.
-int qmoe_expert_cache_bind(RuntimeState *state,
-                           const hipdnn_qmoe_offload_t *offload,
-                           int64_t num_experts, const void *tables[6],
-                           const QMoEExpertHook **hook);
+// Runs one offloaded wrap_qmoe call: resolves the node's expert operands and
+// calls `run` with them. Resident tables come in `tables` (fc1 weights,
+// scales, bias, fc2 weights, scales, bias) with `hook` null; otherwise `hook`
+// is a slot hook. Both are valid only during `run`: between calls, an
+// allocation on the same device may reclaim an idle pool. If workspace fails
+// to grow, release the bound operands and retry growth before binding again.
+int qmoe_expert_cache_run(RuntimeState *state,
+                          const hipdnn_qmoe_offload_t *offload,
+                          int64_t num_experts,
+                          int (*run)(void *ctx, const void *const tables[6],
+                                     const QMoEExpertHook *hook),
+                          void *ctx);
 
-// Ends the call that the last successful bind started. Until then, device
-// memory reclaim keeps that call's slot pool and `num_slots` stays valid.
-void qmoe_expert_cache_release(RuntimeState *state);
+// False while the next bind would size a cache from free device memory.
+bool qmoe_expert_cache_planned(const RuntimeState *state);
 
 #endif // HIPDNN_EP_REAL_QMOE_EXPERT_CACHE_H

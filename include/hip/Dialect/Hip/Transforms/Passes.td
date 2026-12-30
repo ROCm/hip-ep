@@ -345,6 +345,23 @@ def DecomposeConvTransposePass
   ];
 }
 
+def UnpackAttentionInputsPass
+    : Pass<"hip-unpack-attention-inputs", "mlir::func::FuncOp"> {
+  let summary = "Separate the packed Q, K and V of hip.multi_head_attention";
+  let description = [{
+    Rewrites a `hip.multi_head_attention` whose key packs K and V
+    ([B, S, N, 2, H]) or whose query packs Q, K and V ([B, S, N, 3, H]) to
+    separate [B, S, N * H] operands, the form the runtime kernel reads. One
+    `hip.transpose` moves the pack axis to the front, and each part is a
+    contiguous `tensor.extract_slice` of the result.
+
+    N and H must be static; B and S may be dynamic. Other forms are left
+    unchanged. On the rocMLIR path the pass must run after the fusion, since a
+    rocMLIR attention kernel reads the packed operand itself.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RecognizeNearestUpsamplePass
     : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
   let summary = "Replace a nearest upsample written as reshapes, broadcasts "
@@ -462,12 +479,25 @@ def FoldLayerNormPass
     the rank>4 packs. On the rocMLIR path a neighbouring anchor kernel takes
     the transpose as a view.
 
-    Only f16 and f32 chains with a static normalized dimension and a scalar
-    constant epsilon fold; an intermediate with other users stays for them. It runs
-    in the shared ONNX->HIP head right after hip-fold-batchnorm, so any
-    frontend that emits these HIP ops gets the fold, and on the rocMLIR path
-    it runs before the fusion outlines the chain into elementwise kernels or
-    the residual add into the producing GEMM.
+    Without the mean subtraction, an f32 x * rsqrt(ReduceMean(x * x) + eps)
+    becomes hip.rms_norm {round_steps} with a scale of ones, which keeps the
+    bits of the separate ops. It folds for a last dimension of 33 to 8191 and
+    a shape that is not fully static (hip-fuse-reduce-of-product sums a static
+    chain in another order), and no residual or gate folds into it. An f16
+    chain and an L2 norm (ReduceSum) stay separate. A same-shape hip.add
+    feeding a hip.rms_norm folds into hip.skip_rms_norm {round_sum}, which
+    keeps the bits of the two ops; rms_norm(x) * swish(z) with a plain f32
+    SiLU becomes hip.gated_rms_norm {silu}; and exact f16<->f32 casts around
+    these norms fold into them, except a cast whose fold would leave a norm
+    without round_steps all-f16: that kernel rounds its result once. A
+    residual whose dynamic extents are not proven equal stays separate.
+
+    Only f16 and f32 LayerNorm chains with a static normalized dimension and a
+    scalar constant epsilon fold; an intermediate with other users stays for
+    them. The pass runs in the shared ONNX->HIP head right after
+    hip-fold-batchnorm, so any frontend that emits these HIP ops gets the
+    fold, and on the rocMLIR path it runs before the fusion outlines the chain
+    into elementwise kernels or the residual add into the producing GEMM.
   }];
   let dependentDialects = [
     "mlir::hip::HipDialect",
@@ -607,9 +637,20 @@ def PromoteStridedHipOperandsPass
 
     This placement ensures the new transient allocations are routed through
     the HIP memory pool instead of producing extra hipMalloc calls.
+
+    A floating-point input whose static layout may still be dense at runtime
+    (for example a slice whose strided outer extents are dynamic and turn out
+    to be 1) is copied only when `hip.is_contiguous` fails. Otherwise the
+    consumer reads `hip.contiguous_alias` of the source through an
+    `arith.select`, which keeps both the source and the temporary live through
+    the consumer for pool planning. Inputs the consumer writes are always
+    copied.
   }];
   let dependentDialects = [
-    "mlir::memref::MemRefDialect"
+    "mlir::arith::ArithDialect",
+    "mlir::hip::HipDialect",
+    "mlir::memref::MemRefDialect",
+    "mlir::scf::SCFDialect"
   ];
 }
 
@@ -729,6 +770,29 @@ def VerifyPoolDomainsPass : Pass<"hip-verify-pool-domains", "mlir::ModuleOp"> {
   let options = [
     ListOption<"propose", "propose", "std::string",
                "Check function:domain:replacement instead of the ID in the IR">
+  ];
+}
+
+def DeclarePoolBoundsPass
+    : Pass<"hip-declare-pool-bounds", "mlir::func::FuncOp"> {
+  let summary = "Declare an upper bound of each @main_graph pool at entry";
+  let description = [{
+    For each `hip.get_pool` in `@main_graph`, derives an upper bound of its
+    size from values available at function entry and emits `hip.declare_pool`
+    there. A size computed from input dimensions and constants is declared
+    exactly. A size that also depends on a runtime value, such as a
+    `hip.readback_scalar`, is declared when arithmetic on that value bounds it
+    (`arith.minsi` with an input dimension). A pool without a derivable bound
+    gets no declaration.
+
+    Runs after `hip-resolve-pool-domain-conflicts`, so the declared domain IDs
+    are final. The size arithmetic is cloned to the entry; the following CSE
+    merges it with the original.
+  }];
+  let dependentDialects = [
+    "mlir::hip::HipDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::memref::MemRefDialect"
   ];
 }
 
@@ -1142,6 +1206,34 @@ def InferShapesPass : Pass<"hip-infer-shapes", "mlir::ModuleOp"> {
   ];
 }
 
+def ResolveIfResultDimsPass
+    : Pass<"hip-resolve-if-result-dims", "mlir::ModuleOp"> {
+  let summary = "Replace hip.if_result_dim with host size arithmetic selected "
+                "between the then and else branches";
+  let description = [{
+    `onnx-if-outline` sizes each `?` dimension of a hip.if o_init with a
+    `hip.if_result_dim` placeholder, because the branch bodies are still
+    ONNX there. Once they are lowered, this pass rebuilds each branch's
+    output size from its captures as host arithmetic in the caller and
+    selects between the then and else sizes on the hip.if condition. A
+    size that depends on tensor data (e.g. NonZero) is reported as an
+    error naming the If output.
+
+    Runs after `convert-onnx-to-hip` and before
+    `hip-externalize-constants`, which moves the shape constants the
+    arithmetic reads out of the IR.
+
+    Memory-address shape carriers are rejected here; only the in-process
+    production pipeline, which owns the importer's storage, creates the
+    pass with them enabled.
+  }];
+  let dependentDialects = [
+    "mlir::affine::AffineDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::tensor::TensorDialect"
+  ];
+}
+
 def InferLoopBodyShapesPass
     : Pass<"hip-infer-loop-body-shapes", "mlir::ModuleOp"> {
   let summary = "Rank-establish unranked tensors inside outlined hip.loop "
@@ -1410,13 +1502,28 @@ def MergeSiblingMatmulsPass
 
     Ops with a transposed A, dynamic K or N, non-constant weights, or siblings
     in another block are left unchanged.
+
+    With `require-kernel-readers=false` every sibling in every block joins,
+    whatever reads it; a reader that needs a dense operand gets a copy from
+    `hip-promote-strided-operands`, and one that reads a dense slice in place
+    (a single decode row) does not. The default ONNX-to-HIP pipeline runs it
+    this way with `decode-gemv-only` after `hip-fusion-transform` (and before
+    constant externalization), so only single-row or dynamic-M fp16 `hip.matmul`
+    projections with exclusive constant weights and GEMV-eligible dimensions
+    (`!transB`, `K <= 8192`, `N % 8 == 0`, merged `N <= 512`) merge into one
+    wide GEMV without affecting static multi-row models, duplicating shared
+    weights, or interfering with matmul-matching fusions.
   }];
   let options = [
     Option<"minSiblings", "min-siblings", "int64_t", "2",
            "Smallest number of sibling matmuls to merge">,
     Option<"requireKernelReaders", "require-kernel-readers", "bool", "true",
            "Merge only siblings whose one reader is an anchor, through "
-           "fusable views and pointwise ops">
+           "fusable views and pointwise ops">,
+    Option<"decodeGemvOnly", "decode-gemv-only", "bool", "false",
+           "Merge only fp16 hip.matmul siblings eligible for the single-row "
+           "GEMV (!transB, K <= 8192, N % 8 == 0, merged N <= 512), with "
+           "exclusive constant weights and no static outer extent > 1">
   ];
   let dependentDialects = ["mlir::tensor::TensorDialect"];
 }

@@ -13,6 +13,7 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   llvm.func @wrap_second(!llvm.ptr) -> i32
   llvm.func @plugin_status(!llvm.ptr) -> i32
   llvm.func @hipdnn_ep_run_if(!llvm.ptr, !llvm.ptr) -> i32
+  llvm.func @hipdnn_ep_get_pool_base(!llvm.ptr, i32, i64) -> !llvm.ptr
 
   // CHECK-LABEL: llvm.func private @branch(
   // CHECK-SAME: -> i32
@@ -50,6 +51,12 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
   // CHECK: %[[DRIVER:.*]] = llvm.call @hipdnn_ep_run_if
   // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR:bb[0-9]+]](%[[DRIVER]] : i32), ^[[SUCCESS:bb[0-9]+]]
   // CHECK-NEXT: ^[[SUCCESS]]:
+  // CHECK-NEXT: %[[POOL:.*]] = llvm.call @hipdnn_ep_get_pool_base
+  // CHECK-NEXT: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+  // CHECK-NEXT: %[[NO_POOL:.*]] = llvm.icmp "eq" %[[POOL]], %[[NULL]] : !llvm.ptr
+  // CHECK-NEXT: %[[ALLOC_FAILED:.*]] = llvm.mlir.constant(-100 : i32) : i32
+  // CHECK-NEXT: llvm.cond_br %[[NO_POOL]], ^[[GRAPH_ERR]](%[[ALLOC_FAILED]] : i32), ^[[HAVE_POOL:bb[0-9]+]]
+  // CHECK-NEXT: ^[[HAVE_POOL]]:
   // CHECK-NEXT: %[[PLUGIN:.*]] = llvm.call @plugin_status
   // CHECK: llvm.cond_br {{.*}}, ^[[GRAPH_ERR]](%[[PLUGIN]] : i32),
   // CHECK: llvm.call @hipdnn_ep_graph_host_free(%[[HOST]])
@@ -61,6 +68,8 @@ module attributes {hipdnn.input_count = 0 : i64, hipdnn.input_shapes = [],
     %buf = llvm.call @malloc(%size) : (i64) -> !llvm.ptr
     %callback = llvm.mlir.addressof @branch_trampoline : !llvm.ptr
     %rc = llvm.call @hipdnn_ep_run_if(%state, %callback) : (!llvm.ptr, !llvm.ptr) -> i32
+    %domain = llvm.mlir.constant(0 : i32) : i32
+    %pool = llvm.call @hipdnn_ep_get_pool_base(%state, %domain, %size) : (!llvm.ptr, i32, i64) -> !llvm.ptr
     %plugin = llvm.call @plugin_status(%state) {hip.runtime_status} : (!llvm.ptr) -> i32
     llvm.call @free(%buf) : (!llvm.ptr) -> ()
     llvm.return
