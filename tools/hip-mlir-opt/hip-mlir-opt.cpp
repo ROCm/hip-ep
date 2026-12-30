@@ -4,6 +4,7 @@
  */
 
 #include "CrashHandler.h"
+#include "hip/Compiler/OpReport.h"
 #include "hip/Compiler/PluginRegistry.h"
 #include "hip/Dialect/Hip/IR/HipBufferize.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -46,8 +47,14 @@
 #include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinDialect.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Support/FileUtilities.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
+
+#include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/ToolOutputFile.h"
 
 #include "hip/Conversion/OnnxToHip/Passes.h"
 #include "hip/InitAllPasses.h"
@@ -60,6 +67,38 @@
 #ifdef HIPDNN_EP_INCLUDE_TEST_PASSES
 #include "Dialect/Hip/TestHipPasses.h"
 #endif
+
+// MlirOptMain with the op report attached to each pass manager it makes. Its
+// argc/argv overload builds the config itself and leaves no room for that.
+static mlir::LogicalResult runWithReport(int argc, char **argv,
+                                         llvm::StringRef toolName,
+                                         mlir::DialectRegistry &registry) {
+  auto [inputName, outputName] =
+      mlir::registerAndParseCLIOptions(argc, argv, toolName, registry);
+  llvm::InitLLVM initLLVM(argc, argv);
+  const auto parsed = mlir::MlirOptMainConfig::createFromCLOptions();
+  mlir::MlirOptMainConfig config = parsed;
+  config.setPassPipelineSetupFn([&parsed](mlir::PassManager &pm) {
+    hip::compiler::OpReport().attach(pm);
+    if (mlir::failed(parsed.setupPassPipeline(pm)))
+      return mlir::failure();
+    hip::compiler::OpReport::addCleanup(pm);
+    return mlir::success();
+  });
+
+  std::string error;
+  auto input = mlir::openInputFile(inputName, &error);
+  auto output = input ? mlir::openOutputFile(outputName, &error) : nullptr;
+  if (!output) {
+    llvm::errs() << error << "\n";
+    return mlir::failure();
+  }
+  if (mlir::failed(
+          mlir::MlirOptMain(output->os(), std::move(input), registry, config)))
+    return mlir::failure();
+  output->keep();
+  return mlir::success();
+}
 
 int main(int argc, char **argv) {
   hip::install_crash_handlers("hip-mlir-opt");
@@ -109,6 +148,7 @@ int main(int argc, char **argv) {
   // the EP share. Defined once (InitAllPasses.h) so the two never drift; see
   // that function for the set and docs/pipeline_pass_menu.md for the catalogue.
   hip::compiler::registerAllPasses();
+  hip::compiler::OpReport::registerCleanup();
 
 #ifdef HIPDNN_EP_BUILD_PYTORCH
   // The Torch backend-contract dialect and convert-torch-to-hip, so the PyTorch
@@ -156,6 +196,10 @@ int main(int argc, char **argv) {
   for (auto registerFn : hip::compiler::pluginDialectRegistrations())
     registerFn(registry);
 
-  return mlir::asMainReturnCode(mlir::MlirOptMain(
-      argc, argv, "hip-mlir-opt: HIP dialect compiler driver\n", registry));
+  constexpr llvm::StringLiteral toolName =
+      "hip-mlir-opt: HIP dialect compiler driver\n";
+  return mlir::asMainReturnCode(
+      hip::compiler::OpReport::enabled()
+          ? runWithReport(argc, argv, toolName, registry)
+          : mlir::MlirOptMain(argc, argv, toolName, registry));
 }

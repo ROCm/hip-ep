@@ -63,6 +63,7 @@
 #include <cstdlib>
 #include <memory>
 #include <sstream>
+#include <utility>
 
 namespace hip::compiler {
 
@@ -648,7 +649,10 @@ bool CompilerDriver::runMLIRPasses(
     mlir::ModuleOp module, const mlir::hip::CompilationOptionsT &options,
     std::string &error_message, bool hipInput,
     llvm::StringRef boardCacheDirectory) {
+  // Outlives the pass managers below and prints when this function returns.
+  OpReport opReport = std::exchange(opReport_, {});
   mlir::PassManager pm(module.getContext());
+  opReport.attach(pm);
   // Resolved once here and passed down, so the pipeline choice, the autotune
   // space and the LUT decision all see the same session values.
   const RocMlirSettings rocMlir = rocMlirSettingsFor(options);
@@ -770,6 +774,7 @@ bool CompilerDriver::runMLIRPasses(
 
     {
       mlir::PassManager headPm(module.getContext());
+      opReport.attach(headPm);
       mlir::hip::buildOnnxToHipPipelineHead(headPm, demoteF64Enabled());
       // rocMLIR convolutions run in proportion to their outputs, so here a
       // slice that steps over output positions also becomes the stride of
@@ -815,6 +820,7 @@ bool CompilerDriver::runMLIRPasses(
       }
       dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
+      opReport.attach(fusePm);
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
       // The gated fp16 3x3 convs run with the ahead-of-time Winograd

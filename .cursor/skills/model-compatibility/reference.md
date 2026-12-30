@@ -37,9 +37,9 @@ An operator with no converter **does not fail the pass** --
 covers the whole model. Operations still named `onnx.*` afterwards are the
 ones with no converter, or whose matcher declined.
 
-The verdict comes from diffing the IR, not from parsing the
-`[convert-onnx-to-hip] N unconverted ...` line. That line is still read, as
-a cross-check.
+The verdict comes from diffing the IR, not from parsing the `UNSUPPORTED`
+lines of the compiler's op report (`HIPDNN_EP_DEBUG=1`). Those are still read,
+as a cross-check.
 
 Results pair back to inputs through `loc("<file>":<line>:<col>)`, which is
 why the operator counts carry line numbers.
