@@ -57,8 +57,8 @@ struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
   std::string key;
-  /// Which fit the values come from. Part of the artifact target, so it
-  /// changes with every change of a value below.
+  /// Which fit the values come from. Part of the artifact target while
+  /// Winograd is on, so it changes with every change of a value below.
   std::string fit;
   /// Winograd is on when HIPDNN_EP_WINOGRAD is unset.
   bool winogradDefaultOn = false;

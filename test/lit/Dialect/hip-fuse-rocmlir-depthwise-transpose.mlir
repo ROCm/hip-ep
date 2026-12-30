@@ -158,7 +158,7 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x64x64x128xf16>, %w: tens
 
 // -----
 
-// A 7x7 map has many taps only because it has many channels. It folds.
+// A map with a side below 8 folds, however many taps its channels add up to.
 
 // SEP-LABEL: func.func @main_graph
 // SEP-NOT: hip.transpose(
