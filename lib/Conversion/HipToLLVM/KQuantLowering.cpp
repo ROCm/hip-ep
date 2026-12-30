@@ -129,9 +129,9 @@ struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
   matchAndRewrite(QuantizeQ8_1Op op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
+    auto activationType = cast<MemRefType>(op.getActivation().getType());
     auto [rows, batch] =
-        getRowsAndBatch(cast<MemRefType>(op.getActivation().getType()),
-                        adaptor.getActivation(), rewriter, loc);
+        getRowsAndBatch(activationType, adaptor.getActivation(), rewriter, loc);
     return callWrapper(
         op, kWrapQuantizeQ8_1, adaptor.getCtx(),
         {adaptor.getActivation(), adaptor.getOutput()},
@@ -141,7 +141,14 @@ struct QuantizeQ8_1OpLowering : public ConvertOpToLLVMPattern<QuantizeQ8_1Op> {
                    *kquant::getQuantizeActivationId(op.getInputActivation())),
          optionalPointer(op.getGate(), adaptor.getGate(), rewriter, loc),
          createI64(rewriter, loc,
-                   *kquant::getQuantizeGateId(op.getGateActivation()))},
+                   *kquant::getQuantizeGateId(op.getGateActivation())),
+         // The rows' width (static when it is not K), and the window's first
+         // column.
+         createI64(rewriter, loc,
+                   ShapedType::isDynamic(activationType.getShape().back())
+                       ? op.getK()
+                       : activationType.getShape().back()),
+         createI64(rewriter, loc, op.getInputOffset())},
         rewriter);
   }
 };
@@ -842,6 +849,8 @@ struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
   }
 };
 
+/// T the rows', W the output's width, the transform's knobs, then the rows'
+/// width and the column of a head's share of a row its values start at.
 struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -850,11 +859,12 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     auto rowsType = cast<MemRefType>(op.getRows().getType());
+    auto outputType = cast<MemRefType>(op.getOutput().getType());
     return callWrapper(
         op, kWrapHeadNormRope, adaptor.getCtx(),
         {adaptor.getRows(), adaptor.getOutput()},
         {getMemRefDimSize(rowsType, 0, adaptor.getRows(), rewriter, loc),
-         createI64(rewriter, loc, rowsType.getDimSize(1)),
+         createI64(rewriter, loc, outputType.getDimSize(1)),
          optionalPointer(op.getCos(), adaptor.getCos(), rewriter, loc),
          optionalPointer(op.getSin(), adaptor.getSin(), rewriter, loc),
          optionalPointer(op.getNorm(), adaptor.getNorm(), rewriter, loc),
@@ -863,7 +873,9 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
          f32Constant(op.getScaleAttr(), rewriter, loc),
          createI64(rewriter, loc, op.getInterleaved()),
          createI64(rewriter, loc, op.getRopeHeads()),
-         createI64(rewriter, loc, op.getRotaryDim())},
+         createI64(rewriter, loc, op.getRotaryDim()),
+         createI64(rewriter, loc, rowsType.getDimSize(1)),
+         createI64(rewriter, loc, op.getInputOffset())},
         rewriter);
   }
 };

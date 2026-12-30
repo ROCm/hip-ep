@@ -8923,6 +8923,11 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
     the activation's shape) after `gate_activation` ("sigmoid":
     `1 / (1 + exp(-g))`, or "none").
 
+    A plain quantization may read a column window of wider rows: with an
+    activation `[..., M, W]` (W static, `input_offset + K <= W`), row m's
+    columns `[input_offset, input_offset + K)` - a part of a projection's
+    rows, read where the projection wrote it.
+
     Example:
     ```mlir
     hip.quantize_q8_1(%ctx) ins(%x : memref<1x1x4x3072xf32, 1>)
@@ -8937,7 +8942,8 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
     I64Attr:$K,
     DefaultValuedAttr<F32Attr, "1.0f">:$input_scale,
     DefaultValuedStrAttr<StrAttr, "none">:$input_activation,
-    DefaultValuedStrAttr<StrAttr, "sigmoid">:$gate_activation
+    DefaultValuedStrAttr<StrAttr, "sigmoid">:$gate_activation,
+    DefaultValuedAttr<I64Attr, "0">:$input_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $activation `:` type($activation) `)`
@@ -8952,13 +8958,13 @@ def Hip_QuantizeQ8_1Op : Hip_DpsOp_AutoReifyInfer<"quantize_q8_1"> {
       build($_builder, $_state, resultTensors, ctx, activation,
             /*gate=*/Value(), output, K, $_builder.getF32FloatAttr(1.0f),
             $_builder.getStringAttr("none"),
-            $_builder.getStringAttr("sigmoid"));
+            $_builder.getStringAttr("sigmoid"), /*input_offset=*/IntegerAttr());
     }]>,
     OpBuilder<(ins "Value":$ctx, "Value":$activation, "Value":$output,
                    "IntegerAttr":$K), [{
       build($_builder, $_state, ctx, activation, /*gate=*/Value(), output, K,
             $_builder.getF32FloatAttr(1.0f), $_builder.getStringAttr("none"),
-            $_builder.getStringAttr("sigmoid"));
+            $_builder.getStringAttr("sigmoid"), /*input_offset=*/IntegerAttr());
     }]>
   ];
   let hasVerifier = 1;
@@ -9776,6 +9782,12 @@ def Hip_HeadNormRopeOp :
     when `interleaved`, R / 2 apart otherwise - after the norm (a rotated
     head is then the normalized one); then times `scale`. A query's
     preparation for attention in one pass.
+
+    `rows` may be wider than `output` (`[T, W']`, W' a multiple of the
+    heads' count H = W / D): head h of a row is then read from columns
+    `[h * W' / H + input_offset, h * W' / H + input_offset + D)` - the
+    rotated part of each of a projection's heads, read where the projection
+    wrote it.
   }];
   let arguments = (ins
     Hip_ContextType:$ctx,
@@ -9788,7 +9800,8 @@ def Hip_HeadNormRopeOp :
     DefaultValuedAttr<I64Attr, "1">:$rope_heads,
     DefaultValuedAttr<I64Attr, "0">:$rotary_dim,
     DefaultValuedAttr<F32Attr, "0.0f">:$epsilon,
-    DefaultValuedAttr<F32Attr, "1.0f">:$scale
+    DefaultValuedAttr<F32Attr, "1.0f">:$scale,
+    DefaultValuedAttr<I64Attr, "0">:$input_offset
   );
   let assemblyFormat = [{
     `(` $ctx `)` `ins` `(` $rows `:` type($rows) `)`

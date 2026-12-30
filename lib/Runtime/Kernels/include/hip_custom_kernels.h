@@ -3324,7 +3324,9 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  * indices[t] (i32 or i64 by `index_bytes`) of the f16 or f32 (`state_bytes`)
  * state `output` [capacity, state_width], an index out of [0, capacity)
  * writing nothing; hip_ggml_head_norm_rope writes F32 rows
- * [tokens, width] times `scale`. */
+ * [tokens, width] times `scale`, the heads read from rows [tokens,
+ * rows_width] (rows_width = width, rows_offset 0: the rows written), a
+ * head's values from column rows_offset of its share of the row. */
 HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
                                      const void *indices, int index_bytes,
                                      const float *cos, const float *sin,
@@ -3342,7 +3344,9 @@ HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                            float scale, float *output,
                                            int64_t tokens, int64_t width,
                                            int interleaved, int64_t rope_heads,
-                                           int64_t rotary_dim);
+                                           int64_t rotary_dim,
+                                           int64_t rows_width,
+                                           int64_t rows_offset);
 
 /*
  * 1 to 4 fp16 rows of hip.hyper_connection_up_pre_mix in a single launch:
@@ -5902,6 +5906,16 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_q8_1(
 HIP_KERNEL_API int hip_quantize_q8_1(void *stream, const float *activation,
                                      void *quantized_activation, int64_t M,
                                      int64_t K, int64_t batch_count);
+
+/* hip_quantize_q8_1 of `rows` rows of K values, row r's at
+ * activation[r * row_width + column_offset]: a column window of wider rows
+ * (column_offset + K <= row_width). */
+HIP_KERNEL_API int hip_quantize_q8_1_columns(void *stream,
+                                             const float *activation,
+                                             void *quantized_activation,
+                                             int64_t rows, int64_t K,
+                                             int64_t row_width,
+                                             int64_t column_offset);
 
 /* Each of `rows` rows [K] divided by its divisor
  * exp(exp_scale * clamp(ceil(log_scale * log(amax_scale * max|row|)),

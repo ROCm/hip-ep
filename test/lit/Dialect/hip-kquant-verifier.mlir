@@ -7,7 +7,8 @@
 // hip.kquant_matmul_q8_1, hip.kquant_swiglu_q8_1, the routed
 // hip.kquant_mul_mat_id_*, hip.moe_route, hip.token_major_gqa and
 // hip.ssm_scan: their printed forms parse back, and their verifiers; and
-// hip.set_rows into columns of wider state rows.
+// hip.set_rows into columns of wider state rows, and hip.quantize_q8_1 and
+// hip.head_norm_rope reading column windows of wider rows.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -743,4 +744,70 @@ func.func @set_rows_columns_past_row(%ctx: !hip.context, %rows: tensor<3x8xf32>,
       outs(%state : tensor<8x24xf16>) {column_offset = 20 : i64}
       : tensor<8x24xf16>
   return %r : tensor<8x24xf16>
+}
+
+// -----
+
+// A plain quantization of a column window of wider rows, and heads read
+// from their shares of wider rows.
+// CHECK-LABEL: func.func @column_windows
+// CHECK: hip.quantize_q8_1
+// CHECK-SAME: input_offset = 16 : i64
+// CHECK: hip.head_norm_rope
+// CHECK-SAME: input_offset = 32 : i64
+func.func @column_windows(%ctx: !hip.context, %x: tensor<1x3x2x48xf32>,
+                          %q: tensor<1x3x2x36xui8>, %rows: tensor<3x96xf32>,
+                          %cos: tensor<1x3x8xf32>, %sin: tensor<1x3x8xf32>,
+                          %out: tensor<3x32xf32>)
+    -> (tensor<1x3x2x36xui8>, tensor<3x32xf32>) {
+  %a = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x3x2x48xf32>)
+      outs(%q : tensor<1x3x2x36xui8>) {K = 32 : i64, input_offset = 16 : i64}
+      : tensor<1x3x2x36xui8>
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x96xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x32xf32>)
+      {input_offset = 32 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+      : tensor<3x32xf32>
+  return %a, %b : tensor<1x3x2x36xui8>, tensor<3x32xf32>
+}
+
+// -----
+
+func.func @quantize_window_past_row(%ctx: !hip.context,
+                                    %x: tensor<1x3x2x48xf32>,
+                                    %q: tensor<1x3x2x36xui8>)
+    -> tensor<1x3x2x36xui8> {
+  // expected-error @+1 {{requires the activation's innermost dimension to be K, or a plain quantization's static rows holding K values from input_offset}}
+  %a = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x3x2x48xf32>)
+      outs(%q : tensor<1x3x2x36xui8>) {K = 32 : i64, input_offset = 32 : i64}
+      : tensor<1x3x2x36xui8>
+  return %a : tensor<1x3x2x36xui8>
+}
+
+// -----
+
+func.func @quantize_window_prologue(%ctx: !hip.context,
+                                    %x: tensor<1x3x2x48xf32>,
+                                    %q: tensor<1x3x2x36xui8>)
+    -> tensor<1x3x2x36xui8> {
+  // expected-error @+1 {{requires the activation's innermost dimension to be K, or a plain quantization's static rows holding K values from input_offset}}
+  %a = hip.quantize_q8_1(%ctx) ins(%x : tensor<1x3x2x48xf32>)
+      outs(%q : tensor<1x3x2x36xui8>)
+      {K = 32 : i64, input_activation = "silu"} : tensor<1x3x2x36xui8>
+  return %a : tensor<1x3x2x36xui8>
+}
+
+// -----
+
+func.func @head_window_past_share(%ctx: !hip.context, %rows: tensor<3x96xf32>,
+                                  %cos: tensor<1x3x8xf32>,
+                                  %sin: tensor<1x3x8xf32>,
+                                  %out: tensor<3x32xf32>) -> tensor<3x32xf32> {
+  // expected-error @+1 {{requires the rows to hold each head's values within its share of a row from input_offset}}
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x96xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x32xf32>)
+      {input_offset = 40 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+      : tensor<3x32xf32>
+  return %b : tensor<3x32xf32>
 }

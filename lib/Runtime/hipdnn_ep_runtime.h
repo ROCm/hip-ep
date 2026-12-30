@@ -2547,12 +2547,15 @@ int wrap_gated_delta_net(
 
 // The value quantized is act(activation * input_scale) (input_activation a
 // hip_kquant_quantize_input_t) times gate_act(gate) when `gate` is not null
-// (gate_activation a hip_kquant_quantize_gate_t).
+// (gate_activation a hip_kquant_quantize_gate_t). The activation's rows are
+// `row_width` wide, their K values from column `column_offset` (row_width
+// K, column_offset 0: rows of K values).
 int wrap_quantize_q8_1(RuntimeState *state, const float *activation,
                        void *quantized_activation, int64_t M, int64_t K,
                        int64_t batch_count, float input_scale,
                        int64_t input_activation, const float *gate,
-                       int64_t gate_activation);
+                       int64_t gate_activation, int64_t row_width,
+                       int64_t column_offset);
 
 // hip.row_program (hip_custom_kernels.h, hip_row_program): the rows', the
 // vectors' and the outputs' pointers as arrays, `instructions` instructions
@@ -2725,12 +2728,15 @@ int wrap_set_rows(RuntimeState *state, const float *rows, const void *indices,
 // hip.head_norm_rope: F32 rows [tokens, width] head by head: RMS-normalized
 // by `norm` [norm_width] (epsilon) when not null, rotated by cos and sin
 // [tokens, rotary_dim / 2] (rope_heads heads, adjacent pairs when
-// interleaved) when not null, times `scale`, into `output`.
+// interleaved) when not null, times `scale`, into `output`; the heads read
+// from rows [tokens, rows_width], a head's values from column rows_offset of
+// its share of the row.
 int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
                         int64_t tokens, int64_t width, const float *cos,
                         const float *sin, const float *norm, int64_t norm_width,
                         float epsilon, float scale, int64_t interleaved,
-                        int64_t rope_heads, int64_t rotary_dim);
+                        int64_t rope_heads, int64_t rotary_dim,
+                        int64_t rows_width, int64_t rows_offset);
 
 int wrap_gated_delta_net_ggml_cache(
     RuntimeState *state, const float *query, const float *key,

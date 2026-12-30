@@ -198,9 +198,15 @@ bool validRowCount(int64_t M, int64_t batchCount, int64_t &totalRows) {
   return true;
 }
 
+/// Q8_1 block b of `activation`'s rows, each `blocksPerRow` blocks taken from
+/// column `columnOffset` of a row `rowWidth` wide when `Windowed`; of dense
+/// rows (block b at element b * 32) otherwise.
+template <bool Windowed>
 __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
                                    Q8_1Block *__restrict__ quantized,
-                                   int64_t blockCount, int sumMode) {
+                                   int64_t blockCount, int sumMode,
+                                   int64_t blocksPerRow, int64_t rowWidth,
+                                   int64_t columnOffset) {
   const int lane = threadIdx.x % warpSize;
   const int waveInBlock = threadIdx.x / warpSize;
   const int wavesPerBlock = blockDim.x / warpSize;
@@ -210,7 +216,11 @@ __global__ void quantizeQ8_1Kernel(const float *__restrict__ activation,
     return;
   }
 
-  const float value = lane < 32 ? activation[blockIndex * 32 + lane] : 0.0f;
+  const float *row =
+      Windowed ? activation + blockIndex / blocksPerRow * rowWidth +
+                     columnOffset + blockIndex % blocksPerRow * 32
+               : activation + blockIndex * 32;
+  const float value = lane < 32 ? row[lane] : 0.0f;
   float maximum = waveReduceMax(fabsf(value));
   maximum = __shfl(maximum, 0);
   const float scale = maximum / 127.0f;
@@ -1819,7 +1829,8 @@ bool q8ScratchSize(int64_t M, int64_t K, int64_t batchCount, size_t &bytes) {
 
 int launchQuantizeQ8_1(void *stream, const float *activation,
                        Q8_1Block *quantizedActivation, int64_t M, int64_t K,
-                       int64_t batchCount, int waveSize, int sumMode) {
+                       int64_t batchCount, int waveSize, int sumMode,
+                       int64_t rowWidth = 0, int64_t columnOffset = 0) {
   const int wavesPerBlock = kThreads / waveSize;
   const int64_t activationBlockCount = batchCount * M * (K / kQ8BlockElements);
   const int64_t quantizeGrid = activationBlockCount / wavesPerBlock +
@@ -1832,10 +1843,21 @@ int launchQuantizeQ8_1(void *stream, const float *activation,
   }
   const int effectiveSumMode =
       resolveQ8SumMode(sumMode, activationBlockCount / (K / kQ8BlockElements));
-  hipLaunchKernelGGL(
-      quantizeQ8_1Kernel, dim3(static_cast<unsigned>(quantizeGrid)),
-      dim3(kThreads), 0, static_cast<hipStream_t>(stream), activation,
-      quantizedActivation, activationBlockCount, effectiveSumMode);
+  // Rows of K values read as one run of blocks; a column window of wider
+  // rows block by block.
+  if (rowWidth != 0 && rowWidth != K)
+    hipLaunchKernelGGL(quantizeQ8_1Kernel<true>,
+                       dim3(static_cast<unsigned>(quantizeGrid)),
+                       dim3(kThreads), 0, static_cast<hipStream_t>(stream),
+                       activation, quantizedActivation, activationBlockCount,
+                       effectiveSumMode, K / kQ8BlockElements, rowWidth,
+                       columnOffset);
+  else
+    hipLaunchKernelGGL(quantizeQ8_1Kernel<false>,
+                       dim3(static_cast<unsigned>(quantizeGrid)),
+                       dim3(kThreads), 0, static_cast<hipStream_t>(stream),
+                       activation, quantizedActivation, activationBlockCount,
+                       effectiveSumMode, K / kQ8BlockElements, K, 0);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -2889,6 +2911,39 @@ extern "C" int hip_quantize_q8_1(void *stream, const float *activation,
   return launchQuantizeQ8_1(stream, activation,
                             static_cast<Q8_1Block *>(quantizedActivation), M, K,
                             batchCount, waveSize, kSumIntegerForOneRow);
+}
+
+extern "C" int hip_quantize_q8_1_columns(void *stream, const float *activation,
+                                         void *quantizedActivation,
+                                         int64_t rows, int64_t K,
+                                         int64_t rowWidth,
+                                         int64_t columnOffset) {
+  int64_t totalRows = 0;
+  if (!activation || !quantizedActivation ||
+      !validRowCount(rows, 1, totalRows) || K <= 0 ||
+      K % kQ8BlockElements != 0 || columnOffset < 0 ||
+      columnOffset + K > rowWidth) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_columns: "
+                         "invalid arguments\n");
+    return -1;
+  }
+  if (reinterpret_cast<uintptr_t>(quantizedActivation) % alignof(Q8_1Block) !=
+      0) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_columns: output "
+                         "is not Q8_1-aligned\n");
+    return -1;
+  }
+  const int waveSize = deviceWaveSize();
+  if ((waveSize != 32 && waveSize != 64) || kThreads % waveSize != 0) {
+    std::fprintf(stderr, "[custom_kernels] hip_quantize_q8_1_columns: "
+                         "unsupported wave size %d\n",
+                 waveSize);
+    return -1;
+  }
+  return launchQuantizeQ8_1(stream, activation,
+                            static_cast<Q8_1Block *>(quantizedActivation),
+                            rows, K, 1, waveSize, kSumIntegerForOneRow,
+                            rowWidth, columnOffset);
 }
 
 extern "C" int hip_quantize_q8_1_row_scaled(

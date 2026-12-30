@@ -326,8 +326,18 @@ LogicalResult QuantizeQ8_1Op::verify() {
   const int64_t k = getK();
   if (k <= 0 || k % kquant::kQ8_1BlockElements != 0)
     return emitOpError("requires K to be a positive multiple of 32");
-  if (activationType.getShape().back() != k)
-    return emitOpError("requires the activation's innermost dimension to be K");
+  // A plain quantization may read a column window of wider rows.
+  const int64_t width = activationType.getShape().back();
+  const int64_t offset = getInputOffset();
+  const bool plain = !getGate() && getInputActivation() == "none" &&
+                     getInputScaleAttr().getValue().isExactlyValue(1.0);
+  if (width != k && (ShapedType::isDynamic(width) || offset < 0 ||
+                     offset + k > width || !plain))
+    return emitOpError("requires the activation's innermost dimension to be "
+                       "K, or a plain quantization's static rows holding K "
+                       "values from input_offset");
+  if (width == k && offset != 0)
+    return emitOpError("requires input_offset 0 for rows of K values");
   if (failed(verifyQ8Activation(*this, outputType, k)) ||
       failed(verifyRowPrefix(*this, activationType, outputType)))
     return failure();
@@ -1412,9 +1422,11 @@ LogicalResult SsmScanOp::verify() {
 /// The head knobs of hip.set_rows and hip.head_norm_rope against rows of
 /// `width`: both angles or neither, `rope_heads` heads of an even rotation
 /// within them, and a norm of an F32 head (the rotated one, when rotated).
+/// The head's width into `headWidth`, when asked.
 static LogicalResult verifyHeadTransform(Operation *op, int64_t width,
                                          Value cos, Value sin, Value norm,
-                                         int64_t ropeHeads, int64_t rotary) {
+                                         int64_t ropeHeads, int64_t rotary,
+                                         int64_t *headWidthOut = nullptr) {
   if (static_cast<bool>(cos) != static_cast<bool>(sin))
     return op->emitOpError("requires both of cos and sin, or neither");
   int64_t headWidth = width;
@@ -1433,15 +1445,18 @@ static LogicalResult verifyHeadTransform(Operation *op, int64_t width,
             "requires F32 cos and sin [.., T, rotary_dim / 2]");
     }
   }
-  if (!norm)
-    return success();
-  auto normType = cast<ShapedType>(norm.getType());
-  if (!normType.getElementType().isF32() || !normType.hasStaticShape() ||
-      normType.getNumElements() <= 0 ||
-      width % normType.getNumElements() != 0 ||
-      (cos && normType.getNumElements() != headWidth))
-    return op->emitOpError("requires an F32 norm of a head's width, the "
-                           "rotated head's when rotated");
+  if (norm) {
+    auto normType = cast<ShapedType>(norm.getType());
+    if (!normType.getElementType().isF32() || !normType.hasStaticShape() ||
+        normType.getNumElements() <= 0 ||
+        width % normType.getNumElements() != 0 ||
+        (cos && normType.getNumElements() != headWidth))
+      return op->emitOpError("requires an F32 norm of a head's width, the "
+                             "rotated head's when rotated");
+    headWidth = normType.getNumElements();
+  }
+  if (headWidthOut)
+    *headWidthOut = headWidth;
   return success();
 }
 
@@ -1489,15 +1504,29 @@ LogicalResult HeadNormRopeOp::verify() {
   auto outputType = cast<ShapedType>(getOutput().getType());
   if (!rowsType.getElementType().isF32() ||
       !outputType.getElementType().isF32() || rowsType.getRank() != 2 ||
-      rowsType.isDynamicDim(1) ||
-      failed(mlir::verifyCompatibleShape(rowsType.getShape(),
-                                         outputType.getShape())))
+      outputType.getRank() != 2 || rowsType.isDynamicDim(1) ||
+      outputType.isDynamicDim(1) ||
+      failed(mlir::verifyCompatibleShape(
+          ArrayRef<int64_t>{rowsType.getDimSize(0)},
+          ArrayRef<int64_t>{outputType.getDimSize(0)})))
     return emitOpError("requires F32 rows [T, W] of a static width, and "
                        "output rows alike");
   if (!getCos() && !getNorm())
     return emitOpError("requires a norm or a rotation");
-  return verifyHeadTransform(*this, rowsType.getDimSize(1), getCos(), getSin(),
-                             getNorm(), getRopeHeads(), getRotaryDim());
+  const int64_t width = outputType.getDimSize(1);
+  int64_t headWidth = 0;
+  if (failed(verifyHeadTransform(*this, width, getCos(), getSin(), getNorm(),
+                                 getRopeHeads(), getRotaryDim(), &headWidth)))
+    return failure();
+  // Wider rows: each head's share of a row, its values from input_offset.
+  const int64_t heads = width / headWidth;
+  const int64_t rowsWidth = rowsType.getDimSize(1);
+  const int64_t offset = getInputOffset();
+  if (rowsWidth % heads != 0 || offset < 0 ||
+      offset + headWidth > rowsWidth / heads)
+    return emitOpError("requires the rows to hold each head's values within "
+                       "its share of a row from input_offset");
+  return success();
 }
 
 LogicalResult MoeRouteOp::verify() {

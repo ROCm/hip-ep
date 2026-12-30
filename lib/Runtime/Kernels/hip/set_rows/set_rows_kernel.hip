@@ -57,21 +57,28 @@ struct Transform {
   int64_t rotary = 0; // 0 without cos
 };
 
+/// Where a token's heads are in a row: rows `width` apart, a row's first head
+/// at its column `offset`, the next `headStride` columns after it.
+struct RowLayout {
+  int64_t width = 0;
+  int64_t offset = 0;
+  int64_t headStride = 0;
+};
+
 /// A block per head of a token (or per `chunkPairs` pairs of an
 /// unnormalized head, a long row taking many blocks): the head's sum of
 /// squares when normalized, then each thread's pairs - pair j of the first `rotary` values (adjacent
 /// when interleaved, rotary / 2 apart otherwise) turned by the token's
 /// angles, or two of the rest as they are - normalized, scaled and stored.
 /// Indexed, the token's row goes to row indices[token] of the state, none if
-/// out of [0, capacity); otherwise to row `token`. An output row is
-/// `outputWidth` wide, the token's values from its column `outputOffset`.
+/// out of [0, capacity); otherwise to row `token`. The heads are read where
+/// `in` places them and written where `out` does.
 template <typename State, bool Indexed>
 __global__ void headRowsKernel(const float *__restrict__ rows,
                                const void *__restrict__ indices,
                                int indexBytes, Transform t,
                                State *__restrict__ output, int64_t tokens,
-                               int64_t width, int64_t outputWidth,
-                               int64_t outputOffset, int64_t capacity,
+                               RowLayout in, RowLayout out, int64_t capacity,
                                int64_t chunkPairs) {
   __shared__ float partials[kMaxThreads / 32];
   const int64_t chunks = ((t.headWidth + 1) / 2 + chunkPairs - 1) / chunkPairs;
@@ -88,9 +95,10 @@ __global__ void headRowsKernel(const float *__restrict__ rows,
       if (slot < 0 || slot >= capacity)
         continue;
     }
-    const float *source = rows + token * width + head * t.headWidth;
+    const float *source =
+        rows + token * in.width + in.offset + head * in.headStride;
     State *destination =
-        output + slot * outputWidth + outputOffset + head * t.headWidth;
+        output + slot * out.width + out.offset + head * out.headStride;
     float inverseRms = 1.0f;
     if (t.norm) {
       float squares = 0.0f;
@@ -153,7 +161,7 @@ bool headWidthOf(int64_t width, const float *cos, const float *sin,
 template <typename State, bool Indexed>
 int launch(void *stream, const float *rows, const void *indices,
            int indexBytes, const Transform &t, State *output, int64_t tokens,
-           int64_t width, int64_t outputWidth, int64_t outputOffset,
+           int64_t heads, const RowLayout &in, const RowLayout &out,
            int64_t capacity) {
   const int64_t pairs = (t.headWidth + 1) / 2;
   const int threads = static_cast<int>(
@@ -162,13 +170,13 @@ int launch(void *stream, const float *rows, const void *indices,
   // thread's each.
   const int64_t chunkPairs = t.norm ? pairs : threads;
   const int64_t chunks = (pairs + chunkPairs - 1) / chunkPairs;
-  const dim3 grid(static_cast<unsigned>(width / t.headWidth * chunks),
+  const dim3 grid(static_cast<unsigned>(heads * chunks),
                   static_cast<unsigned>(std::min<int64_t>(tokens, 65535)));
   (void)hipGetLastError();
   headRowsKernel<State, Indexed>
       <<<grid, threads, 0, static_cast<hipStream_t>(stream)>>>(
-          rows, indices, indexBytes, t, output, tokens, width, outputWidth,
-          outputOffset, capacity, chunkPairs);
+          rows, indices, indexBytes, t, output, tokens, in, out, capacity,
+          chunkPairs);
   return static_cast<int>(hipGetLastError());
 }
 
@@ -198,13 +206,16 @@ extern "C" int hip_ggml_set_rows(void *stream, const float *rows,
   }
   if (tokens == 0)
     return 0;
+  const RowLayout in{width, 0, t.headWidth};
+  const RowLayout out{state_width, column_offset, t.headWidth};
+  const int64_t heads = width / t.headWidth;
   if (state_bytes == 2)
     return launch<__half, true>(stream, rows, indices, index_bytes, t,
-                                static_cast<__half *>(output), tokens, width,
-                                state_width, column_offset, capacity);
+                                static_cast<__half *>(output), tokens, heads,
+                                in, out, capacity);
   return launch<float, true>(stream, rows, indices, index_bytes, t,
-                             static_cast<float *>(output), tokens, width,
-                             state_width, column_offset, capacity);
+                             static_cast<float *>(output), tokens, heads, in,
+                             out, capacity);
 }
 
 extern "C" int hip_ggml_head_norm_rope(void *stream, const float *rows,
@@ -213,21 +224,29 @@ extern "C" int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                        float epsilon, float scale,
                                        float *output, int64_t tokens,
                                        int64_t width, int interleaved,
-                                       int64_t rope_heads,
-                                       int64_t rotary_dim) {
+                                       int64_t rope_heads, int64_t rotary_dim,
+                                       int64_t rows_width,
+                                       int64_t rows_offset) {
   Transform t;
   t.epsilon = epsilon;
   t.scale = scale;
   t.interleaved = interleaved;
   if (!rows || !output || tokens < 0 || width <= 0 ||
       !headWidthOf(width, cos, sin, rope_heads, rotary_dim, norm, norm_width,
-                   t)) {
+                   t) ||
+      rows_width % (width / t.headWidth) != 0 || rows_offset < 0 ||
+      rows_offset + t.headWidth > rows_width / (width / t.headWidth)) {
     std::fprintf(stderr, "[custom_kernels] hip_ggml_head_norm_rope: invalid "
                          "arguments\n");
     return -1;
   }
   if (tokens == 0)
     return 0;
+  // The heads of a row read from wider rows: a head's columns from
+  // rows_offset of its share of the row.
+  const int64_t heads = width / t.headWidth;
+  const RowLayout in{rows_width, rows_offset, rows_width / heads};
+  const RowLayout out{width, 0, t.headWidth};
   return launch<float, false>(stream, rows, nullptr, 0, t, output, tokens,
-                              width, width, 0, tokens);
+                              heads, in, out, tokens);
 }

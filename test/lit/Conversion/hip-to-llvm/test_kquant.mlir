@@ -43,8 +43,25 @@ func.func @row_part(%ctx: !hip.context, %rows: memref<2x8xf32, 1>,
   return
 }
 
+// Heads read from wider rows: the output's width, then after the transform's
+// knobs the rows' width and the first column of a head's share.
+// CHECK-LABEL: llvm.func @head_columns
+// CHECK: %[[WIDTH:.*]] = llvm.mlir.constant(32 : i64) : i64
+// CHECK: %[[ROWS:.*]] = llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: %[[OFFSET:.*]] = llvm.mlir.constant(32 : i64) : i64
+// CHECK: llvm.call @wrap_head_norm_rope(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[WIDTH]], {{.*}}, %[[ROWS]], %[[OFFSET]])
+func.func @head_columns(%ctx: !hip.context, %rows: memref<3x96xf32, 1>,
+    %cos: memref<1x3x8xf32, 1>, %sin: memref<1x3x8xf32, 1>,
+    %out: memref<3x32xf32, 1>) {
+  hip.head_norm_rope(%ctx) ins(%rows : memref<3x96xf32, 1>)
+      cos(%cos : memref<1x3x8xf32, 1>) sin(%sin : memref<1x3x8xf32, 1>)
+      outs(%out : memref<3x32xf32, 1>)
+      {input_offset = 32 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+  return
+}
+
 // CHECK-LABEL: llvm.func @projections
-// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_skip_rms_norm_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, f32, !llvm.ptr, !llvm.ptr, f32) -> i32
 // CHECK: llvm.call @wrap_kquant_matmul_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, !llvm.ptr, i64, i64, !llvm.ptr, i64) -> i32
 // CHECK: llvm.mlir.constant(512 : i64)
@@ -208,7 +225,7 @@ func.func @strided_gather(%ctx: !hip.context, %rows: memref<1x1x2x8xf32, 1>,
 // CHECK: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e-01 : f32) : f32
 // CHECK-NEXT: %[[RELU_SQR:.*]] = llvm.mlir.constant(2 : i64) : i64
 // CHECK: %[[SIGMOID:.*]] = llvm.mlir.constant(1 : i64) : i64
-// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}, %[[SCALE]], %[[RELU_SQR]], %{{.*}}, %[[SIGMOID]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64) -> i32
+// CHECK: llvm.call @wrap_quantize_q8_1({{.*}}, %[[SCALE]], %[[RELU_SQR]], %{{.*}}, %[[SIGMOID]], %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, f32, i64, !llvm.ptr, i64, i64, i64) -> i32
 func.func @quantize_prologue(%ctx: !hip.context, %x: memref<1x1x4x64xf32, 1>,
                              %g: memref<1x1x4x64xf32, 1>,
                              %q: memref<1x1x4x72xui8, 1>) {

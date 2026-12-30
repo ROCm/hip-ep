@@ -11,7 +11,8 @@
 // head), each head RMS-normalized first or not, an index out of range
 // writing nothing, rows the state's other rows keep around, and rows written
 // into columns of wider state rows (a part of a concatenated row); and
-// hip_ggml_head_norm_rope's F32 rows, scaled.
+// hip_ggml_head_norm_rope's F32 rows, scaled, read from wider rows too (each
+// head a part of its share of a projection's row).
 //
 //===----------------------------------------------------------------------===//
 
@@ -43,7 +44,8 @@ struct Case {
   int interleaved;
   bool normed = false;
   bool dense = false; // hip_ggml_head_norm_rope, rows in order, scaled
-  // State columns before and after the rows' (set rows only).
+  // State columns before and after the rows' (set rows only), or each head's
+  // columns before and after it in the rows read (head_norm_rope only).
   int64_t leading = 0, trailing = 0;
 };
 
@@ -56,10 +58,23 @@ float rounded(float value, int stateBytes) {
 
 bool run(const Case &c) {
   const int64_t width = c.heads * c.headWidth;
-  const int64_t stateWidth = c.leading + width + c.trailing;
+  const int64_t stateWidth =
+      c.dense ? width : c.leading + width + c.trailing;
+  // The rows read: a head's share of a row its columns and the ones around
+  // them (dense rows, read from wider ones).
+  const int64_t share = c.dense ? c.leading + c.headWidth + c.trailing
+                                : c.headWidth;
+  const int64_t rowsWidth = c.heads * share;
+  std::vector<float> read(static_cast<size_t>(c.tokens * rowsWidth));
+  for (size_t i = 0; i < read.size(); ++i)
+    read[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
+  // The rows the transform takes, [tokens, width].
   std::vector<float> rows(static_cast<size_t>(c.tokens * width));
-  for (size_t i = 0; i < rows.size(); ++i)
-    rows[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
+  for (int64_t t = 0; t < c.tokens; ++t)
+    for (int64_t h = 0; h < c.heads; ++h)
+      for (int64_t d = 0; d < c.headWidth; ++d)
+        rows[(t * c.heads + h) * c.headWidth + d] =
+            read[t * rowsWidth + h * share + (c.dense ? c.leading : 0) + d];
   const int64_t half = c.rotary / 2;
   std::vector<float> cos(static_cast<size_t>(c.tokens * (half ? half : 1)));
   std::vector<float> sin(cos.size());
@@ -103,8 +118,8 @@ bool run(const Case &c) {
         for (int64_t d = 0; d < c.headWidth; ++d)
           x[d] = x[d] * inverse * weight[d];
       }
-      float *y =
-          &expected[slots[t] * stateWidth + c.leading + h * c.headWidth];
+      float *y = &expected[slots[t] * stateWidth + (c.dense ? 0 : c.leading) +
+                           h * c.headWidth];
       for (int64_t d = 0; d < c.headWidth; ++d)
         y[d] = rounded(x[d] * scale, c.stateBytes);
       for (int64_t p = 0; p < half; ++p) {
@@ -136,10 +151,10 @@ bool run(const Case &c) {
       std::memcpy(&indices[t * 4], &slot, 4);
     }
   }
-  DeviceBuffer dRows(rows.size() * 4), dCos(cos.size() * 4),
+  DeviceBuffer dRows(read.size() * 4), dCos(cos.size() * 4),
       dSin(sin.size() * 4), dIndices(indices.size()), dState(state.size()),
       dWeight(weight.size() * 4);
-  if (!checkHip(hipMemcpy(dRows.get(), rows.data(), rows.size() * 4,
+  if (!checkHip(hipMemcpy(dRows.get(), read.data(), read.size() * 4,
                           hipMemcpyHostToDevice), "H2D", kTestName) ||
       !checkHip(hipMemcpy(dCos.get(), cos.data(), cos.size() * 4,
                           hipMemcpyHostToDevice), "H2D", kTestName) ||
@@ -165,7 +180,8 @@ bool run(const Case &c) {
                 nullptr, static_cast<const float *>(dRows.get()), cosArgument,
                 sinArgument, normArgument, c.headWidth, kEpsilon, kScale,
                 static_cast<float *>(dState.get()), c.tokens, width,
-                c.interleaved, rotated ? c.heads : 1, c.rotary)
+                c.interleaved, rotated ? c.heads : 1, c.rotary, rowsWidth,
+                c.leading)
           : hip_ggml_set_rows(
                 nullptr, static_cast<const float *>(dRows.get()),
                 dIndices.get(), c.indexBytes, cosArgument, sinArgument,
@@ -235,6 +251,12 @@ int main() {
       {"rotated, a row's trailing columns", 2, 8, 4, 1, 64, 16, 64, 1, false,
        false, 512, 0},
       {"columns inside a row", 4, 4, 3, 2, 32, 8, 0, 0, false, false, 8, 24},
+      // A latent query's rotated parts, each the last of its head's share of
+      // the projection's row.
+      {"query rows read from wider rows: rotated", 4, 8, 3, 4, 64, 3, 64, 1,
+       false, true, 192, 0},
+      {"query rows read from wider rows: normalized", 4, 8, 2, 2, 32, 2, 0, 0,
+       true, true, 8, 24},
   };
   std::printf("%s:\n", kTestName);
   bool passed = true;
