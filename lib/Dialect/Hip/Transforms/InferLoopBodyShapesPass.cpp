@@ -270,17 +270,37 @@ static bool named(StringRef name, ArrayRef<StringRef> ops) {
   return llvm::is_contained(ops, name);
 }
 
+/// The result has operand 0's shape. The element type comes from the result,
+/// so a rule here also covers ops that change it (Cast, QuantizeLinear).
+/// QuantizeLinear and DequantizeLinear keep the shape at every granularity:
+/// per tensor, per axis and blocked differ only in the scale's shape.
 static bool preservesShape(StringRef name) {
   static constexpr StringRef kOps[] = {
-      "onnx.Cast",       "onnx.Identity",  "onnx.Sqrt",
-      "onnx.Reciprocal", "onnx.Tanh",      "onnx.Softmax",
-      "onnx.Relu",       "onnx.LeakyRelu", "onnx.Sigmoid",
-      "onnx.Exp",        "onnx.Log",       "onnx.Neg",
-      "onnx.Abs",        "onnx.Erf",       "onnx.Floor",
-      "onnx.Ceil",       "onnx.Round",     "onnx.Not",
-      "onnx.Sign",       "onnx.Clip",      "onnx.ScatterElements",
-      "onnx.BitwiseNot"};
+      "onnx.Cast",       "onnx.Identity",       "onnx.Sqrt",
+      "onnx.Reciprocal", "onnx.Tanh",           "onnx.Softmax",
+      "onnx.Relu",       "onnx.LeakyRelu",      "onnx.Sigmoid",
+      "onnx.Exp",        "onnx.Log",            "onnx.Neg",
+      "onnx.Abs",        "onnx.Erf",            "onnx.Floor",
+      "onnx.Ceil",       "onnx.Round",          "onnx.Not",
+      "onnx.Sign",       "onnx.Clip",           "onnx.ScatterElements",
+      "onnx.BitwiseNot", "onnx.QuantizeLinear", "onnx.DequantizeLinear"};
   return named(name, kOps);
+}
+
+/// The importer spells a com.microsoft op `onnx.Custom` and names it in
+/// `function_name`. convert-onnx-to-hip rewrites these to native ONNX ops, but
+/// only after this pass, so they are matched here by that name. Each one has
+/// operand 0's shape; the other operands are scales and zero points.
+static bool isShapePreservingCustomOp(Operation *op) {
+  if (op->getName().getStringRef() != "onnx.Custom")
+    return false;
+  auto domain = op->getAttrOfType<StringAttr>("domain_name");
+  auto function = op->getAttrOfType<StringAttr>("function_name");
+  if (!domain || domain.getValue() != "com.microsoft" || !function)
+    return false;
+  static constexpr StringRef kOps[] = {"QuantizeLinear", "DequantizeLinear",
+                                       "QLinearSigmoid", "QLinearLeakyRelu"};
+  return named(function.getValue(), kOps);
 }
 
 static bool broadcastsShape(StringRef name) {
@@ -1630,7 +1650,7 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferReduceResult(op));
   if (broadcastsShape(name))
     return pushSingle(inferBroadcastResult(op));
-  if (preservesShape(name)) {
+  if (preservesShape(name) || isShapePreservingCustomOp(op)) {
     if (op->getNumOperands() < 1)
       return failure();
     return pushSingle(

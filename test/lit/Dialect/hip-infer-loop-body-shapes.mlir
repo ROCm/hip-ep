@@ -544,3 +544,70 @@ func.func @clip_and_where(%x: tensor<?x4xf32>, %c: tensor<?x1xi1>,
   %w = "onnx.Where"(%c, %a, %b) : (tensor<?x1xi1>, tensor<1x4xf32>, tensor<f32>) -> tensor<*xf32>
   return %y, %w : tensor<*xf32>, tensor<*xf32>
 }
+
+// QuantizeLinear and DequantizeLinear keep the input shape and change only the
+// element type. The rank then reaches Shape and ConstantOfShape, whose own
+// rules need a ranked input.
+// CHECK-LABEL: func.func @quantize_dequantize_keep_shape
+// CHECK:         "onnx.QuantizeLinear"{{.*}} -> tensor<?x2x2xui8>
+// CHECK:         "onnx.DequantizeLinear"{{.*}} -> tensor<?x2x2xf32>
+// CHECK:         "onnx.Shape"{{.*}} -> tensor<3xi64>
+// CHECK:         "onnx.ConstantOfShape"{{.*}} -> tensor<?x?x?xf32>
+func.func @quantize_dequantize_keep_shape(%x: tensor<?x2x2xf32>, %s: tensor<f32>,
+                                          %z: tensor<ui8>) -> tensor<*xf32> {
+  %q = "onnx.QuantizeLinear"(%x, %s, %z)
+      : (tensor<?x2x2xf32>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %d = "onnx.DequantizeLinear"(%q, %s, %z)
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>) -> tensor<*xf32>
+  %n = "onnx.Shape"(%d) : (tensor<*xf32>) -> tensor<?xi64>
+  %c = "onnx.ConstantOfShape"(%n) {value = dense<0.0> : tensor<1xf32>}
+      : (tensor<?xi64>) -> tensor<*xf32>
+  return %c : tensor<*xf32>
+}
+
+// A per-axis scale has its own shape; the result still follows the data.
+// CHECK-LABEL: func.func @dequantize_per_axis
+// CHECK:         "onnx.DequantizeLinear"{{.*}} -> tensor<?x4x8xf32>
+func.func @dequantize_per_axis(%x: tensor<?x4x8xi8>, %s: tensor<4xf32>,
+                               %z: tensor<4xi8>) -> tensor<*xf32> {
+  %d = "onnx.DequantizeLinear"(%x, %s, %z) {axis = 1 : si64}
+      : (tensor<?x4x8xi8>, tensor<4xf32>, tensor<4xi8>) -> tensor<*xf32>
+  return %d : tensor<*xf32>
+}
+
+// The com.microsoft spellings arrive as onnx.Custom.
+// CHECK-LABEL: func.func @custom_quantized_ops_keep_shape
+// CHECK:         function_name = "QuantizeLinear"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "QLinearSigmoid"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "QLinearLeakyRelu"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "DequantizeLinear"{{.*}} -> tensor<?x4xf32>
+func.func @custom_quantized_ops_keep_shape(%x: tensor<?x4xf32>, %s: tensor<f32>,
+                                           %z: tensor<ui8>) -> tensor<*xf32> {
+  %q = "onnx.Custom"(%x, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QuantizeLinear"}
+      : (tensor<?x4xf32>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %g = "onnx.Custom"(%q, %s, %z, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QLinearSigmoid"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %l = "onnx.Custom"(%g, %s, %z, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QLinearLeakyRelu"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %d = "onnx.Custom"(%l, %s, %z)
+      {domain_name = "com.microsoft", function_name = "DequantizeLinear"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>) -> tensor<*xf32>
+  return %d : tensor<*xf32>
+}
+
+// A custom op with no rule, and one from another domain, say nothing about
+// their result.
+// CHECK-LABEL: func.func @custom_unknown_stays_unranked
+// CHECK:         function_name = "Mystery"{{.*}} -> tensor<*xf32>
+// CHECK:         domain_name = "other"{{.*}} -> tensor<*xui8>
+func.func @custom_unknown_stays_unranked(%x: tensor<?x4xf32>)
+    -> (tensor<*xf32>, tensor<*xui8>) {
+  %a = "onnx.Custom"(%x) {domain_name = "com.microsoft", function_name = "Mystery"}
+      : (tensor<?x4xf32>) -> tensor<*xf32>
+  %b = "onnx.Custom"(%x) {domain_name = "other", function_name = "QuantizeLinear"}
+      : (tensor<?x4xf32>) -> tensor<*xui8>
+  return %a, %b : tensor<*xf32>, tensor<*xui8>
+}
