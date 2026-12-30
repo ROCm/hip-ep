@@ -71,6 +71,10 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         extractOptionalMemRefPtr(adaptor.getRouterWeights(), rewriter, loc);
     Value correctionBiasPtr =
         extractOptionalMemRefPtr(adaptor.getCorrectionBias(), rewriter, loc);
+    Value inputQuantPtr =
+        extractOptionalMemRefPtr(adaptor.getInputQuant(), rewriter, loc);
+    Value inputScalePtr =
+        extractOptionalMemRefPtr(adaptor.getInputScale(), rewriter, loc);
     Value outputPtr =
         extractContiguousMemRefPtr(adaptor.getOutput(), rewriter, loc);
 
@@ -200,6 +204,8 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         i64Type, // routing_type
         f32Type, // routed_scaling_factor
         f32Type, // routing_norm_eps
+        ptrType, // input_quant (nullable)
+        ptrType, // input_scale (nullable)
         ptrType  // offload (nullable)
     };
 
@@ -243,7 +249,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    correctionBiasPtr,
                                    routingTypeVal,
                                    routedScaleVal,
-                                   routingNormEpsVal};
+                                   routingNormEpsVal,
+                                   inputQuantPtr,
+                                   inputScalePtr};
     if (offload) {
       // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes.
       SmallVector<int64_t, 8> fields(diskIndices.begin(), diskIndices.end());
