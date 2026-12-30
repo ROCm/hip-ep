@@ -1748,9 +1748,11 @@ def Hip_QMoEOp : Hip_DpsOp_WithInfer<"qmoe", "Output", [AttrSizedOperandSegments
     Optional `quantized(%input_quant, %input_scale)` names an int8 copy of
     `input` with one fp32 scale per 32 elements, written by its producer in
     the layout of hip_matmul_nbits_quant_act_i8 (as for
-    hip.matmul_nbits_group). The runtime's int8 decode reads it instead of
-    quantizing the input whenever hip_norm_quant_supported() holds for the
-    input's shape, the same test the producer used to write it.
+    hip.matmul_nbits_group). The copy is a hint. The runtime's single-token
+    int8 decode reads it instead of quantizing the input when
+    hip_norm_quant_supported() holds for the input's shape, the same test the
+    producer used to write it. Multi-token bursts quantize the input
+    themselves, with the same result.
 
     Uses destination-passing style: output buffer is provided as argument.
 

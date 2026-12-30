@@ -2780,19 +2780,19 @@ int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size) {
 }
 
 // Zero-initialized device counters for dp4a QMoE decode. Kept out of the shared
-// workspace so other operators cannot clobber them between QMoE calls.
+// workspace so other operators cannot clobber them between QMoE calls. The
+// decode runs without them, so a refusal does not reclaim expert pools.
 void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state) {
   if (!state)
     return nullptr;
   if (state->qmoe_mid_counters)
     return state->qmoe_mid_counters;
   const size_t bytes = 1024 * sizeof(uint32_t);
-  if (hipdnn_ep_state_device_alloc(state, &state->qmoe_mid_counters, bytes) !=
-      hipSuccess) {
-    fprintf(stderr,
-            "hipdnn_ep_state_get_qmoe_mid_counters: alloc failed for %zu "
-            "bytes\n",
-            bytes);
+  if (state_device_alloc(state, &state->qmoe_mid_counters, bytes,
+                         /*may_reclaim=*/false) != hipSuccess) {
+    RUNTIME_DEBUG_LOG("hipdnn_ep_state_get_qmoe_mid_counters: no spare memory "
+                      "for %zu bytes\n",
+                      bytes);
     return nullptr;
   }
   if (hipMemsetAsync(state->qmoe_mid_counters, 0, bytes, state->stream) !=

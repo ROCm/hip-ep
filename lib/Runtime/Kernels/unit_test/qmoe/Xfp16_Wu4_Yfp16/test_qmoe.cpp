@@ -610,6 +610,8 @@ struct RuntimeState {
   void *scratch = nullptr;
   size_t bytes = 0;
   size_t scratch_requested = 0;
+  bool counters_requested = false;
+  bool deny_counters = false;
   hipdnn_ep_real::ZpUnpackCache cache;
 };
 extern "C" void *hipdnn_ep_state_get_stream(RuntimeState *state) {
@@ -621,7 +623,8 @@ extern "C" void *hipdnn_ep_state_get_workspace(RuntimeState *state) {
   return static_cast<char *>(state->scratch) + counter_bytes;
 }
 extern "C" void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state) {
-  return state->scratch;
+  state->counters_requested = true;
+  return state->deny_counters ? nullptr : state->scratch;
 }
 extern "C" int hipdnn_ep_state_ensure_workspace(RuntimeState *state,
                                               size_t bytes) {
@@ -1286,6 +1289,22 @@ static bool runCase(const Case &c, int iters, unsigned seed) {
                    shape.c_str(), separate, state.scratch_requested);
       correct = false;
     }
+  }
+  // The counters are an allocation of their own, so a path that cannot use them
+  // must not ask for them.
+  const bool wants_counters = dp4a && (c.m == 1 || !utQmoeBurstEnabled());
+  if (state.counters_requested != wants_counters) {
+    std::fprintf(stderr, "%s: mid counters %s\n", shape.c_str(),
+                 wants_counters ? "not requested" : "requested needlessly");
+    correct = false;
+  }
+  if (wants_counters) {
+    // They are optional: without them the output is the same.
+    state.deny_counters = true;
+    launch(nullptr, 0);
+    HIP_CHECK(hipStreamSynchronize(state.stream));
+    verify(ref);
+    state.deny_counters = false;
   }
   if (c.prequant && (c.m == 1 || c.per_token)) {
     // Matching output does not show that the copy was read: the wrapper would

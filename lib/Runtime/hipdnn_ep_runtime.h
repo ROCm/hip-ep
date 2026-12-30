@@ -413,7 +413,9 @@ int hipdnn_ep_state_ensure_workspace(RuntimeState *state, size_t needed_size);
 int hipdnn_ep_state_try_workspace(RuntimeState *state, size_t needed_size);
 
 // Zero-initialized device counters for dp4a QMoE decode (allocated on first
-// use, freed on state destroy; every call leaves them zero).
+// use, freed on state destroy; every call leaves them zero). Optional: returns
+// NULL rather than reclaim expert pools, and the decode then quantizes the slot
+// activations in a launch of its own.
 void *hipdnn_ep_state_get_qmoe_mid_counters(RuntimeState *state);
 
 // Pinned host mirror for QMoE routing readback.
@@ -2373,7 +2375,8 @@ int wrap_qmoe(
     float routed_scaling_factor, float routing_norm_eps,
     // (nullable, both or neither) the producer's int8 copy of `input` and
     // its fp32 scales per 32, valid when hip_norm_quant_supported(num_tokens,
-    // hidden_size, 32); the int8 decode then skips quantizing the input.
+    // hidden_size, 32). Read by the int8 decode that launches one token at a
+    // time; the 2..8-token burst and every other path ignore it.
     const void *input_quant, const void *input_scale,
     // (nullable) when set, the six fc1/fc2 expert pointers are ignored
     const hipdnn_qmoe_offload_t *offload);

@@ -475,8 +475,8 @@ def _up_pre_mix_model(seq, branches, hidden, k, readers):
 @pytest.mark.parametrize(
     "seq, hidden, readers",
     [
-        # Decode and verify rows take the fused kernel; 9 and 64 rows run the
-        # swish, MatMulNBits and pre-mix kernels it replaces.
+        # 1 to 4 rows take the fused kernel; 8, 9 and 64 rows run the swish,
+        # MatMulNBits and pre-mix kernels it replaces.
         (1, 2048, 0),
         (1, 2048, 2),
         (4, 2048, 0),

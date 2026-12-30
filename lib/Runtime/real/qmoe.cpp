@@ -334,7 +334,6 @@ static int hipdnn_ep_qmoe_run(
   }
   char *scratch_base =
       static_cast<char *>(hipdnn_ep_state_get_workspace(state));
-  void *d_mid_counters = hipdnn_ep_state_get_qmoe_mid_counters(state);
   void *d_expert_indices = scratch_base + off_expert_indices;
   void *d_expert_weights = scratch_base + off_expert_weights;
   void *d_fc1_buf = scratch_base + off_fc1_buf;
@@ -496,6 +495,10 @@ static int hipdnn_ep_qmoe_run(
     }
     OP_ROCTX_MARK(dp4a_ok ? "hip_ep.op.qmoe.decode.dp4a"
                           : "hip_ep.op.qmoe.decode.fp");
+    // Null when there is no spare memory; FC2's input is then quantized in a
+    // launch of its own.
+    void *d_mid_counters =
+        dp4a_ok ? hipdnn_ep_state_get_qmoe_mid_counters(state) : nullptr;
     for (int64_t t = 0; t < num_tokens; t++) {
       const void *in_t =
           static_cast<const char *>(input) + t * hidden_size * elem_size;
