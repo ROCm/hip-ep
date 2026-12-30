@@ -316,3 +316,32 @@ def test_policy_reminder_cannot_push_or_run_pr_content():
         assert all("run" not in step for step in job["steps"])
     # It fires on every push, so it must post the reminder only once.
     assert "hip-ep-policy-reminder" in text
+
+
+def test_external_fork_pull_requests_stay_off_the_gpu_runners():
+    jobs = _load(WORKFLOWS / "windows-build.yml")["jobs"]
+    access = jobs["board_access"]
+    assert access["runs-on"] == "ubuntu-latest"
+    script = access["steps"][0]["run"]
+    assert "${{" not in script
+    assert "collaborators/$AUTHOR/permission" in script
+
+    # A failed lookup must leave the required check unreported, not green.
+    for name in ("gpu_test", "rmt_test"):
+        job = jobs[name]
+        assert "board_access" in job["needs"]
+        assert "needs.board_access.result == 'success'" in job["if"]
+        assert (
+            "needs.board_access.outputs.allowed != 'true'" in job["with"]["docs_only"]
+        )
+    assert "board_access" in jobs["kernel_ut"]["needs"]
+    assert "needs.board_access.outputs.allowed == 'true'" in jobs["kernel_ut"]["if"]
+
+    # Every self-hosted job of the callees must honor the skip.
+    for callee in ("windows-gpu-test.yml", "windows-rmt-test.yml"):
+        for name, job in _load(WORKFLOWS / callee)["jobs"].items():
+            if job["runs-on"] == "ubuntu-latest":
+                continue
+            guarded = "!inputs.docs_only" in str(job.get("if", ""))
+            hosted = "inputs.docs_only && 'ubuntu-latest'" in job["runs-on"]
+            assert guarded or hosted, f"{callee}: {name}"

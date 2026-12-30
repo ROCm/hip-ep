@@ -37,6 +37,7 @@ on:
       - .github/workflows/transform-review*.yml
       - .github/workflows/approval-current.yml
       - .github/workflows/pr-review-tools-test.yml
+      - .github/workflows/windows-build.yml
       - .github/copilot-instructions.md
 
 concurrency:
