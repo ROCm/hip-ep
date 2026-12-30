@@ -384,9 +384,9 @@ segment, and filling it fails kernels and copies with
 a slot cache also treats a charge as refused when it would leave less than
 512 MiB of that segment and the carve-out has no room for it, and reclaims the
 whole shortfall so the rebuilt pool leaves that margin free. The carve-out
-counts only while none of the state's allocations has gone to the shared
-segment, because HIP can place later ones there too, and only for requests that
-leave 512 MiB of it free. An allocation that still ends up in the segment and
+counts only for requests that leave 512 MiB of it free. It stops counting once
+one of the state's allocations has gone to the shared segment, because HIP can
+place later ones there too, until a reclaim lowers the carve-out usage. An allocation that still ends up in the segment and
 overfills it is freed again and handled as out of memory. A reclaimed pool only makes room there once the
 segment's measured usage drops; when no pool is left to free, a required
 charge may use the margin and fails only when the segment cannot hold it. A

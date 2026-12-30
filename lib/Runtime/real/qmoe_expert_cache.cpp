@@ -534,7 +534,8 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   const size_t freed = pool.bytes;
   const int64_t taken =
       static_cast<int64_t>((bytes + c->expert_bytes - 1) / c->expert_bytes);
-  chargedFree(pool.base, pool.bytes);
+  (void)hipdnn_ep_state_igpu_free(state, pool.base);
+  hipdnn_ep_residency_budget_release(pool.bytes);
   pool.base = nullptr;
   pool.bytes = 0;
   pool.slots = 0;

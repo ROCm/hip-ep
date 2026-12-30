@@ -478,8 +478,9 @@ struct RuntimeState {
   size_t igpu_shared_bytes;
   size_t igpu_carve_out_bytes;
   void *igpu_usage_query;
-  // An allocation of this state went to the shared segment. From then on HIP
-  // can place requests there even when the carve-out has room for them.
+  // An allocation of this state went to the shared segment. HIP can then place
+  // requests there even when the carve-out has room for them, until carve-out
+  // memory is freed.
   bool igpu_spilled;
 
   // [num_declared_pools] bytes each of the graph's pool domains can reach in
@@ -518,6 +519,11 @@ int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state);
 // the first hipdnn_ep_state_igpu_shared_headroom and on other devices.
 hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
                                        size_t bytes);
+
+// hipFree that lets the state use an integrated GPU's carve-out again when it
+// lowers the carve-out usage. HIP can keep the freed memory cached, in which
+// case the usage stays and nothing changes.
+hipError_t hipdnn_ep_state_igpu_free(RuntimeState *state, void *ptr);
 
 // Every session-owned device transient (pools, workspace, op scratch) must be
 // allocated and freed through these, never with raw hipMalloc/hipFree, so it

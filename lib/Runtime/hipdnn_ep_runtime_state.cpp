@@ -449,12 +449,13 @@ int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state) {
 #endif
 }
 
+// Smaller changes do not stand out from what else moves the usage counters.
+constexpr int64_t kIgpuMinTrackedBytes = 64ll << 20;
+
 hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
                                        size_t bytes) {
 #if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
-  // Smaller allocations do not stand out from other changes of the counters.
-  constexpr size_t kMinTracked = 64u << 20;
-  auto *q = state && bytes >= kMinTracked
+  auto *q = state && static_cast<int64_t>(bytes) >= kIgpuMinTrackedBytes
                 ? static_cast<IgpuUsageQuery *>(state->igpu_usage_query)
                 : nullptr;
   IgpuUsage before;
@@ -488,6 +489,26 @@ hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
 #else
   (void)state;
   return hipMalloc(ptr, bytes);
+#endif
+}
+
+hipError_t hipdnn_ep_state_igpu_free(RuntimeState *state, void *ptr) {
+#if defined(_WIN32) && defined(HIPDNN_EP_REAL_RUNTIME)
+  auto *q = state && state->igpu_spilled
+                ? static_cast<IgpuUsageQuery *>(state->igpu_usage_query)
+                : nullptr;
+  IgpuUsage before;
+  IgpuUsage after;
+  const bool sampled = q && sample_igpu_usage(q, before);
+  const hipError_t err = hipFree(ptr);
+  if (err == hipSuccess && sampled && sample_igpu_usage(q, after) &&
+      before.carve_out - after.carve_out >= kIgpuMinTrackedBytes) {
+    state->igpu_spilled = false;
+  }
+  return err;
+#else
+  (void)state;
+  return hipFree(ptr);
 #endif
 }
 
