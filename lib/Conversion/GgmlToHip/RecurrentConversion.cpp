@@ -185,7 +185,8 @@ struct GatedDeltaNetToHip final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     auto lowered = hip::GatedDeltaNetGgmlOp::create(
         rewriter, loc, TypeRange{resultType}, *context, op.getQuery(),
         op.getKey(), op.getValue(), op.getDecay(), op.getBeta(), op.getState(),
-        init, rewriter.getI64IntegerAttr(snapshots));
+        /*replay=*/ValueRange{}, init, rewriter.getI64IntegerAttr(snapshots),
+        /*keep_replayed=*/UnitAttr());
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     rewriter.replaceOp(op, lowered.getResultTensors());
@@ -609,10 +610,11 @@ struct GatedDeltaNetIntoCache final : OpRewritePattern<ggml::GatedDeltaNetOp> {
     auto lowered = hip::GatedDeltaNetGgmlCacheOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context,
         op.getQuery(), op.getKey(), op.getValue(), op.getDecay(), op.getBeta(),
-        op.getState(), copied, ValueRange{init, cacheInit},
-        rewriter.getI64IntegerAttr(snapshots),
+        op.getState(), /*replay=*/ValueRange{}, copied,
+        ValueRange{init, cacheInit}, rewriter.getI64IntegerAttr(snapshots),
         rewriter.getI64IntegerAttr(*firstByte / 4),
-        rewriter.getI64IntegerAttr(*strideBytes / 4));
+        rewriter.getI64IntegerAttr(*strideBytes / 4),
+        /*keep_replayed=*/UnitAttr());
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     // The cache result is the publication's.
@@ -783,9 +785,10 @@ struct GatedDeltaNetStateInPlace final
     auto lowered = hip::GatedDeltaNetGgmlCacheOp::create(
         rewriter, loc, TypeRange{resultType, cacheType}, *context,
         op.getQuery(), op.getKey(), op.getValue(), op.getDecay(), op.getBeta(),
-        state, /*cache=*/Value(), ValueRange{init, cacheInit},
-        rewriter.getI64IntegerAttr(1), rewriter.getI64IntegerAttr(0),
-        rewriter.getI64IntegerAttr(0));
+        state, /*replay=*/ValueRange{}, /*cache=*/Value(),
+        ValueRange{init, cacheInit}, rewriter.getI64IntegerAttr(1),
+        rewriter.getI64IntegerAttr(0), rewriter.getI64IntegerAttr(0),
+        /*keep_replayed=*/UnitAttr());
     copyGgmlResultProvenanceAttrs(op, lowered);
     lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
     for (StringRef name :

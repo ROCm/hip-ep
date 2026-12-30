@@ -4,13 +4,16 @@
 // GGML's gated delta rule calls its wrappers with bare pointers, the value's
 // sequences and tokens, the query's heads, the value's heads and width, the
 // snapshots kept - and, writing them into a cache, the cache it copies (or
-// null), where the slots begin, how far apart, and the cache's size.
+// null), where the slots begin, how far apart, and the cache's size - and a
+// replay's pending rows and counts (or nulls), its pending tokens and whether
+// it keeps the state they leave.
 //
 // REQUIRES: hip_ggml
 // RUN: hip-mlir-opt --convert-hip-to-llvm %s | FileCheck %s
 
 // CHECK-LABEL: llvm.func @packed
-// CHECK: llvm.call @wrap_gated_delta_net_ggml({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
+// CHECK: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+// CHECK: llvm.call @wrap_gated_delta_net_ggml({{.*}}, %[[NULL]], %{{.*}}, %{{.*}}, %{{.*}}, {{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
 func.func @packed(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
                   %k: memref<1x?x16x128xf32, 1>, %v: memref<1x?x32x128xf32, 1>,
                   %g: memref<1x?x32x1xf32, 1>, %b: memref<1x?x32x1xf32, 1>,
@@ -30,7 +33,7 @@ func.func @packed(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
 // CHECK: %[[FIRST:.*]] = llvm.mlir.constant(1024 : i64) : i64
 // CHECK-NEXT: %[[STRIDE:.*]] = llvm.mlir.constant(524288 : i64) : i64
 // CHECK-NEXT: %[[SIZE:.*]] = llvm.mlir.constant(2097152 : i64) : i64
-// CHECK: llvm.call @wrap_gated_delta_net_ggml_cache(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], {{.*}}, %[[FIRST]], %[[STRIDE]], %[[SIZE]])
+// CHECK: llvm.call @wrap_gated_delta_net_ggml_cache(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], {{.*}}, %[[FIRST]], %[[STRIDE]], %[[SIZE]], %{{[^,]*}}, %{{[^,]*}})
 func.func @into_cache(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
                       %k: memref<1x?x16x128xf32, 1>,
                       %v: memref<1x?x32x128xf32, 1>,
@@ -47,6 +50,35 @@ func.func @into_cache(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
          memref<1x1x4x524288xf32, 1>)
     {snapshots = 2 : i64, first_element = 1024 : i64,
      slot_stride = 524288 : i64}
+  return
+}
+
+// A replay kept: its pending keys, values, gates and counts after the
+// outputs, three pending tokens and keep 1 after the snapshots.
+// CHECK-LABEL: llvm.func @replay_kept
+// CHECK: %[[PENDING:.*]] = llvm.mlir.constant(3 : i64) : i64
+// CHECK-NEXT: %[[KEEP:.*]] = llvm.mlir.constant(1 : i64) : i64
+// CHECK: llvm.call @wrap_gated_delta_net_ggml({{.*}}, %[[PENDING]], %[[KEEP]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+func.func @replay_kept(%ctx: !hip.context, %q: memref<1x?x16x128xf32, 1>,
+                       %k: memref<1x?x16x128xf32, 1>,
+                       %v: memref<1x?x32x128xf32, 1>,
+                       %g: memref<1x?x32x1xf32, 1>, %b: memref<1x?x32x1xf32, 1>,
+                       %s: memref<1x32x128x128xf32, 1>,
+                       %pk: memref<1x3x16x128xf32, 1>,
+                       %pv: memref<1x3x32x128xf32, 1>,
+                       %pgb: memref<1x6x32x1xf32, 1>,
+                       %n: memref<1x1x1x1xi32, 1>,
+                       %out: memref<1x1x?x4096xf32, 1>) {
+  hip.gated_delta_net_ggml(%ctx)
+    ins(%q, %k, %v, %g, %b, %s : memref<1x?x16x128xf32, 1>,
+        memref<1x?x16x128xf32, 1>, memref<1x?x32x128xf32, 1>,
+        memref<1x?x32x1xf32, 1>, memref<1x?x32x1xf32, 1>,
+        memref<1x32x128x128xf32, 1>)
+    replay(%pk, %pv, %pgb, %n : memref<1x3x16x128xf32, 1>,
+           memref<1x3x32x128xf32, 1>, memref<1x6x32x1xf32, 1>,
+           memref<1x1x1x1xi32, 1>)
+    outs(%out : memref<1x1x?x4096xf32, 1>) {snapshots = 1 : i64,
+                                            keep_replayed}
   return
 }
 
