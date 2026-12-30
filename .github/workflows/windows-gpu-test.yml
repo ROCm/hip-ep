@@ -177,9 +177,7 @@ jobs:
           sparse-checkout: |
             .github/actions
             test/numeric
-            test/python/conftest.py
-            test/python/test_compare_outputs.py
-            test/python/check_output_sizes_log.py
+            test/python
 
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
