@@ -825,14 +825,15 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install cmake ninja lit numpy wheel setuptools packaging requests
 
-      # Maintains a dedicated Loom sccache on main; falls back to
-      # build-linux's cache on the first run.
+      # Maintains a dedicated Loom sccache on main (at most one snapshot per
+      # UTC day); falls back to build-linux's cache on the first run.
       - name: Prepare sccache local cache
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
-          echo "SCCACHE_KEY=sccache-linux-loom-ubuntu-24.04-v1-$(date -u +'%Y%m%d')-${{ github.run_id }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=sccache-linux-loom-ubuntu-24.04-v1-$(date -u +'%Y%m%d')" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
+        id: restore-sccache
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
@@ -948,6 +949,7 @@ jobs:
       - name: Save sccache directory
         if: >-
           !cancelled() && steps.build.outcome == 'success' &&
+          steps.restore-sccache.outputs.cache-hit != 'true' &&
           github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1

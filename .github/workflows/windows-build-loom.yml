@@ -36,7 +36,7 @@ jobs:
       # Node.js 24 releases yet; allow Node.js 20 until they are updated.
       ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: "true"
       HIP_ARCHITECTURES: "gfx11-generic;gfx11-7-generic;gfx12-generic"
-      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_CACHE_SIZE: "1G"
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -85,15 +85,16 @@ jobs:
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
-      # Maintains a dedicated Loom sccache on main; falls back to
-      # windows-build-real.yml's cache on the first run.
+      # Maintains a dedicated Loom sccache on main (at most one snapshot per
+      # UTC day); falls back to windows-build-real.yml's cache on the first run.
       - name: Prepare sccache local cache
         shell: bash
         run: |
           echo "SCCACHE_DIR=${{ runner.workspace }}/sccache-dir" >> "$GITHUB_ENV"
-          echo "SCCACHE_KEY=sccache-windows-loom-v1-$(date -u +'%Y%m%d')-${{ github.run_id }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_KEY=sccache-windows-loom-v1-$(date -u +'%Y%m%d')" >> "$GITHUB_ENV"
 
       - name: Restore sccache directory
+        id: restore-sccache
         uses: actions/cache/restore@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
         with:
           path: ${{ runner.workspace }}/sccache-dir
@@ -196,6 +197,7 @@ jobs:
       - name: Save sccache directory
         if: >-
           !cancelled() && steps.build.outcome == 'success' &&
+          steps.restore-sccache.outputs.cache-hit != 'true' &&
           github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@9255dc7a253b0ccc959486e2bca901246202afeb # v5.0.1
