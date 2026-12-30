@@ -13,7 +13,6 @@
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <type_traits>
 #include <utility>
 
