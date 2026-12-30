@@ -397,3 +397,26 @@ def test_external_fork_pull_requests_stay_off_the_gpu_runners():
             guarded = "!inputs.docs_only" in str(job.get("if", ""))
             hosted = "inputs.docs_only && 'ubuntu-latest'" in job["runs-on"]
             assert guarded or hosted, f"{callee}: {name}"
+
+
+def test_gpu_result_comments_skip_forks_and_never_fail_the_step():
+    guard = "github.event.pull_request.head.repo.full_name == github.repository &&"
+    checked = 0
+    for name in (
+        "windows-gpu-test.yml",
+        "windows-kernel-ut.yml",
+        "windows-rmt-test.yml",
+    ):
+        for job in _load(WORKFLOWS / name)["jobs"].values():
+            for step in job.get("steps", []):
+                script = step.get("run", "")
+                if "gh pr comment" not in script and "issues/comments/" not in script:
+                    continue
+                checked += 1
+                where = f"{name}: {step['name']}"
+                assignment = re.search(r"^\$prNumber = (.*)$", script, re.M)
+                assert assignment and guard in assignment.group(1), where
+                assert "-and $prNumber)" in script, where
+                # pwsh steps end with the exit code of the last native command.
+                assert script.rstrip().endswith("\nexit 0"), where
+    assert checked == 6
