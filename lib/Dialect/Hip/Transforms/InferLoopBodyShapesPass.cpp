@@ -669,7 +669,7 @@ static int64_t floorDiv(int64_t n, int64_t d) {
 ///
 /// The pad lowering needs a ranked result and sizes each dynamic axis as
 /// input + begin + end, reading the pads it cannot fold. It needs the pads
-/// as an integer vector with two entries per padded axis, and axes that are
+/// as an int64 vector with two entries per padded axis, and axes that are
 /// absent or an inline constant, so only that form gets a rank. At least one
 /// axis has to be padded: the lowering and the runtime read an empty `axes`
 /// as every axis, which does not match empty pads, and the runtime takes
@@ -692,7 +692,7 @@ static RankedTensorType inferRuntimePadResult(Operation *op,
   auto padsType = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
   if (!padsType || padsType.getRank() != 1 ||
       padsType.getDimSize(0) != 2 * static_cast<int64_t>(axes.size()) ||
-      !padsType.getElementType().isSignlessInteger())
+      !padsType.getElementType().isSignlessInteger(64))
     return {};
   SmallVector<int64_t> shape(input.getShape());
   SmallVector<bool> padded(rank, false);

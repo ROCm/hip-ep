@@ -240,6 +240,34 @@ getStaticLowerPads(mlir::Value data, mlir::Value pads, mlir::Value axes,
   return lower;
 }
 
+/// `axes` as the int64 vector hip.pad takes. ONNX allows int32 as well, and
+/// the runtime copies the entries as int64, so it would read past an int32
+/// buffer and combine two entries into one axis.
+///
+///   Before: %axes = hip.constant dense<[1, 2]> : tensor<2xi32>
+///   After:  %axes = hip.constant dense<[1, 2]> : tensor<2xi64>
+///
+/// Axes only known at run time go through a hip.cast instead. An int64 `axes`
+/// is returned unchanged.
+static mlir::Value widenAxesToInt64(mlir::PatternRewriter &rewriter,
+                                    mlir::Location loc, mlir::Value ctx,
+                                    mlir::Value axes) {
+  auto type = mlir::dyn_cast<mlir::RankedTensorType>(axes.getType());
+  if (!type || !type.getElementType().isInteger(32))
+    return axes;
+  auto wideType =
+      mlir::RankedTensorType::get(type.getShape(), rewriter.getI64Type());
+  llvm::SmallVector<int64_t> values;
+  if (wideType.hasStaticShape() &&
+      mlir::succeeded(extractIntVector(axes, values)))
+    return createIntConstant<int64_t>(rewriter, loc, wideType, values);
+  constexpr int64_t kOnnxInt64 = 7;
+  mlir::Value init = createEmptyTensor(rewriter, loc, wideType, axes);
+  return mlir::hip::CastOp::create(rewriter, loc, ctx, axes, init,
+                                   rewriter.getI64IntegerAttr(kOnnxInt64))
+      ->getResult(0);
+}
+
 /// The fill value of a constant-mode pad when `constant_value` is a
 /// compile-time scalar of the data element type, else null.
 static mlir::TypedAttr getStaticConstantValue(mlir::Value constantValue,
@@ -356,7 +384,7 @@ struct PadToHip : public mlir::RewritePattern {
     if (constantValue)
       operands.push_back(constantValue);
     if (axes)
-      operands.push_back(axes);
+      operands.push_back(widenAxesToInt64(rewriter, loc, context, axes));
     operands.push_back(init);
 
     llvm::SmallVector<int32_t, 6> segmentSizes = {

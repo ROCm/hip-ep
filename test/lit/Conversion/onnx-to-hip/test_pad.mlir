@@ -70,6 +70,32 @@ module {
   // CHECK-LABEL: func.func @pad_axes
   // CHECK: hip.pad({{.*}}) ins({{.*}}, {{.*}} : tensor<3x4xf32>, tensor<2xi64>) axes({{.*}} : tensor<1xi64>) outs({{.*}} : tensor<3x6xf32>)
 
+  // ONNX allows int32 axes, and the runtime reads them as int64. Constant
+  // axes become an int64 constant.
+  func.func @pad_axes_i32_const(%data: tensor<?x4x5xf32>, %pads: tensor<4xi64>) -> tensor<?x?x?xf32> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %axes = "onnx.Constant"() {value = dense<[1, -1]> : tensor<2xi32>} : () -> tensor<2xi32>
+    %r = "onnx.Pad"(%data, %pads, %none, %axes) {mode = "constant"} : (tensor<?x4x5xf32>, tensor<4xi64>, none, tensor<2xi32>) -> tensor<?x?x?xf32>
+    return %r : tensor<?x?x?xf32>
+  }
+
+  // CHECK-LABEL: func.func @pad_axes_i32_const
+  // CHECK: %[[AXES:.*]] = hip.constant {{.*}}dense<[1, -1]> : tensor<2xi64>
+  // CHECK-NOT: hip.cast
+  // CHECK: hip.pad({{.*}}) ins({{.*}} : tensor<?x4x5xf32>, tensor<4xi64>) axes(%[[AXES]] : tensor<2xi64>)
+
+  // Axes only known at run time are cast.
+  func.func @pad_axes_i32_runtime(%data: tensor<3x4xf32>, %pads: tensor<2xi64>, %axes: tensor<1xi32>) -> tensor<3x6xf32> {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %r = "onnx.Pad"(%data, %pads, %none, %axes) {mode = "constant"} : (tensor<3x4xf32>, tensor<2xi64>, none, tensor<1xi32>) -> tensor<3x6xf32>
+    return %r : tensor<3x6xf32>
+  }
+
+  // CHECK-LABEL: func.func @pad_axes_i32_runtime
+  // CHECK-SAME: %[[A32:[^ ]*]]: tensor<1xi32>)
+  // CHECK: %[[A64:.*]] = hip.cast({{.*}}) ins(%[[A32]] : tensor<1xi32>) outs({{.*}} : tensor<1xi64>)
+  // CHECK: hip.pad({{.*}}) ins({{.*}} : tensor<3x4xf32>, tensor<2xi64>) axes(%[[A64]] : tensor<1xi64>)
+
   // Dynamic output dims with a compile-time constant `pads`: the
   // pattern resolves each padded axis's output extent to
   //   data_dim[i] + pads[i] + pads[i + N]

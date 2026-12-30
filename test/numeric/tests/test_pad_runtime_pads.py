@@ -87,3 +87,90 @@ class TestPadRuntimePads:
         )
         tol = 1e-5 if dtype == np.float32 else 1e-2
         compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+
+# Height and width, padded by begin (1, 0) and end (2, 3).
+_AXES = [1, 2]
+_AXES_PADS = np.array([1, 0, 2, 3], dtype=np.int64)
+_AXES_DTYPES = pytest.mark.parametrize(
+    "axes_dtype", [np.int32, np.int64], ids=["i32", "i64"]
+)
+
+
+def _constant_axes_model(axes_dtype):
+    """``x[2, 20, 4]`` reshaped to ``[2, 4, 5, 4]``, padded, then Sigmoid.
+
+    The Reshape target is sliced to a length that is a quotient of ``Shape``
+    entries. ORT does not compute it while loading, so the Pad data has no
+    rank there. ORT refuses constant int32 axes on data that has one.
+    """
+    initializers = [
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "zero_vec"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "one_vec"),
+        numpy_helper.from_array(np.array([5], dtype=np.int64), "width_vec"),
+        numpy_helper.from_array(np.array([5, 4], dtype=np.int64), "tail"),
+        numpy_helper.from_array(np.array(_AXES, dtype=axes_dtype), "axes"),
+    ]
+    nodes = [
+        helper.make_node("Shape", ["x"], ["shape"]),
+        helper.make_node("Gather", ["shape", "zero_vec"], ["batch_vec"], axis=0),
+        helper.make_node("Gather", ["shape", "one_vec"], ["tokens"], axis=0),
+        helper.make_node("Div", ["tokens", "width_vec"], ["rows_vec"]),
+        helper.make_node("Concat", ["batch_vec", "rows_vec", "tail"], ["full"], axis=0),
+        helper.make_node("Slice", ["full", "zero_vec", "rows_vec"], ["target"]),
+        helper.make_node("Reshape", ["x", "target"], ["grid"]),
+        helper.make_node("Pad", ["grid", "pads", "", "axes"], ["padded"]),
+        helper.make_node("Sigmoid", ["padded"], ["y"]),
+    ]
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 20, 4])
+    pads = helper.make_tensor_value_info("pads", TensorProto.INT64, [4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [None] * 4)
+    return make_model_from_nodes(
+        nodes, [x, pads], [y], initializers=initializers, opset=18
+    )
+
+
+class TestPadAxesDtype:
+    """ONNX allows int32 and int64 ``axes``; the runtime reads int64."""
+
+    @_AXES_DTYPES
+    def test_runtime_axes(self, model_runner, axes_dtype):
+        shape, padded = [2, 4, 5, 3], [2, 7, 8, 3]
+        inputs = [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
+            helper.make_tensor_value_info("pads", TensorProto.INT64, [4]),
+            helper.make_tensor_value_info("axes", np_to_onnx_type(axes_dtype), [2]),
+        ]
+        model = make_model_from_nodes(
+            [helper.make_node("Pad", ["x", "pads", "", "axes"], ["y"])],
+            inputs,
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, padded)],
+            opset=18,
+        )
+        x = np.random.default_rng(0).uniform(-1, 1, shape).astype(np.float32)
+        actual, expected = model_runner.run_sample(
+            model, [x, _AXES_PADS, np.array(_AXES, dtype=axes_dtype)]
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+    @_AXES_DTYPES
+    def test_constant_axes(self, model_runner, axes_dtype):
+        import onnxruntime as ort
+
+        backend = model_runner.backend
+        if not hasattr(backend, "_ep_device"):
+            pytest.skip("needs an ORT session without graph optimizations")
+        # Constant folding would give the data a rank, see the model.
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        options.add_provider_for_devices(
+            [backend._ep_device], dict(backend._provider_options)
+        )
+        model = _constant_axes_model(axes_dtype)
+        session = ort.InferenceSession(model.SerializeToString(), sess_options=options)
+        x = np.random.default_rng(0).uniform(-1, 1, [2, 20, 4]).astype(np.float32)
+        actual = session.run(None, {"x": x, "pads": _AXES_PADS})
+        padded = np.pad(x.reshape(2, 4, 5, 4), [(0, 0), (1, 2), (0, 3), (0, 0)])
+        expected = 1 / (1 + np.exp(-padded))
+        compare_outputs(actual, [expected], atol=1e-5, rtol=1e-5)

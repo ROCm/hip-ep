@@ -263,16 +263,17 @@ func.func @pad_runtime_pads(%x: tensor<?x64x64x8xf32>, %pads: tensor<8xi64>,
   return %all, %y : tensor<*xf32>, tensor<*xf32>
 }
 
-// Forms the pad lowering cannot size stay unranked: runtime axes, and pads
-// without two entries per padded axis.
+// Forms the pad lowering cannot size stay unranked: runtime axes, pads
+// without two entries per padded axis, and pads that are not int64.
 // CHECK-LABEL: func.func @pad_runtime_pads_stay_unranked
-// CHECK-COUNT-3: "onnx.Pad"{{.*}} -> tensor<*xf32>
+// CHECK-COUNT-4: "onnx.Pad"{{.*}} -> tensor<*xf32>
 func.func @pad_runtime_pads_stay_unranked(%x: tensor<?x64x64x8xf32>,
                                           %pads: tensor<8xi64>,
                                           %some: tensor<4xi64>,
                                           %open: tensor<?xi64>,
-                                          %axes: tensor<2xi64>)
-    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+                                          %axes: tensor<2xi64>,
+                                          %narrow: tensor<8xi32>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
   %none = "onnx.NoValue"() {value} : () -> none
   %runtime_axes = "onnx.Pad"(%x, %some, %none, %axes) {mode = "constant"}
       : (tensor<?x64x64x8xf32>, tensor<4xi64>, none, tensor<2xi64>)
@@ -281,8 +282,10 @@ func.func @pad_runtime_pads_stay_unranked(%x: tensor<?x64x64x8xf32>,
       : (tensor<?x64x64x8xf32>, tensor<4xi64>, none) -> tensor<*xf32>
   %open_pads = "onnx.Pad"(%x, %open, %none) {mode = "constant"}
       : (tensor<?x64x64x8xf32>, tensor<?xi64>, none) -> tensor<*xf32>
-  return %runtime_axes, %short_pads, %open_pads
-      : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
+  %i32_pads = "onnx.Pad"(%x, %narrow, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<8xi32>, none) -> tensor<*xf32>
+  return %runtime_axes, %short_pads, %open_pads, %i32_pads
+      : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
 }
 
 // A Pad of no axis stays unranked too. The pad lowering reads an empty axes
