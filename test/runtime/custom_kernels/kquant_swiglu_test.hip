@@ -10,6 +10,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -184,12 +185,24 @@ bool runCase(hipStream_t stream, int64_t M, int64_t N, int64_t batchCount,
       !checkHip(hipStreamSynchronize(stream), "hipStreamSynchronize"))
     return false;
 
+  // The unfused path's products bit for bit - but a few rows' (2 to 8), which
+  // the few-row kernel makes in its own pass: within rounding of them.
   if (std::memcmp(actual.data(), expected.data(),
                   outputElements * sizeof(float)) != 0) {
-    std::fprintf(stderr,
-                 "ggml_k_quant_swiglu_test: %s differs from the unfused path\n",
-                 name);
-    return false;
+    double worst = 0.0;
+    for (size_t index = 0; index < outputElements; ++index)
+      worst = std::max(worst,
+                       std::fabs(static_cast<double>(actual[index]) -
+                                 expected[index]) /
+                           std::max(1.0, std::fabs(static_cast<double>(
+                                             expected[index]))));
+    if (M == 1 || M > 8 || !(worst <= 1e-5)) {
+      std::fprintf(stderr,
+                   "ggml_k_quant_swiglu_test: %s differs from the unfused path "
+                   "(worst %.3g)\n",
+                   name, worst);
+      return false;
+    }
   }
   for (size_t index = outputElements; index < actual.size(); ++index) {
     if (actual[index] != kGuard || expected[index] != kGuard) {

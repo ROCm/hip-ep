@@ -449,16 +449,18 @@ int wrap_kquant_matmul_q8_1_parts(
                  static_cast<long long>(parts));
     return flagFailure(state, -1);
   }
-  // A single row: one launch. More: each part as its own product.
-  if (M == 1 && batch_count == 1) {
+  // Up to eight rows: one launch. More: MMQ, or each part as its own
+  // product.
+  constexpr int64_t kMaxPartsRows = 8;
+  if (M <= kMaxPartsRows && batch_count == 1) {
     const int mappedFormat = kernelFormat(format_id);
     void *stream = state ? hipdnn_ep_state_get_stream(state) : nullptr;
-    return flagFailure(state,
-                       mappedFormat < 0 || !stream
-                           ? -1
-                           : hip_kquant_matmul_q8_1_parts(
-                                 stream, quantized_activation, weights, outputs,
-                                 Ns, static_cast<int>(parts), K, mappedFormat));
+    return flagFailure(state, mappedFormat < 0 || !stream
+                                  ? -1
+                                  : hip_kquant_matmul_q8_1_parts(
+                                        stream, quantized_activation, weights,
+                                        outputs, Ns, static_cast<int>(parts), M,
+                                        K, mappedFormat));
   }
   // A prompt's parts in MMQ over the activation packed once, where MMQ takes
   // them all.

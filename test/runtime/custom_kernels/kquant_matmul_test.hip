@@ -433,9 +433,9 @@ bool copyAndRun(const std::vector<Block> &packed,
       }
     }
   }
-  // One row by the weight's row ranges as parts of one launch: the parts
-  // together give the single product's outputs.
-  if (!expectedQ8.empty() && M == 1 && batchCount == 1 && rows >= 3) {
+  // Up to eight rows by the weight's row ranges as parts of one launch: the
+  // parts together give the single product's outputs.
+  if (!expectedQ8.empty() && M <= 8 && batchCount == 1 && rows >= 3) {
     // Q4_K and Q6_K blocks hold 256 values.
     const int64_t blocksPerRow = columns / 256;
     const int64_t first = rows / 3, second = rows / 3, third =
@@ -443,25 +443,37 @@ bool copyAndRun(const std::vector<Block> &packed,
     const Block *base = static_cast<const Block *>(weightsDevice.get());
     const void *weights[3] = {base, base + first * blocksPerRow,
                               base + (first + second) * blocksPerRow};
-    DeviceBuffer partsDevice(static_cast<size_t>(rows) * sizeof(float));
+    // Part p's output [M, Ns[p]], after the parts before it.
+    DeviceBuffer partsDevice(static_cast<size_t>(M * rows) * sizeof(float));
     float *partsBase = static_cast<float *>(partsDevice.get());
-    float *outputs[3] = {partsBase, partsBase + first,
-                         partsBase + first + second};
+    float *outputs[3] = {partsBase, partsBase + M * first,
+                         partsBase + M * (first + second)};
     const int64_t Ns[3] = {first, second, third};
-    std::vector<float> parted(static_cast<size_t>(rows));
+    const int64_t starts[3] = {0, first, first + second};
+    std::vector<float> parted(static_cast<size_t>(M * rows));
     if (!partsDevice.get() ||
         hip_kquant_matmul_q8_1_parts(nullptr, scratchDevice.get(), weights,
-                                     outputs, Ns, 3, columns, formatId) != 0 ||
+                                     outputs, Ns, 3, M, columns,
+                                     formatId) != 0 ||
         !checkHip(hipMemcpy(parted.data(), partsDevice.get(),
                             parted.size() * sizeof(float),
                             hipMemcpyDeviceToHost),
-                  "parts D2H") ||
-        !std::equal(parted.begin(), parted.end(), actual.begin(),
-                    closeEnough)) {
-      std::fprintf(stderr, "ggml_k_quant_matvec_test: %s parts differ\n",
-                   name);
+                  "parts D2H"))
       return false;
-    }
+    for (int p = 0; p < 3; ++p)
+      for (int64_t m = 0; m < M; ++m)
+        for (int64_t c = 0; c < Ns[p]; ++c)
+          if (!closeEnough(parted[static_cast<size_t>(M * starts[p] +
+                                                      m * Ns[p] + c)],
+                           actual[static_cast<size_t>(m * rows + starts[p] +
+                                                      c)])) {
+            std::fprintf(stderr,
+                         "ggml_k_quant_matvec_test: %s parts differ at part "
+                         "%d [%lld, %lld]\n",
+                         name, p, static_cast<long long>(m),
+                         static_cast<long long>(c));
+            return false;
+          }
   }
   std::printf("%s batch=%lld M=%lld N=%lld K=%lld passed (max_abs_diff=%g)\n",
               name, static_cast<long long>(batchCount),
@@ -1068,6 +1080,15 @@ int main() {
   const bool q6Parts = runQ6KCase(/*N=*/53, /*K=*/1280, /*M=*/1,
                                   /*batchCount=*/1, "Q6_K Q8_1 MMVQ parts",
                                   true);
+  // A few rows as parts of one launch: a column a wave, and two (parts of
+  // odd widths).
+  bool rowsParts = true;
+  for (int64_t M : {int64_t{3}, int64_t{8}}) {
+    rowsParts &= runQ4KCase(/*N=*/77, /*K=*/1024, M, /*batchCount=*/1,
+                            "Q4_K Q8_1 few-row parts", true);
+    rowsParts &= runQ6KCase(/*N=*/53, /*K=*/1280, M, /*batchCount=*/1,
+                            "Q6_K Q8_1 few-row parts", true);
+  }
   constexpr std::array<int64_t, 9> rowsToTest = {2, 3, 4, 5, 8, 9, 16, 17, 40};
   bool automatic = true;
   for (int64_t M : rowsToTest) {
@@ -1120,7 +1141,7 @@ int main() {
   const bool q4MmqOddParts = runMmqPartsCase<Q4KBlock>(
       HIP_KQUANT_FORMAT_Q4_K, {256, 4, 70}, /*K=*/1024, /*M=*/45,
       "Q4_K MMQ parts of 256, 4 and 70 rows");
-  return q4Gemv && q6Gemv && q4Parts && q6Parts && automatic && q4Mmq &&
+  return q4Gemv && q6Gemv && q4Parts && q6Parts && rowsParts && automatic && q4Mmq &&
                  q6Mmq && q4Glu && q6Glu && q4F32Sums && q4MmqParts &&
                  q6MmqParts && q4MmqOddParts && q6MmqSplit && q6MmqSplitF32 && q4MmqSplitParts &&
                  q4MmqSplitNarrowParts
