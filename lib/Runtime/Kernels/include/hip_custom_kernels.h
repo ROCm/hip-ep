@@ -3326,7 +3326,9 @@ HIP_KERNEL_API int hip_hyper_connection_post_mix_norm_quant(
  * writing nothing; hip_ggml_head_norm_rope writes F32 rows
  * [tokens, width] times `scale`, the heads read from rows [tokens,
  * rows_width] (rows_width = width, rows_offset 0: the rows written), a
- * head's values from column rows_offset of its share of the row. */
+ * head's values from column rows_offset of its share of the row, and
+ * written into output rows [tokens, output_width] alike (output_width =
+ * width, output_offset 0: rows of the heads alone). */
 HIP_KERNEL_API int hip_ggml_set_rows(void *stream, const float *rows,
                                      const void *indices, int index_bytes,
                                      const float *cos, const float *sin,
@@ -3346,7 +3348,9 @@ HIP_KERNEL_API int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                            int interleaved, int64_t rope_heads,
                                            int64_t rotary_dim,
                                            int64_t rows_width,
-                                           int64_t rows_offset);
+                                           int64_t rows_offset,
+                                           int64_t output_width,
+                                           int64_t output_offset);
 
 /*
  * 1 to 4 fp16 rows of hip.hyper_connection_up_pre_mix in a single launch:
@@ -6087,6 +6091,16 @@ HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1(
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int format_id,
     void *device_error_flag);
+
+/* hip_kquant_mul_mat_id_q8_1 into a column window of wider output rows: a
+ * route's N values into columns [output_offset, output_offset + N) of its
+ * row of output_width values, the row's other columns kept. */
+HIP_KERNEL_API int hip_kquant_mul_mat_id_q8_1_columns(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int format_id,
+    void *device_error_flag, int64_t output_width, int64_t output_offset);
 
 
 /* Each token's S routes (activations [T, S, K]) by their experts, plus the

@@ -173,14 +173,20 @@ struct ErrorFlag {
   }
 };
 
+/// With `lead` or `trail`, the products go into a column window of wider
+/// output rows (hip_kquant_mul_mat_id_q8_1_columns), the rest kept.
 template <typename Block>
 bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
-              const char *name, bool withBias = false) {
+              const char *name, bool withBias = false, int64_t lead = 0,
+              int64_t trail = 0) {
+  constexpr float kKept = -7.0f;
+  const int64_t width = lead + kN + trail;
   const std::vector<Block> weights =
       makeKQuantWeights<Block>(kExperts * kN * kBlocksPerRow, 11);
   Activations activations(stream, tokens * routes);
   const std::vector<int32_t> ids = makeExpertIds(tokens);
-  std::vector<float> actual(static_cast<size_t>(tokens * kSelected * kN));
+  std::vector<float> actual(static_cast<size_t>(tokens * kSelected * width),
+                            kKept);
   DeviceBuffer weightDevice(weights.size() * sizeof(Block));
   DeviceBuffer idDevice(ids.size() * sizeof(int32_t));
   DeviceBuffer outputDevice(actual.size() * sizeof(float));
@@ -188,15 +194,24 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
   OptionalDevice biasDevice(bias);
   ErrorFlag flag;
   if (activations.host.empty() || !upload(weightDevice, weights) ||
-      !upload(idDevice, ids) || !outputDevice.get() || !biasDevice.ok ||
-      !flag.clear())
+      !upload(idDevice, ids) || !upload(outputDevice, actual) ||
+      !biasDevice.ok || !flag.clear())
     return false;
-  if (hip_kquant_mul_mat_id_q8_1(
-          stream, activations.device.get(), weightDevice.get(),
-          static_cast<const int32_t *>(idDevice.get()),
-          biasDevice.pointer(bias), static_cast<float *>(outputDevice.get()),
-          tokens, routes, kSelected, kExperts, kN, kK, format,
-          flag.device.get()) != 0 ||
+  const bool columns = width != kN;
+  if ((columns ? hip_kquant_mul_mat_id_q8_1_columns(
+                     stream, activations.device.get(), weightDevice.get(),
+                     static_cast<const int32_t *>(idDevice.get()),
+                     biasDevice.pointer(bias),
+                     static_cast<float *>(outputDevice.get()), tokens, routes,
+                     kSelected, kExperts, kN, kK, format, flag.device.get(),
+                     width, lead)
+               : hip_kquant_mul_mat_id_q8_1(
+                     stream, activations.device.get(), weightDevice.get(),
+                     static_cast<const int32_t *>(idDevice.get()),
+                     biasDevice.pointer(bias),
+                     static_cast<float *>(outputDevice.get()), tokens, routes,
+                     kSelected, kExperts, kN, kK, format,
+                     flag.device.get())) != 0 ||
       !checkHip(hipStreamSynchronize(stream), "mul_mat_id") ||
       !download(actual, outputDevice) || flag.read() != 0) {
     std::fprintf(stderr, "%s: %s did not run\n", kTestName, name);
@@ -211,13 +226,21 @@ bool mulMatId(hipStream_t stream, int format, int64_t tokens, int64_t routes,
         const int32_t expert = ids[t * kSelected + s];
         const float expected = routeDot(weights, expert, n, row, integerSum) +
                                biasOf(bias, expert, n);
-        const float got = actual[(t * kSelected + s) * kN + n];
+        const float got = actual[(t * kSelected + s) * width + lead + n];
         if (!close(got, expected)) {
           std::fprintf(stderr, "%s: %s [%lld,%lld,%lld] = %g, expected %g\n",
                        kTestName, name, (long long)t, (long long)s,
                        (long long)n, got, expected);
           return false;
         }
+      }
+  // The rows' other columns as they were.
+  for (int64_t row = 0; row < tokens * kSelected; ++row)
+    for (int64_t c = 0; c < width; ++c)
+      if ((c < lead || c >= lead + kN) && actual[row * width + c] != kKept) {
+        std::fprintf(stderr, "%s: %s wrote column %lld of row %lld\n",
+                     kTestName, name, (long long)c, (long long)row);
+        return false;
       }
   return true;
 }
@@ -942,6 +965,12 @@ int main() {
                                  "Q5_K, one route");
     passed &= mulMatId<Q6KBlock>(stream, HIP_KQUANT_FORMAT_Q6_K, tokens,
                                  kSelected, "Q6_K, a row per route");
+    // A part of concatenated rows: the products' columns of wider rows.
+    passed &= mulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens,
+                                 kSelected, "Q4_K into wider rows", true, 0,
+                                 24);
+    passed &= mulMatId<Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K, tokens, 1,
+                                 "Q4_K inside wider rows", false, 8, 16);
     passed &= swiglu<Q4KBlock, Q4KBlock>(stream, HIP_KQUANT_FORMAT_Q4_K,
                                          HIP_KQUANT_FORMAT_Q4_K, tokens,
                                          "SwiGLU Q4_K/Q4_K");

@@ -2217,6 +2217,8 @@ struct RoutedGlu {
 
 /// output [T, S, N]: route s of token t by expert ids[t, s]'s matrix, of
 /// activation row (t, s % R), plus the expert's `bias` row when there is one.
+/// An output row is `outputWidth` wide, its N values from `outputOffset`
+/// (N and 0 without a quantized output's blocks to finish).
 template <typename Block,
           float (*Dot)(const Block &, int, const int *, float, float),
           int Lanes>
@@ -2226,7 +2228,8 @@ __global__ void kquantMulMatIdQ8Kernel(
     const int32_t *__restrict__ expertIds, const float *__restrict__ bias,
     float *__restrict__ output, int64_t activationRoutes,
     int64_t selectedExperts, int64_t expertCount, int64_t N, int64_t K,
-    int64_t taskCount, int *deviceErrorFlag, Q8Out q8) {
+    int64_t taskCount, int *deviceErrorFlag, Q8Out q8, int64_t outputWidth,
+    int64_t outputOffset) {
   const int lanes = Lanes ? Lanes : warpSize;
   const int lane = threadIdx.x % lanes;
   const int64_t task =
@@ -2239,11 +2242,13 @@ __global__ void kquantMulMatIdQ8Kernel(
   const int64_t routeAndToken = task / N;
   const int64_t selectedRoute = routeAndToken % selectedExperts;
   const int64_t token = routeAndToken / selectedExperts;
+  float *value = output + routeAndToken * outputWidth + outputOffset +
+                 outputColumn;
   const int expert = expertIds[token * selectedExperts + selectedRoute];
   if (expert < 0 || expert >= expertCount) {
     if (lane == 0) {
       atomicCAS(deviceErrorFlag, 0, -1);
-      output[task] = __int_as_float(0x7fc00000);
+      *value = __int_as_float(0x7fc00000);
     }
     if (q8.blocks)
       finishQ8<Lanes>(q8, output, task, 1, lane);
@@ -2274,7 +2279,7 @@ __global__ void kquantMulMatIdQ8Kernel(
   }
   sum = laneGroupSum<Lanes>(sum);
   if (lane == 0)
-    output[task] =
+    *value =
         bias ? sum + bias[static_cast<int64_t>(expert) * N + outputColumn]
              : sum;
   if (q8.blocks)
@@ -2574,7 +2579,8 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
                      int64_t activationRoutes, int64_t selectedExperts,
                      int64_t expertCount, int64_t N, int64_t K,
                      int *deviceErrorFlag, const DeviceLaunchInfo &device,
-                     int formatId, Q8Out q8 = {}) {
+                     int formatId, Q8Out q8 = {}, int64_t outputWidth = 0,
+                     int64_t outputOffset = 0) {
   const KquantMmvqConfig config =
       mmvqLaunch(hipdnn_ep::kKquantMmvqRouted, formatId, N, K,
                  selectedExperts, device);
@@ -2596,7 +2602,7 @@ int launchMulMatIdQ8(void *stream, const void *quantizedActivations,
         static_cast<const Q8_1Block *>(quantizedActivations),
         static_cast<const Block *>(packedWeights), expertIds, bias, output,
         activationRoutes, selectedExperts, expertCount, N, K, taskCount,
-        deviceErrorFlag, q8);
+        deviceErrorFlag, q8, outputWidth ? outputWidth : N, outputOffset);
     return static_cast<int>(hipGetLastError());
   });
 }
@@ -3510,9 +3516,12 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
                        const float *bias, float *output, int64_t token_count,
                        int64_t activation_routes, int64_t selected_experts,
                        int64_t expert_count, int64_t N, int64_t K, int formatId,
-                       void *device_error_flag, Q8Out q8) {
+                       void *device_error_flag, Q8Out q8,
+                       int64_t output_width = 0, int64_t output_offset = 0) {
   if (!quantized_activations || !packed_weights || !expert_ids || !output ||
       !device_error_flag ||
+      (output_width &&
+       (q8.blocks || output_offset < 0 || output_offset + N > output_width)) ||
       !validRoutedShape(token_count, activation_routes, selected_experts,
                         expert_count, N, K, formatBlockElements(formatId)) ||
       !alignedRoutedTensors(quantized_activations, expert_ids, output,
@@ -3535,7 +3544,7 @@ int kquantMulMatIdQ8_1(void *stream, const void *quantized_activations,
     return launchMulMatIdQ8<typename Format::Block, Format::Dot>(
         stream, quantized_activations, packed_weights, expert_ids, bias,
         output, token_count, activation_routes, selected_experts, expert_count,
-        N, K, flag, device, formatId, q8);
+        N, K, flag, device, formatId, q8, output_width, output_offset);
   });
   if (status != kUnsupportedFormat)
     return status;
@@ -3558,6 +3567,19 @@ extern "C" int hip_kquant_mul_mat_id_q8_1(
                             expert_ids, bias, output, token_count,
                             activation_routes, selected_experts, expert_count,
                             N, K, formatId, device_error_flag, Q8Out{});
+}
+
+extern "C" int hip_kquant_mul_mat_id_q8_1_columns(
+    void *stream, const void *quantized_activations, const void *packed_weights,
+    const int32_t *expert_ids, const float *bias, float *output,
+    int64_t token_count, int64_t activation_routes, int64_t selected_experts,
+    int64_t expert_count, int64_t N, int64_t K, int formatId,
+    void *device_error_flag, int64_t output_width, int64_t output_offset) {
+  return kquantMulMatIdQ8_1(stream, quantized_activations, packed_weights,
+                            expert_ids, bias, output, token_count,
+                            activation_routes, selected_experts, expert_count,
+                            N, K, formatId, device_error_flag, Q8Out{},
+                            output_width, output_offset);
 }
 
 namespace {

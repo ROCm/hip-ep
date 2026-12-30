@@ -810,6 +810,9 @@ void populateHipCopyFoldingPatterns(RewritePatternSet &patterns);
 /// Column windows of wider rows (a part of a projection's rows) read where
 /// they are by the quantization and the head preparation that take them.
 void populateHipColumnReadPatterns(RewritePatternSet &patterns);
+/// Concatenated rows written in place, each part by its producer into its
+/// columns.
+void populateHipColumnWritePatterns(RewritePatternSet &patterns);
 void populateGgmlComputeConversionPatterns(RewritePatternSet &patterns);
 void populateGgmlMatmulConversionPatterns(
     RewritePatternSet &patterns, const llvm::StringSet<> &packedEncodings);

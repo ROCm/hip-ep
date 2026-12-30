@@ -8,7 +8,8 @@
 // hip.kquant_mul_mat_id_*, hip.moe_route, hip.token_major_gqa and
 // hip.ssm_scan: their printed forms parse back, and their verifiers; and
 // hip.set_rows into columns of wider state rows, and hip.quantize_q8_1 and
-// hip.head_norm_rope reading column windows of wider rows.
+// hip.head_norm_rope reading column windows of wider rows, and
+// hip.kquant_mul_mat_id_q8_1 and hip.head_norm_rope writing them.
 //
 // RUN: hip-mlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
@@ -810,4 +811,99 @@ func.func @head_window_past_share(%ctx: !hip.context, %rows: tensor<3x96xf32>,
       {input_offset = 40 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
       : tensor<3x32xf32>
   return %b : tensor<3x32xf32>
+}
+
+// -----
+
+// Parts written into concatenated rows: a routed product's rows from a
+// column, and heads into their shares of wider rows.
+// CHECK-LABEL: func.func @concatenated_parts
+// CHECK: hip.kquant_mul_mat_id_q8_1
+// CHECK-SAME: output_offset = 16 : i64
+// CHECK: hip.head_norm_rope
+// CHECK-SAME: head_width = 16 : i64
+// CHECK-SAME: output_offset = 32 : i64
+func.func @concatenated_parts(%ctx: !hip.context, %q: tensor<1x3x2x36xui8>,
+                              %w: tensor<2176xui8>,
+                              %ids: tensor<1x1x3x2xi32>,
+                              %out: tensor<1x3x2x48xf32>,
+                              %rows: tensor<3x32xf32>, %cos: tensor<1x3x8xf32>,
+                              %sin: tensor<1x3x8xf32>, %heads: tensor<3x96xf32>)
+    -> (tensor<1x3x2x48xf32>, tensor<3x96xf32>) {
+  %a = hip.kquant_mul_mat_id_q8_1(%ctx) ins(%q, %w, %ids
+      : tensor<1x3x2x36xui8>, tensor<2176xui8>, tensor<1x1x3x2xi32>)
+      outs(%out : tensor<1x3x2x48xf32>)
+      {K = 32 : i64, N = 32 : i64, expert_count = 2 : i64, format = "q8_0",
+       output_offset = 16 : i64} : tensor<1x3x2x48xf32>
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x32xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%heads : tensor<3x96xf32>)
+      {head_width = 16 : i64, output_offset = 32 : i64, rope_heads = 2 : i64,
+       rotary_dim = 16 : i64} : tensor<3x96xf32>
+  return %a, %b : tensor<1x3x2x48xf32>, tensor<3x96xf32>
+}
+
+// -----
+
+func.func @product_columns_past_row(%ctx: !hip.context,
+                                    %q: tensor<1x3x2x36xui8>,
+                                    %w: tensor<2176xui8>,
+                                    %ids: tensor<1x1x3x2xi32>,
+                                    %out: tensor<1x3x2x48xf32>)
+    -> tensor<1x3x2x48xf32> {
+  // expected-error @+1 {{requires the output's innermost dimension to be N, or static and holding N columns from output_offset}}
+  %a = hip.kquant_mul_mat_id_q8_1(%ctx) ins(%q, %w, %ids
+      : tensor<1x3x2x36xui8>, tensor<2176xui8>, tensor<1x1x3x2xi32>)
+      outs(%out : tensor<1x3x2x48xf32>)
+      {K = 32 : i64, N = 32 : i64, expert_count = 2 : i64, format = "q8_0",
+       output_offset = 24 : i64} : tensor<1x3x2x48xf32>
+  return %a : tensor<1x3x2x48xf32>
+}
+
+// -----
+
+func.func @head_output_offset_without_width(%ctx: !hip.context,
+                                            %rows: tensor<3x32xf32>,
+                                            %cos: tensor<1x3x8xf32>,
+                                            %sin: tensor<1x3x8xf32>,
+                                            %out: tensor<3x32xf32>)
+    -> tensor<3x32xf32> {
+  // expected-error @+1 {{requires head_width for output_offset}}
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x32xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x32xf32>)
+      {output_offset = 8 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+      : tensor<3x32xf32>
+  return %b : tensor<3x32xf32>
+}
+
+// -----
+
+func.func @head_width_negative(%ctx: !hip.context, %rows: tensor<3x32xf32>,
+                               %cos: tensor<1x3x8xf32>,
+                               %sin: tensor<1x3x8xf32>,
+                               %out: tensor<3x32xf32>) -> tensor<3x32xf32> {
+  // expected-error @+1 {{requires a rotation's heads for head_width}}
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x32xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x32xf32>)
+      {head_width = -16 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+      : tensor<3x32xf32>
+  return %b : tensor<3x32xf32>
+}
+
+// -----
+
+func.func @head_columns_past_share(%ctx: !hip.context, %rows: tensor<3x32xf32>,
+                                   %cos: tensor<1x3x8xf32>,
+                                   %sin: tensor<1x3x8xf32>,
+                                   %out: tensor<3x96xf32>)
+    -> tensor<3x96xf32> {
+  // expected-error @+1 {{requires the output to hold each head's values within its share of a row from output_offset}}
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x32xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x96xf32>)
+      {head_width = 16 : i64, output_offset = 40 : i64, rope_heads = 2 : i64,
+       rotary_dim = 16 : i64} : tensor<3x96xf32>
+  return %b : tensor<3x96xf32>
 }

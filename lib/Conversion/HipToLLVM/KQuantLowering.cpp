@@ -521,6 +521,12 @@ struct KQuantMulMatIdQ8_1OpLowering
     appendQuantizedOutput(
         scalars, op.getQuantizedOutput(), adaptor.getQuantizedOutput(),
         op.getOutputActivation(), op.getQuantizedRows(), rewriter, loc);
+    // The output rows' width and the first column the products go into.
+    scalars.append(
+        {createI64(
+             rewriter, loc,
+             cast<MemRefType>(op.getOutput().getType()).getShape().back()),
+         createI64(rewriter, loc, op.getOutputOffset())});
     return callWrapper(op, kWrapKQuantMulMatIdQ8_1, adaptor.getCtx(),
                        {adaptor.getQuantizedActivation(),
                         adaptor.getPackedWeights(), adaptor.getExpertIds(),
@@ -849,8 +855,10 @@ struct SetRowsOpLowering : public ConvertOpToLLVMPattern<SetRowsOp> {
   }
 };
 
-/// T the rows', W the output's width, the transform's knobs, then the rows'
-/// width and the column of a head's share of a row its values start at.
+/// T the rows', W the heads' width (the output's, or the rotation's heads of
+/// head_width values), the transform's knobs, then the rows' width and the
+/// column of a head's share of a row its values start at, and the output's
+/// alike.
 struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -864,7 +872,9 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
         op, kWrapHeadNormRope, adaptor.getCtx(),
         {adaptor.getRows(), adaptor.getOutput()},
         {getMemRefDimSize(rowsType, 0, adaptor.getRows(), rewriter, loc),
-         createI64(rewriter, loc, outputType.getDimSize(1)),
+         createI64(rewriter, loc,
+                   op.getHeadWidth() ? op.getRopeHeads() * op.getHeadWidth()
+                                     : outputType.getDimSize(1)),
          optionalPointer(op.getCos(), adaptor.getCos(), rewriter, loc),
          optionalPointer(op.getSin(), adaptor.getSin(), rewriter, loc),
          optionalPointer(op.getNorm(), adaptor.getNorm(), rewriter, loc),
@@ -875,7 +885,9 @@ struct HeadNormRopeOpLowering : public ConvertOpToLLVMPattern<HeadNormRopeOp> {
          createI64(rewriter, loc, op.getRopeHeads()),
          createI64(rewriter, loc, op.getRotaryDim()),
          createI64(rewriter, loc, rowsType.getDimSize(1)),
-         createI64(rewriter, loc, op.getInputOffset())},
+         createI64(rewriter, loc, op.getInputOffset()),
+         createI64(rewriter, loc, outputType.getDimSize(1)),
+         createI64(rewriter, loc, op.getOutputOffset())},
         rewriter);
   }
 };

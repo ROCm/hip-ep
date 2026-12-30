@@ -226,7 +226,9 @@ extern "C" int hip_ggml_head_norm_rope(void *stream, const float *rows,
                                        int64_t width, int interleaved,
                                        int64_t rope_heads, int64_t rotary_dim,
                                        int64_t rows_width,
-                                       int64_t rows_offset) {
+                                       int64_t rows_offset,
+                                       int64_t output_width,
+                                       int64_t output_offset) {
   Transform t;
   t.epsilon = epsilon;
   t.scale = scale;
@@ -235,18 +237,20 @@ extern "C" int hip_ggml_head_norm_rope(void *stream, const float *rows,
       !headWidthOf(width, cos, sin, rope_heads, rotary_dim, norm, norm_width,
                    t) ||
       rows_width % (width / t.headWidth) != 0 || rows_offset < 0 ||
-      rows_offset + t.headWidth > rows_width / (width / t.headWidth)) {
+      rows_offset + t.headWidth > rows_width / (width / t.headWidth) ||
+      output_width % (width / t.headWidth) != 0 || output_offset < 0 ||
+      output_offset + t.headWidth > output_width / (width / t.headWidth)) {
     std::fprintf(stderr, "[custom_kernels] hip_ggml_head_norm_rope: invalid "
                          "arguments\n");
     return -1;
   }
   if (tokens == 0)
     return 0;
-  // The heads of a row read from wider rows: a head's columns from
-  // rows_offset of its share of the row.
+  // The heads of a row read from (and written into) wider rows: a head's
+  // columns from the offset of its share of the row.
   const int64_t heads = width / t.headWidth;
   const RowLayout in{rows_width, rows_offset, rows_width / heads};
-  const RowLayout out{width, 0, t.headWidth};
+  const RowLayout out{output_width, output_offset, output_width / heads};
   return launch<float, false>(stream, rows, nullptr, 0, t, output, tokens,
                               heads, in, out, tokens);
 }

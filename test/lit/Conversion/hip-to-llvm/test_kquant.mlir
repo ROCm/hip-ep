@@ -49,7 +49,7 @@ func.func @row_part(%ctx: !hip.context, %rows: memref<2x8xf32, 1>,
 // CHECK: %[[WIDTH:.*]] = llvm.mlir.constant(32 : i64) : i64
 // CHECK: %[[ROWS:.*]] = llvm.mlir.constant(96 : i64) : i64
 // CHECK-NEXT: %[[OFFSET:.*]] = llvm.mlir.constant(32 : i64) : i64
-// CHECK: llvm.call @wrap_head_norm_rope(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[WIDTH]], {{.*}}, %[[ROWS]], %[[OFFSET]])
+// CHECK: llvm.call @wrap_head_norm_rope(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[WIDTH]], {{.*}}, %[[ROWS]], %[[OFFSET]], %{{.*}}, %{{.*}})
 func.func @head_columns(%ctx: !hip.context, %rows: memref<3x96xf32, 1>,
     %cos: memref<1x3x8xf32, 1>, %sin: memref<1x3x8xf32, 1>,
     %out: memref<3x32xf32, 1>) {
@@ -57,6 +57,32 @@ func.func @head_columns(%ctx: !hip.context, %rows: memref<3x96xf32, 1>,
       cos(%cos : memref<1x3x8xf32, 1>) sin(%sin : memref<1x3x8xf32, 1>)
       outs(%out : memref<3x32xf32, 1>)
       {input_offset = 32 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+  return
+}
+
+// Parts written into concatenated rows: a routed product's rows' width and
+// first column last, a head preparation's output width and first column
+// after its rows'.
+// CHECK-LABEL: llvm.func @concatenated_parts
+// CHECK: %[[ROWW:.*]] = llvm.mlir.constant(48 : i64) : i64
+// CHECK-NEXT: %[[ROWO:.*]] = llvm.mlir.constant(0 : i64) : i64
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}, %[[ROWW]], %[[ROWO]])
+// CHECK: %[[HEADS:.*]] = llvm.mlir.constant(32 : i64) : i64
+// CHECK: %[[OUTW:.*]] = llvm.mlir.constant(96 : i64) : i64
+// CHECK-NEXT: %[[OUTO:.*]] = llvm.mlir.constant(32 : i64) : i64
+// CHECK: llvm.call @wrap_head_norm_rope(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %[[HEADS]], {{.*}}, %[[OUTW]], %[[OUTO]])
+func.func @concatenated_parts(%ctx: !hip.context, %q: memref<1x3x2x36xui8, 1>,
+    %w: memref<2176xui8, 1>, %ids: memref<1x1x3x2xi32, 1>,
+    %rows: memref<3x32xf32, 1>, %cos: memref<1x3x8xf32, 1>,
+    %sin: memref<1x3x8xf32, 1>, %out: memref<1x3x2x48xf32, 1>,
+    %heads: memref<3x96xf32, 1>) {
+  hip.kquant_mul_mat_id_q8_1(%ctx) ins(%q, %w, %ids : memref<1x3x2x36xui8, 1>, memref<2176xui8, 1>, memref<1x1x3x2xi32, 1>)
+      outs(%out : memref<1x3x2x48xf32, 1>)
+      {K = 32 : i64, N = 32 : i64, expert_count = 2 : i64, format = "q8_0"}
+  hip.head_norm_rope(%ctx) ins(%rows : memref<3x32xf32, 1>)
+      cos(%cos : memref<1x3x8xf32, 1>) sin(%sin : memref<1x3x8xf32, 1>)
+      outs(%heads : memref<3x96xf32, 1>)
+      {head_width = 16 : i64, output_offset = 32 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
   return
 }
 
@@ -160,7 +186,7 @@ func.func @format_id_mxfp4(%ctx: !hip.context, %x: memref<4x96xf32, 1>,
 // activation, the selected routes from the expert ids, and the experts, N, K
 // and the formats from the operation.
 // CHECK-LABEL: llvm.func @routed
-// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, i64, i64) -> i32
+// CHECK: llvm.call @wrap_kquant_mul_mat_id_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_mul_mat_id_swiglu_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, f32, f32, f32, !llvm.ptr, i64, i64, i64, i64, i64, i64) -> i32
 // CHECK: llvm.call @wrap_kquant_mul_mat_id_weighted_sum_q8_1({{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, !llvm.ptr) -> i32
 func.func @routed(

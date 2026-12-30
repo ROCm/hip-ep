@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <hip/hip_runtime.h>
 #include <initializer_list>
 #include <limits>
 
@@ -907,12 +908,16 @@ int wrap_kquant_mul_mat_id_q8_1(
     int64_t token_count, int64_t activation_routes, int64_t selected_experts,
     int64_t expert_count, int64_t N, int64_t K, int64_t format_id,
     const void *bias, void *quantized_output, int64_t output_activation,
-    int64_t quantized_rows) {
+    int64_t quantized_rows, int64_t output_width, int64_t output_offset) {
   if (quantized_rows > 0 && token_count * selected_experts > quantized_rows)
     quantized_output = nullptr;
+  // A column window of wider output rows (a part of concatenated rows).
+  const bool columns = output_width != N || output_offset != 0;
   bool quantized = false;
   const int status = [&]() -> int {
     if (!quantized_activations || !packed_weights || !expert_ids || !output ||
+        (columns && (quantized_output || output_offset < 0 ||
+                     output_offset + N > output_width)) ||
         !validRoutedCall("wrap_kquant_mul_mat_id_q8_1", state, token_count,
                          activation_routes, selected_experts, expert_count, N,
                          K, {format_id}))
@@ -922,34 +927,48 @@ int wrap_kquant_mul_mat_id_q8_1(
     if (!stream || !flag)
       return -1;
     const int format = kernelFormat(format_id);
+    const int64_t routes = token_count * selected_experts;
     RoutedBytes bytes;
     void *workspace = nullptr;
     float *scratch = nullptr;
     if (hip_kquant_mmq_moe_is_supported(token_count, selected_experts,
                                         expert_count, N, K, format) &&
         getRoutedBytes(token_count, activation_routes, expert_count, N, K,
-                       format_id, token_count * selected_experts * N, bytes) &&
+                       format_id, routes * output_width, bytes) &&
         getRoutedMmqBuffers(state, token_count, selected_experts, expert_count,
                             K, quantized_activations, packed_weights, nullptr,
-                            output, bytes, 0, workspace, scratch)) {
-      const int status = hip_kquant_mmq_moe_prepare(
+                            output, bytes,
+                            columns ? static_cast<size_t>(routes * N) : 0,
+                            workspace, scratch)) {
+      // A column window: the products made whole, then copied into it.
+      float *products = columns ? scratch : output;
+      int status = hip_kquant_mmq_moe_prepare(
           stream, quantized_activations, expert_ids, token_count,
           activation_routes, selected_experts, expert_count, K, format,
           workspace, flag);
-      if (status != 0)
+      if (status == 0)
+        status = hip_kquant_mmq_moe_matmul(
+            stream, workspace, quantized_activations, packed_weights, products,
+            token_count, selected_experts, expert_count, N, K, format);
+      if (status == 0 && bias)
+        status = hip_kquant_moe_bias_f32(stream, products, expert_ids,
+                                         static_cast<const float *>(bias),
+                                         routes, N, expert_count, flag);
+      if (status != 0 || !columns)
         return status;
-      const int matmulStatus = hip_kquant_mmq_moe_matmul(
-          stream, workspace, quantized_activations, packed_weights, output,
-          token_count, selected_experts, expert_count, N, K, format);
-      if (matmulStatus != 0 || !bias)
-        return matmulStatus;
-      return hip_kquant_moe_bias_f32(
-          stream, output, expert_ids, static_cast<const float *>(bias),
-          token_count * selected_experts, N, expert_count, flag);
+      return static_cast<int>(hipMemcpy2DAsync(
+          output + output_offset, output_width * sizeof(float), products,
+          N * sizeof(float), N * sizeof(float), routes, hipMemcpyDeviceToDevice,
+          static_cast<hipStream_t>(stream)));
     }
+    if (columns)
+      return hip_kquant_mul_mat_id_q8_1_columns(
+          stream, quantized_activations, packed_weights, expert_ids,
+          static_cast<const float *>(bias), output, token_count,
+          activation_routes, selected_experts, expert_count, N, K, format, flag,
+          output_width, output_offset);
     if (quantized_output) {
-      unsigned *counters =
-          q8BlockCounters(state, token_count * selected_experts, N);
+      unsigned *counters = q8BlockCounters(state, routes, N);
       if (!counters)
         return -1;
       quantized = true;

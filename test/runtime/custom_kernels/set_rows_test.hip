@@ -12,7 +12,8 @@
 // writing nothing, rows the state's other rows keep around, and rows written
 // into columns of wider state rows (a part of a concatenated row); and
 // hip_ggml_head_norm_rope's F32 rows, scaled, read from wider rows too (each
-// head a part of its share of a projection's row).
+// head a part of its share of a projection's row) and written into wider
+// rows (each head a part of a concatenated row, the rest kept).
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,6 +48,8 @@ struct Case {
   // State columns before and after the rows' (set rows only), or each head's
   // columns before and after it in the rows read (head_norm_rope only).
   int64_t leading = 0, trailing = 0;
+  // Each head's output columns before and after it (head_norm_rope only).
+  int64_t outLeading = 0, outTrailing = 0;
 };
 
 constexpr float kEpsilon = 1e-6f;
@@ -58,8 +61,10 @@ float rounded(float value, int stateBytes) {
 
 bool run(const Case &c) {
   const int64_t width = c.heads * c.headWidth;
+  // A dense case's output head: its share of a row and its first column.
+  const int64_t outShare = c.outLeading + c.headWidth + c.outTrailing;
   const int64_t stateWidth =
-      c.dense ? width : c.leading + width + c.trailing;
+      c.dense ? c.heads * outShare : c.leading + width + c.trailing;
   // The rows read: a head's share of a row its columns and the ones around
   // them (dense rows, read from wider ones).
   const int64_t share = c.dense ? c.leading + c.headWidth + c.trailing
@@ -118,8 +123,9 @@ bool run(const Case &c) {
         for (int64_t d = 0; d < c.headWidth; ++d)
           x[d] = x[d] * inverse * weight[d];
       }
-      float *y = &expected[slots[t] * stateWidth + (c.dense ? 0 : c.leading) +
-                           h * c.headWidth];
+      float *y = &expected[slots[t] * stateWidth +
+                           (c.dense ? h * outShare + c.outLeading
+                                    : c.leading + h * c.headWidth)];
       for (int64_t d = 0; d < c.headWidth; ++d)
         y[d] = rounded(x[d] * scale, c.stateBytes);
       for (int64_t p = 0; p < half; ++p) {
@@ -181,7 +187,7 @@ bool run(const Case &c) {
                 sinArgument, normArgument, c.headWidth, kEpsilon, kScale,
                 static_cast<float *>(dState.get()), c.tokens, width,
                 c.interleaved, rotated ? c.heads : 1, c.rotary, rowsWidth,
-                c.leading)
+                c.leading, stateWidth, c.outLeading)
           : hip_ggml_set_rows(
                 nullptr, static_cast<const float *>(dRows.get()),
                 dIndices.get(), c.indexBytes, cosArgument, sinArgument,
@@ -257,6 +263,12 @@ int main() {
        false, true, 192, 0},
       {"query rows read from wider rows: normalized", 4, 8, 2, 2, 32, 2, 0, 0,
        true, true, 8, 24},
+      // A latent query's rotated parts, read from the projection's rows and
+      // written after each head's latent product in the concatenated rows.
+      {"query rows into wider rows: rotated", 4, 8, 3, 4, 64, 3, 64, 1,
+       false, true, 192, 0, 512, 0},
+      {"query rows into wider rows: inside a head", 4, 8, 2, 2, 16, 2, 16, 0,
+       false, true, 0, 0, 8, 8},
   };
   std::printf("%s:\n", kTestName);
   bool passed = true;
