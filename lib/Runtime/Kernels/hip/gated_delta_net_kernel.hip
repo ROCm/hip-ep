@@ -44,12 +44,24 @@ __device__ __forceinline__ float softplus(float x) {
   return x > 20.0f ? x : log1pf(expf(x));
 }
 
+/// A replay (hip_gated_delta_net_ggml_replay_t), of either GGML form: the
+/// first counts[b] of sequence b's `pending` tokens, run before the step's;
+/// kept, the state after them is the one written.
+struct ReplayForm {
+  const float *pendingKeys = nullptr;
+  const float *pendingValues = nullptr;
+  const float *pendingGates = nullptr;
+  const int32_t *pendingCounts = nullptr;
+  int pending = 0;
+  bool keep = false;
+};
+
 /// What llama.cpp's form (GGML's GATED_DELTA_NET) reads and writes beyond
 /// the packed form's arguments: q, k and v apart ([B, T, H, D] each, q and k
 /// of their own heads, which value head h reads h mod), and the state after
 /// each of the step's last `snapshots` tokens, the newest first, `stateStride`
 /// floats apart from `states` on.
-struct GgmlForm {
+struct GgmlForm : ReplayForm {
   const float *q = nullptr;
   const float *k = nullptr;
   const float *v = nullptr;
@@ -156,6 +168,54 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
 #pragma unroll
   for (int i = 0; i < kE; ++i) {
     s[i] = active ? initialState[rowState + i] : 0.0f;
+  }
+
+  // A replay's pending tokens, before the step's: each updates the state as
+  // a token does, and gives no attention.
+  if constexpr (kGgml) {
+    if (ggml.pendingCounts != nullptr) {
+      const int replayed = min(max(ggml.pendingCounts[b], 0), ggml.pending);
+      const int64_t gates = static_cast<int64_t>(b) * 2 * ggml.pending;
+      for (int p = 0; p < replayed; ++p) {
+        const int64_t token = static_cast<int64_t>(b) * ggml.pending + p;
+        if (leadWave) {
+          const float *kh = ggml.pendingKeys + (token * numHeadsQk + hq) * DK;
+#pragma unroll
+          for (int e = 0; e < kQkPerLane; ++e)
+            ks[lane + e * kLanes] = kh[lane + e * kLanes];
+          if (lane == 0) {
+            gateScale = expf(ggml.pendingGates[(gates + p) * numHeadsV + hv]);
+            betaScalar =
+                ggml.pendingGates[(gates + ggml.pending + p) * numHeadsV + hv];
+          }
+        }
+        const float vPending =
+            active
+                ? ggml.pendingValues[(token * numHeadsV + hv) * headSizeV + v]
+                : 0.0f;
+        __syncthreads();
+        const float a = gateScale;
+        const float *kRow = ks + part * kE;
+        float r = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kE; ++i) {
+          s[i] *= a;
+          r += s[i] * kRow[i];
+        }
+        r = groupSum<kTpr>(r);
+        const float delta = betaScalar * (vPending - r);
+#pragma unroll
+        for (int i = 0; i < kE; ++i)
+          s[i] += kRow[i] * delta;
+        __syncthreads();
+      }
+      if (ggml.keep && active) {
+        float *kept = ggml.states + rowState;
+#pragma unroll
+        for (int i = 0; i < kE; ++i)
+          kept[i] = s[i];
+      }
+    }
   }
 
   // The step is latency-bound, so token t+1's inputs are fetched while token
@@ -271,7 +331,7 @@ __global__ void __launch_bounds__(kRecurrentBlockSize) gatedDeltaNetRecurrentKer
     if constexpr (kGgml) {
       // Slot n is the state n tokens back from the step's last.
       const int slot = seqLen - 1 - t;
-      if (active && slot < ggml.snapshots) {
+      if (active && slot < ggml.snapshots && !ggml.keep) {
         float *snapshot = ggml.states + slot * ggml.stateStride + rowState;
 #pragma unroll
         for (int i = 0; i < kE; ++i) {
@@ -1432,6 +1492,13 @@ extern "C" size_t hip_gated_delta_net_ggml_workspace_bytes(
          sizeof(float);
 }
 
+namespace {
+hipError_t launchReplay(hipStream_t stream, const float *initialState,
+                        const hip_gated_delta_net_ggml_replay_t &replay,
+                        float *out, int batch, int numHeadsQk, int numHeadsV,
+                        int headSize);
+} // namespace
+
 extern "C" int hip_gated_delta_net_ggml_packed(
     void *stream, const float *qkv, const float *alpha, const float *beta,
     const float *dt_bias, const float *a, const float *initial_state,
@@ -1518,20 +1585,114 @@ extern "C" int hip_gated_delta_net_ggml_packed(
   return 0;
 }
 
+namespace {
+
+// The replay: a group of 32 lanes a state row (a value channel), each lane D
+// / 32 of its columns; kReplayRows rows a block.
+constexpr int kReplayLanes = 32;
+constexpr int kReplayRows = 8;
+
+template <int D>
+__global__ void __launch_bounds__(kReplayLanes *kReplayRows)
+    gatedDeltaNetReplayKernel(const float *state,
+                              const float *__restrict__ keys,
+                              const float *__restrict__ values,
+                              const float *__restrict__ gates,
+                              const int32_t *__restrict__ counts, float *out,
+                              int pending, int Hk, int Hv) {
+  constexpr int E = D / kReplayLanes;
+  const int lane = threadIdx.x % kReplayLanes;
+  const int row = blockIdx.x * kReplayRows + threadIdx.x / kReplayLanes;
+  const int h = blockIdx.y, b = blockIdx.z;
+  const int64_t base = ((static_cast<int64_t>(b) * Hv + h) * D + row) * D;
+  float s[E];
+#pragma unroll
+  for (int e = 0; e < E; ++e)
+    s[e] = state[base + lane + e * kReplayLanes];
+  const int n = min(max(counts[b], 0), pending);
+  const int hk = h % Hk;
+  for (int t = 0; t < n; ++t) {
+    const int64_t token = static_cast<int64_t>(b) * pending + t;
+    const float *k = keys + (token * Hk + hk) * D;
+    const float decay =
+        expf(gates[(static_cast<int64_t>(b) * 2 * pending + t) * Hv + h]);
+    const float beta =
+        gates[(static_cast<int64_t>(b) * 2 * pending + pending + t) * Hv + h];
+    float kv[E], dot = 0.0f;
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      kv[e] = k[lane + e * kReplayLanes];
+      s[e] *= decay;
+      dot += s[e] * kv[e];
+    }
+#pragma unroll
+    for (int o = kReplayLanes / 2; o > 0; o >>= 1)
+      dot += __shfl_xor(dot, o, kReplayLanes);
+    const float delta = beta * (values[(token * Hv + h) * D + row] - dot);
+#pragma unroll
+    for (int e = 0; e < E; ++e)
+      s[e] += kv[e] * delta;
+  }
+#pragma unroll
+  for (int e = 0; e < E; ++e)
+    out[base + lane + e * kReplayLanes] = s[e];
+}
+
+} // namespace
+
+namespace {
+
+/// The replay alone, from `initialState` into `out` (which may be it): a
+/// prompt's chunked recurrence then runs from the replayed state.
+hipError_t launchReplay(hipStream_t stream, const float *initialState,
+                        const hip_gated_delta_net_ggml_replay_t &replay,
+                        float *out, int batch, int numHeadsQk, int numHeadsV,
+                        int headSize) {
+  const dim3 grid(static_cast<unsigned>(headSize / kReplayRows),
+                  static_cast<unsigned>(numHeadsV),
+                  static_cast<unsigned>(batch));
+  const dim3 block(kReplayLanes * kReplayRows);
+  const auto launch = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, grid, block, 0, stream, initialState,
+                       replay.keys, replay.values, replay.gates, replay.counts,
+                       out, static_cast<int>(replay.pending), numHeadsQk,
+                       numHeadsV);
+    return hipGetLastError();
+  };
+  switch (headSize) {
+  case 32:
+    return launch(gatedDeltaNetReplayKernel<32>);
+  case 64:
+    return launch(gatedDeltaNetReplayKernel<64>);
+  case 128:
+    return launch(gatedDeltaNetReplayKernel<128>);
+  default:
+    return launch(gatedDeltaNetReplayKernel<256>);
+  }
+}
+
+} // namespace
+
 extern "C" int hip_gated_delta_net_ggml(
     void *stream, const float *q, const float *k, const float *v,
     const float *gate, const float *beta, const float *initial_state,
     float *out, float *states, int64_t state_stride, int64_t batch,
     int64_t seq_len, int64_t num_heads_qk, int64_t num_heads_v,
-    int64_t head_size, int64_t snapshots, void *workspace) {
-  if (!q || !k || !v || !gate || !beta || !initial_state || !out) {
+    int64_t head_size, int64_t snapshots, void *workspace,
+    const hip_gated_delta_net_ggml_replay_t *replay) {
+  if (!q || !k || !v || !gate || !beta || !initial_state || !out ||
+      (replay && (!replay->keys || !replay->values || !replay->gates ||
+                  !replay->counts))) {
     fprintf(stderr,
             "[custom_kernels] hip_gated_delta_net_ggml: null pointer\n");
     return -1;
   }
   if (batch <= 0 || seq_len <= 0 || num_heads_qk <= 0 || num_heads_v <= 0 ||
       num_heads_v % num_heads_qk != 0 || snapshots < (states ? 0 : 1) ||
-      batch * seq_len * num_heads_v > INT32_MAX) {
+      batch * seq_len * num_heads_v > INT32_MAX ||
+      (replay && (snapshots != 1 || replay->pending <= 0 ||
+                  replay->pending > INT32_MAX / 2 || batch > 65535 ||
+                  num_heads_v > 65535))) {
     fprintf(stderr,
             "[custom_kernels] hip_gated_delta_net_ggml: invalid shape "
             "batch=%lld seq_len=%lld Hk=%lld Hv=%lld K=%lld\n",
@@ -1549,6 +1710,14 @@ extern "C" int hip_gated_delta_net_ggml(
   ggml.stateStride =
       states ? state_stride : batch * num_heads_v * head_size * head_size;
   ggml.snapshots = static_cast<int>(snapshots);
+  if (replay) {
+    ggml.pendingKeys = replay->keys;
+    ggml.pendingValues = replay->values;
+    ggml.pendingGates = replay->gates;
+    ggml.pendingCounts = replay->counts;
+    ggml.pending = static_cast<int>(replay->pending);
+    ggml.keep = replay->keep != 0;
+  }
   const float scale = 1.0f / sqrtf(static_cast<float>(head_size));
   const int B = static_cast<int>(batch);
   const int L = static_cast<int>(seq_len);
@@ -1556,11 +1725,26 @@ extern "C" int hip_gated_delta_net_ggml(
   const int Hv = static_cast<int>(num_heads_v);
   const int D = static_cast<int>(head_size);
   hipStream_t s = static_cast<hipStream_t>(stream);
-  // A prompt whose only snapshot is its last token's state: chunked.
+  // A prompt whose only snapshot is its last token's state: chunked, from
+  // the state a replay leaves, which the replay writes where the snapshot
+  // goes.
   if (workspace && snapshots == 1 && ggmlChunked(seq_len, head_size) &&
-      reinterpret_cast<uintptr_t>(q) % 16 == 0 &&
+      !ggml.keep && reinterpret_cast<uintptr_t>(q) % 16 == 0 &&
       reinterpret_cast<uintptr_t>(k) % 16 == 0) {
     (void)hipGetLastError();
+    if (replay) {
+      if (const hipError_t err = launchReplay(s, initial_state, *replay,
+                                              ggml.states, B, Hk, Hv, D);
+          err != hipSuccess) {
+        fprintf(stderr,
+                "[custom_kernels] hip_gated_delta_net_ggml: replay launch "
+                "failed (%s)\n",
+                hipGetErrorString(err));
+        return static_cast<int>(err);
+      }
+      initial_state = ggml.states;
+      ggml.pendingCounts = nullptr;
+    }
     auto *prep = static_cast<float *>(workspace);
       const int chunks = (L + kChunk - 1) / kChunk;
       hipLaunchKernelGGL(gatedDeltaNetChunkPrepKernel<GgmlForm>,

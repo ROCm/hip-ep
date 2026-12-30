@@ -58,7 +58,8 @@ int wrap_gated_delta_net_ggml(RuntimeState *state, const float *query,
   return finish(hip_gated_delta_net_ggml(
       stream, query, key, value, gate, beta, initial_state, output, nullptr, 0,
       batch, seq_len, num_heads_qk, num_heads_v, head_size, snapshots,
-      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size)));
+      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size),
+      /*replay=*/nullptr));
 }
 
 int wrap_gated_delta_net_ggml_cache(
@@ -99,7 +100,8 @@ int wrap_gated_delta_net_ggml_cache(
       stream, query, key, value, gate, beta, initial_state, output,
       cache_out + first_element, slot_stride, batch, seq_len, num_heads_qk,
       num_heads_v, head_size, snapshots,
-      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size)));
+      chunkWorkspace(state, batch, seq_len, num_heads_v, head_size),
+      /*replay=*/nullptr));
 }
 
 int wrap_gated_delta_net_ggml_packed(RuntimeState *state, const float *qkv,
