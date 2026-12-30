@@ -68,9 +68,10 @@ jobs:
   # member whose organization membership is private as CONTRIBUTOR.
   # A failed lookup fails this job, and the GPU callers below then do not run,
   # so the required gpu_test / test stays unreported instead of passing.
-  # A pull request runs its own copy of this file, so this saves GPU time and
-  # prevents accidents, but is no security boundary: the approval that GitHub
-  # requires for workflow runs of external contributors is.
+  # This saves GPU time but is not a security boundary: PRs use their own workflows.
+  # Requiring maintainer approval for every outside collaborator's fork workflow
+  # depends on enabling "Require approval for all outside collaborators" in
+  # Settings > Actions > General.
   board_access:
     needs: build_required
     runs-on: ubuntu-latest
