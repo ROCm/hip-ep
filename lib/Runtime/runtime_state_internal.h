@@ -514,9 +514,10 @@ int64_t hipdnn_ep_state_igpu_shared_headroom(RuntimeState *state);
 int64_t hipdnn_ep_state_igpu_carve_out_room(RuntimeState *state);
 
 // hipMalloc that notes when an integrated GPU places the allocation in the
-// shared segment. For a state with a slot cache, one that overfills the segment
-// is freed again and reported as hipErrorOutOfMemory. Plain hipMalloc before
-// the first hipdnn_ep_state_igpu_shared_headroom and on other devices.
+// shared segment. For a state with a slot cache, one that is seen to overfill
+// the segment is reported as hipErrorLaunchFailure and must not be retried:
+// later HIP calls fail with that error, whatever is freed. Plain hipMalloc
+// before the first hipdnn_ep_state_igpu_shared_headroom and on other devices.
 hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
                                        size_t bytes);
 

@@ -479,13 +479,13 @@ hipError_t hipdnn_ep_state_igpu_malloc(RuntimeState *state, void **ptr,
     return hipSuccess;
   }
   fprintf(stderr,
-          "[RESIDENCY] %zu bytes went to the shared GPU memory, which had %lld "
-          "left (state=%p)\n",
+          "[RESIDENCY] %zu bytes overfilled the shared GPU memory, which had "
+          "%lld left (state=%p). HIP cannot recover from this; restart the "
+          "process.\n",
           bytes, (long long)std::max<int64_t>(shared - before.shared, 0),
           static_cast<void *>(state));
-  HIP_CLEANUP(hipFree(*ptr));
   *ptr = nullptr;
-  return hipErrorOutOfMemory;
+  return hipErrorLaunchFailure;
 #else
   (void)state;
   return hipMalloc(ptr, bytes);

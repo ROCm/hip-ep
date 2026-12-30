@@ -453,11 +453,18 @@ void destroyCache(RuntimeState *state) {
   state->qmoe_expert_cache_reclaim = nullptr;
 }
 
-bool allocPool(Cache *c, Pool &pool, int64_t slots) {
+// `error`, when given, receives the reason for a failure.
+bool allocPool(Cache *c, Pool &pool, int64_t slots,
+               hipError_t *error = nullptr) {
   const size_t bytes = bytesForSlots(slots, c->seg_bytes);
   void *base = nullptr;
-  if (static_cast<int64_t>(bytes) > budgetHeadroom() ||
-      chargedMalloc(c->state, &base, bytes) != hipSuccess) {
+  const hipError_t err = static_cast<int64_t>(bytes) > budgetHeadroom()
+                             ? hipErrorOutOfMemory
+                             : chargedMalloc(c->state, &base, bytes);
+  if (err != hipSuccess) {
+    if (error) {
+      *error = err;
+    }
     return false;
   }
   pool.slots = slots;
@@ -579,12 +586,16 @@ bool rebuildPool(Cache *c, int p) {
   }
   for (; fits(slots) || target < 0;
        slots = std::max(c->num_experts, slots / 2)) {
-    if (allocPool(c, pool, slots)) {
+    hipError_t error = hipSuccess;
+    if (allocPool(c, pool, slots, &error)) {
       pool.rebuild_slots = 0;
       setHookSlots(c, p);
       fprintf(stderr, "[QMoE offload] pool %d rebuilt with %lld slots\n", p,
               (long long)slots);
       return true;
+    }
+    if (error == hipErrorLaunchFailure) {
+      return false;
     }
     if (slots == c->num_experts) {
       break;
