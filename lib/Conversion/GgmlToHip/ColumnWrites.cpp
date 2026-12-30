@@ -63,8 +63,9 @@ bool writesColumns(Operation *producer, int64_t width) {
     auto type = cast<RankedTensorType>(head.getOutput().getType());
     return head.hasPureTensorSemantics() && head.getCos() &&
            head.getHeadWidth() == 0 && head.getOutputOffset() == 0 &&
-           head.getRopeHeads() > 0 &&
-           type.getDimSize(1) == head.getRopeHeads() * width;
+           static_cast<int64_t>(head.getRopeHeads()) > 0 &&
+           type.getDimSize(1) ==
+               static_cast<int64_t>(head.getRopeHeads()) * width;
   }
   return false;
 }
@@ -75,7 +76,8 @@ RankedTensorType widened(Operation *producer, int64_t rowWidth) {
   if (auto head = dyn_cast<HeadNormRopeOp>(producer)) {
     auto type = cast<RankedTensorType>(head.getOutput().getType());
     return RankedTensorType::get(
-        {type.getDimSize(0), head.getRopeHeads() * rowWidth},
+        {type.getDimSize(0),
+         static_cast<int64_t>(head.getRopeHeads()) * rowWidth},
         type.getElementType());
   }
   auto type = cast<RankedTensorType>(producer->getResult(0).getType());

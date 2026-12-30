@@ -1529,13 +1529,16 @@ LogicalResult HeadNormRopeOp::verify() {
   // The heads' width: the output's, or with head_width, the rotation's heads
   // of head_width values each.
   const int64_t outputWidth = outputType.getDimSize(1);
-  const bool explicitHeads = getHeadWidth() != 0;
-  if (explicitHeads && (!getCos() || getHeadWidth() < 0 || getRopeHeads() <= 0))
+  // The attributes' getters are unsigned: read them as the signed values
+  // they hold, so that a negative one is rejected.
+  const auto headWidthAttr = static_cast<int64_t>(getHeadWidth());
+  const auto ropeHeads = static_cast<int64_t>(getRopeHeads());
+  const bool explicitHeads = headWidthAttr != 0;
+  if (explicitHeads && (!getCos() || headWidthAttr < 0 || ropeHeads <= 0))
     return emitOpError("requires a rotation's heads for head_width");
   if (!explicitHeads && getOutputOffset() != 0)
     return emitOpError("requires head_width for output_offset");
-  const int64_t width =
-      explicitHeads ? getRopeHeads() * getHeadWidth() : outputWidth;
+  const int64_t width = explicitHeads ? ropeHeads * headWidthAttr : outputWidth;
   int64_t headWidth = 0;
   if (failed(verifyHeadTransform(*this, width, getCos(), getSin(), getNorm(),
                                  getRopeHeads(), getRotaryDim(), &headWidth)))

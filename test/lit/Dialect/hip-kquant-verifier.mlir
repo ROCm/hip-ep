@@ -879,6 +879,21 @@ func.func @head_output_offset_without_width(%ctx: !hip.context,
 
 // -----
 
+func.func @head_width_negative(%ctx: !hip.context, %rows: tensor<3x32xf32>,
+                               %cos: tensor<1x3x8xf32>,
+                               %sin: tensor<1x3x8xf32>,
+                               %out: tensor<3x32xf32>) -> tensor<3x32xf32> {
+  // expected-error @+1 {{requires a rotation's heads for head_width}}
+  %b = hip.head_norm_rope(%ctx) ins(%rows : tensor<3x32xf32>)
+      cos(%cos : tensor<1x3x8xf32>) sin(%sin : tensor<1x3x8xf32>)
+      outs(%out : tensor<3x32xf32>)
+      {head_width = -16 : i64, rope_heads = 2 : i64, rotary_dim = 16 : i64}
+      : tensor<3x32xf32>
+  return %b : tensor<3x32xf32>
+}
+
+// -----
+
 func.func @head_columns_past_share(%ctx: !hip.context, %rows: tensor<3x32xf32>,
                                    %cos: tensor<1x3x8xf32>,
                                    %sin: tensor<1x3x8xf32>,
