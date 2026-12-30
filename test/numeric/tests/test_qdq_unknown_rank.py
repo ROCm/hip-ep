@@ -125,6 +125,6 @@ class TestQdqUnknownRank:
 
         assert actual.shape == (batch * 4, 6)
         # The float output is one dequantize step, so a rounding tie on either
-        # quantize may move it by one code.
-        step = _SIG_SCALE if with_sigmoid else _OUT_SCALE
-        np.testing.assert_allclose(actual, expected, rtol=0, atol=step * 1.01)
+        # quantize may move the code it reads by one, which is _OUT_SCALE in
+        # the output in both variants.
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=_OUT_SCALE * 1.01)
