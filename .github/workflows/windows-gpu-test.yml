@@ -163,6 +163,8 @@ jobs:
           if exist oga-results rd /s /q oga-results
           if exist oga-smoke-venv rd /s /q oga-smoke-venv
           if exist oga-smoke-results rd /s /q oga-smoke-results
+          if exist output-shape-venv rd /s /q output-shape-venv
+          if exist output-shape-results rd /s /q output-shape-results
           if exist wheelpkg rd /s /q wheelpkg
 
       # The composite action checks the package and downloads it again if it
@@ -172,7 +174,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           path: hip-ep-ci
-          sparse-checkout: .github/actions
+          sparse-checkout: |
+            .github/actions
+            test/numeric
+            test/python/conftest.py
+            test/python/test_compare_outputs.py
+            test/python/check_output_sizes_log.py
 
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
@@ -218,6 +225,11 @@ jobs:
               "%%M" > "..\results\%%~nxM.txt" 2>&1
             type "..\results\%%~nxM.txt"
             if errorlevel 1 set FAILED=1
+            findstr /c:"VerifyOutputSizes" "..\results\%%~nxM.txt" >nul
+            if not errorlevel 1 (
+              echo [ERROR] Unexpected VerifyOutputSizes warning in %%~nxM
+              set FAILED=1
+            )
           )
           exit /b %FAILED%
 
@@ -271,6 +283,11 @@ jobs:
             "%SMOKE_MODEL%" > "%ROOT%\gpu-test-package\results-native\smoke.txt" 2>&1
           set RC=%ERRORLEVEL%
           type "%ROOT%\gpu-test-package\results-native\smoke.txt"
+          findstr /c:"VerifyOutputSizes" "%ROOT%\gpu-test-package\results-native\smoke.txt" >nul
+          if not errorlevel 1 (
+            echo [ERROR] Unexpected VerifyOutputSizes warning in native smoke test
+            if "%RC%"=="0" set RC=1
+          )
           rem Real gate: hipdnn-ep-tls.lib is now staged into gpu-test-package/lib
           rem so the NATIVE compile -> lld-link -> load -> execute path must pass.
           exit /b %RC%
@@ -311,6 +328,11 @@ jobs:
             "%SMOKE_MODEL%" > "%ROOT%\gpu-test-package\results-amdgpu\smoke.txt" 2>&1
           set RC=%ERRORLEVEL%
           type "%ROOT%\gpu-test-package\results-amdgpu\smoke.txt"
+          findstr /c:"VerifyOutputSizes" "%ROOT%\gpu-test-package\results-amdgpu\smoke.txt" >nul
+          if not errorlevel 1 (
+            echo [ERROR] Unexpected VerifyOutputSizes warning in AMD GPU umbrella bitcode smoke test
+            if "%RC%"=="0" set RC=1
+          )
           exit /b %RC%
 
       # ----------------------------------------------------------------------
@@ -356,6 +378,11 @@ jobs:
             "%SMOKE_MODEL%" > "%ROOT%\gpu-test-package\results-amdgpu-native\smoke.txt" 2>&1
           set RC=%ERRORLEVEL%
           type "%ROOT%\gpu-test-package\results-amdgpu-native\smoke.txt"
+          findstr /c:"VerifyOutputSizes" "%ROOT%\gpu-test-package\results-amdgpu-native\smoke.txt" >nul
+          if not errorlevel 1 (
+            echo [ERROR] Unexpected VerifyOutputSizes warning in AMD GPU umbrella native smoke test
+            if "%RC%"=="0" set RC=1
+          )
           exit /b %RC%
 
       # ----------------------------------------------------------------------
@@ -412,6 +439,10 @@ jobs:
               Remove-Item "$ctxPath*" -ErrorAction SilentlyContinue
               continue
             }
+            if (Select-String -Path $exportFile -SimpleMatch "VerifyOutputSizes" -Quiet) {
+              Write-Host "[ERROR] Unexpected VerifyOutputSizes warning in EPContext export: $($m.Name)"
+              $failed = 1
+            }
             if (-not (Test-Path $ctxPath)) {
               Add-Content $exportFile "[ERROR] _ctx.onnx not produced"
               $failed = 1
@@ -427,6 +458,10 @@ jobs:
               -t 30 -c 1 -s -I `
               $ctxPath 2>&1 | Tee-Object -FilePath $importFile
             if ($LASTEXITCODE -ne 0) { $failed = 1 }
+            if (Select-String -Path $importFile -SimpleMatch "VerifyOutputSizes" -Quiet) {
+              Write-Host "[ERROR] Unexpected VerifyOutputSizes warning in EPContext import: $($m.Name)"
+              $failed = 1
+            }
 
             Remove-Item "$ctxPath*" -ErrorAction SilentlyContinue
           }
@@ -529,6 +564,55 @@ jobs:
         uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.14"
+
+      - name: Run output shape regression tests (GPU)
+        if: ${{ !inputs.docs_only && !cancelled() }}
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $pkgBin = Join-Path $PWD "gpu-test-package\bin"
+          $epDll = Join-Path $pkgBin "amdgpu-ep.dll"
+          if (-not (Test-Path $epDll)) {
+            Write-Host "[ERROR] amdgpu-ep.dll not found at $epDll"
+            exit 1
+          }
+          $env:PATH = "$pkgBin;$env:PATH"
+          $env:HIPDNN_EP_STRICT = "1"
+
+          $venv = "$PWD\output-shape-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+
+          & $py -m pip install --quiet pytest numpy onnx
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] test deps install failed"; exit 1 }
+          $ortWheel = Get-ChildItem "$PWD\wheelpkg\wheels\onnxruntime_directml-*.whl" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($ortWheel) {
+            & $py -m pip install --quiet $ortWheel.FullName
+          } else {
+            & $py -m pip install --quiet onnxruntime
+          }
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] onnxruntime install failed"; exit 1 }
+
+          New-Item -ItemType Directory -Force -Path output-shape-results | Out-Null
+
+          Write-Host "=== Comparator & VerifyOutputSizes log-gate unit tests ==="
+          & $py -m pytest hip-ep-ci\test\python\test_compare_outputs.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Output reshape numeric regression test (HIP EP) ==="
+          & $py hip-ep-ci\test\python\check_output_sizes_log.py `
+            --log output-shape-results\test_output_reshape.log `
+            -- $py -m pytest hip-ep-ci\test\numeric\tests\test_output_reshape.py `
+            --backend ort_ep `
+            --ep-name AMDGPUExecutionProvider `
+            --ep-dll $epDll `
+            --ep-option profile=hip `
+            --no-cache -v
+          exit $LASTEXITCODE
 
       - name: Run OGA wheel smoke (Python)
         if: ${{ !inputs.docs_only && !cancelled() }}
