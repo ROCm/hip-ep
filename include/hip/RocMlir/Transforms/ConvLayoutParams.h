@@ -57,8 +57,8 @@ struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
   std::string key;
-  /// Which fit the values come from. Part of the artifact target, so it
-  /// changes with every change of a value below.
+  /// Which fit the values come from. Part of the artifact target while
+  /// Winograd is on, so it changes with every change of a value below.
   std::string fit;
   /// Winograd is on when HIPDNN_EP_WINOGRAD is unset.
   bool winogradDefaultOn = false;
@@ -67,6 +67,12 @@ struct ConvLayoutParams {
   bool layoutDefaultOn = false;
   /// The Winograd forms (WinogradForm bits) the layout uses on this arch.
   unsigned winogradForms = 0;
+
+  /// The filter taps (output elements times filter size) and the shorter side
+  /// of the input from which a depthwise conv leaves a channels-last to
+  /// channels-first transpose of its input outside its kernel. 0 taps: never.
+  int64_t depthwiseTransposeMinTaps = 0;
+  int64_t depthwiseTransposeMinSide = 0;
 
   /// The gate against a channels-first rocMLIR conv; the only gate list read
   /// when the channels-last layout is off.

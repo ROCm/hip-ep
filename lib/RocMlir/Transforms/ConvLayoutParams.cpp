@@ -217,7 +217,7 @@ std::vector<ConvLayoutParams> buildTable() {
   std::vector<ConvLayoutParams> table;
   ConvLayoutParams gfx1151;
   gfx1151.key = "gfx1151";
-  gfx1151.fit = "20261219b";
+  gfx1151.fit = "20261230";
   gfx1151.winogradDefaultOn = true;
   gfx1151.layoutDefaultOn = true;
   // The numeric suites pass with every form on gfx1151. The odd class
@@ -226,6 +226,12 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.winogradForms = kWinogradFormStore | kWinogradFormLoad |
                           kWinogradFormViewD2s | kWinogradFormViewUp2 |
                           kWinogradFormOddClass;
+  // 3x3 to 11x11 filters, strides 1 and 2, 7x7 to 112x112 maps: from these
+  // limits on the transpose outside was 1.07x to 3.9x faster in every shape,
+  // below them up to 1.18x slower (f16). In f32, 34 shapes above the limits:
+  // 1.8x faster on average, the slowest 0.96x.
+  gfx1151.depthwiseTransposeMinTaps = int64_t(3) << 20;
+  gfx1151.depthwiseTransposeMinSide = 8;
   gfx1151.gateCF = gateChannelsFirst();
   gfx1151.gateCFFit = gateChannelsFirstGfx1151();
   gfx1151.gateCL = gateChannelsLastGfx1151();

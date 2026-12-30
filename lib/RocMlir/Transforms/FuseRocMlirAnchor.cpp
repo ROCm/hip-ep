@@ -12,6 +12,7 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
+#include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 #include "hip/RocMlir/Transforms/Passes.h"
 #include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
 
@@ -260,6 +261,35 @@ Value buildNearestRepeatView(RewriterBase &rewriter, Location loc,
                        ->getResult(0);
   return tensor::CollapseShapeOp::create(rewriter, loc, outType, expanded,
                                          reassoc);
+}
+
+// Whether `view` is a channels-last to channels-first transpose of the input of
+// the depthwise conv `anchor` that runs faster outside that conv's kernel.
+// Folded in, it makes the conv read each channel with a stride, again for every
+// filter tap. Outside, it costs one more launch, so the conv needs enough taps
+// to earn that back (ConvLayoutParams.h).
+bool isSeparateDepthwiseTranspose(Operation *anchor, Operation *view,
+                                  const ConvLayoutParams &params) {
+  auto conv = dyn_cast<ConvOp>(anchor);
+  auto transpose = dyn_cast<TransposeOp>(view);
+  if (!conv || !transpose || params.depthwiseTransposeMinTaps == 0 ||
+      transpose->getResult(0) != conv.getInput())
+    return false;
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  auto weights = cast<RankedTensorType>(conv.getWeights().getType());
+  auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+  auto group = static_cast<int64_t>(conv.getGroup());
+  if (input.getRank() != 4 || group <= 1 || input.getDimSize(1) != group ||
+      output.getDimSize(1) != group ||
+      !(input.getElementType().isF16() || input.getElementType().isF32()) ||
+      cast<IntegerAttr>(transpose.getPerm()[1]).getInt() != 3)
+    return false;
+  int64_t height = weights.getDimSize(2), width = weights.getDimSize(3);
+  return std::min(height, width) >= 3 &&
+         output.getNumElements() * height * width >=
+             params.depthwiseTransposeMinTaps &&
+         std::min(input.getDimSize(2), input.getDimSize(3)) >=
+             params.depthwiseTransposeMinSide;
 }
 
 // One kernel: an anchor and the modules it takes.
@@ -835,8 +865,9 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights, bool attention)
-      : block(block), int4Weights(int4Weights), attention(attention) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention, StringRef arch)
+      : block(block), int4Weights(int4Weights), attention(attention),
+        params(findConvLayoutParams(arch)) {}
 
   SmallVector<KernelPlan> plan() {
     SmallVector<KernelPlan> plans;
@@ -844,10 +875,14 @@ public:
       if (std::optional<Decomposition> kind =
               getAnchorKind(&op, int4Weights, attention))
         plans.push_back({&op, *kind, {}, {}});
+    SmallVector<Operation *> separateTransposes;
     for (KernelPlan &plan : plans)
-      claimInputViews(plan);
+      claimInputViews(plan, separateTransposes);
     for (KernelPlan &plan : plans)
       planEpilogue(plan);
+    // The kernel that produces the input of such a transpose may have taken it:
+    // one strided write costs less than one more launch. No other kernel may.
+    taken.insert(separateTransposes.begin(), separateTransposes.end());
     for (KernelPlan &plan : plans)
       planPrologue(plan);
     return plans;
@@ -1007,7 +1042,10 @@ private:
   // once it is decomposed. A dequantize that only this convolution reads is
   // then dead, so it counts as one of the anchor's readers; one that another
   // op reads keeps running, and so keeps reading the view.
-  void claimInputViews(const KernelPlan &plan) {
+  //
+  // `separateTransposes` gets the transposes that a depthwise conv leaves out.
+  void claimInputViews(const KernelPlan &plan,
+                       SmallVectorImpl<Operation *> &separateTransposes) {
     DenseSet<Operation *> readers = {plan.anchor};
     if (plan.kind == Decomposition::DequantizedConv) {
       auto conv = cast<ConvOp>(plan.anchor);
@@ -1042,6 +1080,10 @@ private:
                    (isStaticTensor(input) && isKernelIOValue(input));
           }))
         continue;
+      if (isSeparateDepthwiseTranspose(plan.anchor, view, params)) {
+        separateTransposes.push_back(view);
+        continue;
+      }
       inputViews.insert(view);
       readers.insert(view);
       llvm::append_range(worklist, *inputs);
@@ -1169,6 +1211,7 @@ private:
   Block &block;
   bool int4Weights;
   bool attention;
+  const ConvLayoutParams &params;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1374,7 +1417,7 @@ public:
         rewriter.setInsertionPoint(region);
         inlineRocMlirAttention(region, rewriter);
       }
-    AnchorPlanner planner(block, int4Weights, attention);
+    AnchorPlanner planner(block, int4Weights, attention, arch);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();
