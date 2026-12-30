@@ -141,6 +141,7 @@ struct RuntimeState {
 
   void *qmoe_host_scratch; // pinned host mirror for D2H of expert idx/weights
   size_t qmoe_host_scratch_size;
+  void *qmoe_mid_counters; // zero-initialized counters for dp4a QMoE decode
 
   // com.amd QMoE / LatentMoE keeps its own scratch, independent of the
   // shared workspace used by com.microsoft QMoE.

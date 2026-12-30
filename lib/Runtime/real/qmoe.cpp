@@ -469,8 +469,10 @@ static int hipdnn_ep_qmoe_run(
                       dp4a_ok ? " dp4a" : "", (long long)num_tokens,
                       (long long)k);
     // dp4a serves the whole burst in one set of launches (T*k slots in
-    // flight instead of k), which keeps more of the GPU busy per launch.
-    if (dp4a_ok && hipdnn_ep_qmoe_burst_enabled()) {
+    // flight instead of k), which keeps more of the GPU busy per launch. One
+    // token has no expert to share, and the per-token call below also spares it
+    // the launch that quantizes the slot activations.
+    if (dp4a_ok && num_tokens > 1 && hipdnn_ep_qmoe_burst_enabled()) {
       OP_ROCTX_MARK("hip_ep.op.qmoe.decode.dp4a_burst");
       HIP_CHECK(hip_qmoe_decode_fused_dp4a_experts(
           stream, input, d_expert_indices, d_expert_weights, fc1_weights,
@@ -484,6 +486,10 @@ static int hipdnn_ep_qmoe_run(
     }
     OP_ROCTX_MARK(dp4a_ok ? "hip_ep.op.qmoe.decode.dp4a"
                           : "hip_ep.op.qmoe.decode.fp");
+    // Null when there is no spare memory; FC2's input is then quantized in a
+    // launch of its own.
+    void *d_mid_counters =
+        dp4a_ok ? hipdnn_ep_state_get_qmoe_mid_counters(state) : nullptr;
     for (int64_t t = 0; t < num_tokens; t++) {
       const void *in_t =
           static_cast<const char *>(input) + t * hidden_size * elem_size;
@@ -497,8 +503,9 @@ static int hipdnn_ep_qmoe_run(
             stream, in_t, idx_t, wts_t, fc1_weights, fc1_scales,
             fc1_zero_points, fc1_bias, fc2_weights, fc2_scales, fc2_zero_points,
             fc2_bias, d_fc2_buf, d_act_buf, out_t, d_a_qb_in, d_a_scale_in,
-            d_a_qb_mid, d_a_scale_mid, hidden_size, inter_size, k, block_size,
-            activation_alpha, activation_beta, swiglu_limit, elem_size, 1));
+            d_a_qb_mid, d_a_scale_mid, d_mid_counters, hidden_size, inter_size,
+            k, block_size, activation_alpha, activation_beta, swiglu_limit,
+            elem_size, 1));
       } else {
         HIP_CHECK(hip_qmoe_decode_fused(
             stream, in_t, idx_t, wts_t, fc1_weights, fc1_scales,
