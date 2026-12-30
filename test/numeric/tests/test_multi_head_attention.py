@@ -26,7 +26,9 @@ implements:
     attention_bias
     past_key / past_value / past_sequence_length / cache_indirection
     present_key / present_value / qk outputs
-    packed QKV layouts (rank-5 query, rank-5 key)
+
+  packed QKV and packed KV (rank-5 query, rank-5 key) are covered by
+  test_mha_rocmlir.py, which also runs on this path.
 
 Shapes are kept small for fast iteration plus one Llama-style shape sanity
 case (batch=1, S=128, num_heads=32, head_dim=128 -> hidden=4096) to match
