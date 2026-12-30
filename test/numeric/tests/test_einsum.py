@@ -215,6 +215,65 @@ class TestEinsumDynamic:
         compare_outputs(actual, expected, atol=tol, rtol=tol)
 
 
+# Equation, declared operand shapes, declared result shape, run-time shapes
+# the lowering is built for, and run-time shapes where one axis of a letter
+# is 1 and the other is not. ONNX broadcasts the second set; the lowering
+# does not, and has to reject it.
+MISMATCH_CASES = [
+    # The first operand states the batch, the second leaves it open.
+    pytest.param(
+        "...ij,...jk->...ik",
+        [[3, 2, 4], ["b", 4, 2]],
+        [3, 2, 2],
+        [[3, 2, 4], [3, 4, 2]],
+        [[3, 2, 4], [1, 4, 2]],
+        id="static_on_other_operand",
+    ),
+    # `j` is open on both operands, and the first one sizes the result.
+    pytest.param(
+        "ij,jk->ik",
+        [["i", "j"], ["m", "k"]],
+        ["i", "k"],
+        [[2, 5], [5, 4]],
+        [[2, 5], [1, 4]],
+        id="second_operand_shorter",
+    ),
+    pytest.param(
+        "ij,jk->ik",
+        [["i", "j"], ["m", "k"]],
+        ["i", "k"],
+        [[2, 5], [5, 4]],
+        [[2, 1], [5, 4]],
+        id="first_operand_shorter",
+    ),
+]
+
+
+class TestEinsumExtentMismatch:
+    """A run-time extent that differs from the one its letter has on another
+    operand fails the run. Reading the shorter operand with the longer extent
+    would go past its end, and sizing the result from the shorter one would
+    drop elements."""
+
+    @pytest.mark.parametrize("equation,shapes,y_shape,good,bad", MISMATCH_CASES)
+    def test_unequal_extents_fail(
+        self, model_runner, request, equation, shapes, y_shape, good, bad
+    ):
+        model = _make_general_model(equation, shapes, y_shape, np.float32)
+        rng = np.random.default_rng(23)
+        case = request.node.callspec.id
+        # Equal extents prove that the graph compiles and runs on the backend.
+        xs = [rng.uniform(-1, 1, s).astype(np.float32) for s in good]
+        actual, expected = model_runner.run_sample(
+            model, xs, name=f"einsum_equal_extents_{case}"
+        )
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+        xs = [rng.uniform(-1, 1, s).astype(np.float32) for s in bad]
+        with pytest.raises(Exception, match="inference_compute"):
+            model_runner.run_sample(model, xs, name=f"einsum_unequal_extents_{case}")
+
+
 _HEIGHT = 3
 _WIDTH = 4
 _CHANNELS = 8

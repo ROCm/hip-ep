@@ -19,6 +19,10 @@
 //    only known at run time stays onnx.Einsum
 // 8. Three operands and a dot product
 // 9. Static extents that disagree stay onnx.Einsum
+// 10. A dynamic axis is compared with its letter's extent before it is
+//     used (hip.check_extent): the static extent it is cast to, or the
+//     extent read from the first operand that has the letter. The axis a
+//     letter's extent is read from has no check
 // ============================================================================
 
 // RUN: hip-mlir-opt --hip-add-context-arg --convert-onnx-to-hip %s | FileCheck %s
@@ -37,6 +41,8 @@ module {
   // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?x14x14x64xf16>, %[[B:.*]]: tensor<14x27x64xf16>
   // CHECK-NOT: onnx.Einsum
   // CHECK: %[[BATCH:.*]] = tensor.dim %[[A]], %{{.*}} : tensor<?x14x14x64xf16>
+  // Only A has a dynamic axis, and the batch is read from it.
+  // CHECK-NOT: hip.check_extent
   // CHECK: %[[T:.*]] = hip.transpose(%[[CTX]]) ins(%[[A]] : tensor<?x14x14x64xf16>)
   // CHECK-SAME: perm = [1, 0, 2, 3]
   // CHECK: %[[MK:.*]] = tensor.collapse_shape %[[T]] {{\[}}[0], [1, 2], [3]] : tensor<14x?x14x64xf16> into tensor<14x?x64xf16>
@@ -68,12 +74,17 @@ module {
     return %Y : tensor<?x?x?x?xf16>
   }
 
-  // `c` is static on B, so A is cast to it; b, h, w and k are read.
+  // `c` is static on B, so A is cast to it once its extent is checked. `h` is
+  // read from A, and B's is compared with it; b, w and k are read.
   // CHECK-LABEL: func.func @extent_from_other_operand
   // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?x?x?x?xf16>, %[[B:.*]]: tensor<?x?x64xf16>
   // CHECK-NOT: onnx.Einsum
-  // CHECK-DAG: %[[AC:.*]] = tensor.cast %[[A]] : tensor<?x?x?x?xf16> to tensor<?x?x?x64xf16>
-  // CHECK-DAG: %[[H:.*]] = tensor.dim %[[A]], %c1 :
+  // CHECK: %[[C:.*]] = tensor.dim %[[A]], %c3 :
+  // CHECK: hip.check_extent(%[[C]], %c64)
+  // CHECK: %[[AC:.*]] = tensor.cast %[[A]] : tensor<?x?x?x?xf16> to tensor<?x?x?x64xf16>
+  // CHECK: %[[BH:.*]] = tensor.dim %[[B]], %c0 :
+  // CHECK: %[[H:.*]] = tensor.dim %[[A]], %c1 :
+  // CHECK: hip.check_extent(%[[BH]], %[[H]])
   // CHECK-DAG: %[[BATCH:.*]] = tensor.dim %[[A]], %c0 :
   // CHECK-DAG: %[[W:.*]] = tensor.dim %[[A]], %c2 :
   // CHECK: hip.transpose(%[[CTX]]) ins(%[[AC]] : tensor<?x?x?x64xf16>)
@@ -92,10 +103,19 @@ module {
     return %Y : tensor<4x6xf32>
   }
 
+  // i and k come from the result type and j from A; each is checked.
   // CHECK-LABEL: func.func @extent_from_result
+  // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?x?xf32>, %[[B:.*]]: tensor<?x?xf32>
   // CHECK-NOT: onnx.Einsum
-  // CHECK-DAG: %[[AC:.*]] = tensor.cast %{{.*}} : tensor<?x?xf32> to tensor<4x?xf32>
-  // CHECK-DAG: %[[BC:.*]] = tensor.cast %{{.*}} : tensor<?x?xf32> to tensor<?x6xf32>
+  // CHECK: %[[AI:.*]] = tensor.dim %[[A]], %c0 :
+  // CHECK: hip.check_extent(%[[AI]], %c4)
+  // CHECK: %[[AC:.*]] = tensor.cast %[[A]] : tensor<?x?xf32> to tensor<4x?xf32>
+  // CHECK: %[[BJ:.*]] = tensor.dim %[[B]], %c0 :
+  // CHECK: %[[AJ:.*]] = tensor.dim %[[A]], %c1 :
+  // CHECK: hip.check_extent(%[[BJ]], %[[AJ]])
+  // CHECK: %[[BK:.*]] = tensor.dim %[[B]], %c1 :
+  // CHECK: hip.check_extent(%[[BK]], %c6)
+  // CHECK: %[[BC:.*]] = tensor.cast %[[B]] : tensor<?x?xf32> to tensor<?x6xf32>
   // CHECK: %[[INIT:.*]] = tensor.empty() : tensor<4x6xf32>
   // CHECK: hip.matmul(%{{.*}}) ins(%[[AC]], %[[BC]] : tensor<4x?xf32>, tensor<?x6xf32>) outs(%[[INIT]] : tensor<4x6xf32>)
 
@@ -162,6 +182,7 @@ module {
   // CHECK-LABEL: func.func @unit_axis_broadcast
   // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<1x4x5xf32>, %[[B:.*]]: tensor<?x5x6xf32>
   // CHECK-NOT: onnx.Einsum
+  // CHECK-NOT: hip.check_extent
   // CHECK: %[[A2:.*]] = tensor.collapse_shape %[[A]] {{\[}}[0, 1], [2]] : tensor<1x4x5xf32> into tensor<4x5xf32>
   // CHECK: %[[BATCH:.*]] = tensor.dim %[[B]], %c0 :
   // CHECK: hip.transpose(%[[CTX]]) ins(%[[B]] : tensor<?x5x6xf32>)
@@ -193,8 +214,10 @@ module {
   // No operand declares `b` as 1, so the result's 1 is its extent.
   // CHECK-LABEL: func.func @unit_result_extent
   // CHECK-NOT: onnx.Einsum
-  // CHECK-DAG: tensor.cast %{{.*}} : tensor<?x4x5xf32> to tensor<1x4x5xf32>
-  // CHECK-DAG: tensor.cast %{{.*}} : tensor<?x5x6xf32> to tensor<1x5x6xf32>
+  // CHECK: hip.check_extent(%{{.*}}, %c1)
+  // CHECK: tensor.cast %{{.*}} : tensor<?x4x5xf32> to tensor<1x4x5xf32>
+  // CHECK: hip.check_extent(%{{.*}}, %c1)
+  // CHECK: tensor.cast %{{.*}} : tensor<?x5x6xf32> to tensor<1x5x6xf32>
   // CHECK: hip.matmul
 
   func.func @diagonal_next_to_dynamic_axis(%A: tensor<?x3x3xf32>) -> tensor<?x3xf32> {
@@ -226,8 +249,11 @@ module {
   // CHECK-LABEL: func.func @three_operands
   // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?x4xf32>, %[[B:.*]]: tensor<4x?xf32>, %[[C:.*]]: tensor<?x6xf32>
   // CHECK-NOT: onnx.Einsum
-  // CHECK-DAG: %[[I:.*]] = tensor.dim %[[A]], %c0 :
-  // CHECK-DAG: %[[K:.*]] = tensor.dim %[[B]], %c1 :
+  // `k` is read from B, and C's is compared with it.
+  // CHECK: %[[CK:.*]] = tensor.dim %[[C]], %c0 :
+  // CHECK: %[[K:.*]] = tensor.dim %[[B]], %c1 :
+  // CHECK: hip.check_extent(%[[CK]], %[[K]])
+  // CHECK: %[[I:.*]] = tensor.dim %[[A]], %c0 :
   // CHECK: %[[INIT0:.*]] = tensor.empty(%[[I]], %[[K]]) : tensor<?x?xf32>
   // CHECK: %[[AB:.*]] = hip.matmul(%[[CTX]]) ins(%[[A]], %[[B]] : tensor<?x4xf32>, tensor<4x?xf32>) outs(%[[INIT0]] : tensor<?x?xf32>)
   // CHECK: %[[INIT1:.*]] = tensor.empty(%[[I]]) : tensor<?x6xf32>
@@ -241,7 +267,9 @@ module {
   // CHECK-LABEL: func.func @dynamic_dot
   // CHECK-SAME: %[[CTX:.*]]: !hip.context, %[[A:.*]]: tensor<?xf32>, %[[B:.*]]: tensor<?xf32>
   // CHECK-NOT: onnx.Einsum
+  // CHECK: %[[BI:.*]] = tensor.dim %[[B]]
   // CHECK: %[[I:.*]] = tensor.dim %[[A]]
+  // CHECK: hip.check_extent(%[[BI]], %[[I]])
   // CHECK: %[[ROW:.*]] = tensor.expand_shape %[[A]] {{\[}}[0, 1]] output_shape [1, %[[I]]] : tensor<?xf32> into tensor<1x?xf32>
   // CHECK: %[[COL:.*]] = tensor.expand_shape %[[B]] {{\[}}[0, 1]] output_shape [%[[I]], 1] : tensor<?xf32> into tensor<?x1xf32>
   // CHECK: %[[MM:.*]] = hip.matmul(%[[CTX]]) ins(%[[ROW]], %[[COL]] : tensor<1x?xf32>, tensor<?x1xf32>)

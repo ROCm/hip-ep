@@ -320,6 +320,10 @@ inline constexpr const char *kHipStateGetStream = "hipdnn_ep_state_get_stream";
 inline constexpr const char *kHipStreamSynchronize =
     "wrap_hipStreamSynchronize";
 
+// Compare two host extents and return a failing status when they differ
+// (used by hip.check_extent).
+inline constexpr const char *kWrapCheckExtent = "wrap_check_extent";
+
 // LLVM memref descriptor struct field indices.
 // Layout: { allocatedPtr, alignedPtr, offset, sizes[rank], strides[rank] }
 inline constexpr int64_t kAllocPtrIdx = 0;
@@ -882,6 +886,9 @@ void populateReadbackDimLoweringPatterns(
 void populateReadbackScalarLoweringPatterns(
     const LLVMTypeConverter &converter, RewritePatternSet &patterns,
     const DenseMap<Operation *, Value> &hostScalars);
+// hip.check_extent: a host-side comparison whose status ends the inference.
+void populateCheckExtentLoweringPatterns(const LLVMTypeConverter &converter,
+                                         RewritePatternSet &patterns);
 void populateSizeLoweringPatterns(const LLVMTypeConverter &converter,
                                   RewritePatternSet &patterns);
 void populateLoopLoweringPatterns(const LLVMTypeConverter &converter,

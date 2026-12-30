@@ -64,6 +64,8 @@ namespace {
 //     %y = "onnx.Einsum"(%a, %b) {equation = "bhwc,hkc->bhwk"}
 //            : (tensor<?x3x4x?xf16>, tensor<3x6x5xf16>) -> tensor<?x3x4x6xf16>
 //   After:
+//     %c = tensor.dim %a, 3
+//     hip.check_extent(%c, 5)
 //     %a5 = tensor.cast %a : tensor<?x3x4x?xf16> to tensor<?x3x4x5xf16>
 //     %b0 = tensor.dim %a, 0
 //     %at = hip.transpose %a5 {perm = [1, 0, 2, 3]}  -> tensor<3x?x4x5xf16>
@@ -76,8 +78,13 @@ namespace {
 //     %y = hip.transpose %e {perm = [1, 0, 2, 3]} -> tensor<?x3x4x6xf16>
 //
 // - A dynamic axis whose letter has a static extent on another operand, or
-//   on the result, is cast to it. Dynamic extents must match at run time: an
-//   axis only broadcasts when its extent is the constant 1.
+//   on the result, is cast to it. A letter that is dynamic on several
+//   operands takes its extent from the first of them.
+// - An axis only broadcasts when its extent is the constant 1, so a dynamic
+//   axis has to have its letter's extent at run time. hip.check_extent
+//   compares the two before the axis is used, and an input where they differ
+//   fails the inference. The comparison is of host values: it adds no GPU
+//   work.
 // - A result type that says 1 for a letter which is 1 on one operand and
 //   dynamic on another is not trusted, and the op is left alone: that 1 can
 //   be copied from the broadcast axis.
@@ -503,6 +510,20 @@ public:
             result};
   }
 
+  // End the inference unless axis `axis` of `operand` has the extent of
+  // `letter` at run time.
+  void checkExtent(mlir::Value operand, int64_t axis, char letter) {
+    mlir::Value actual =
+        mlir::tensor::DimOp::create(rewriter, loc, operand, axis);
+    int64_t known = extent.lookup(letter);
+    mlir::Value expected =
+        mlir::ShapedType::isDynamic(known)
+            ? dimOf(letter)
+            : mlir::arith::ConstantIndexOp::create(rewriter, loc, known)
+                  .getResult();
+    mlir::hip::CheckExtentOp::create(rewriter, loc, actual, expected);
+  }
+
 private:
   // The size of one dynamic letter, read from the operand axis that has it.
   mlir::Value dimOf(char letter) {
@@ -756,22 +777,41 @@ EinsumToMatmul::matchAndRewrite(mlir::Operation *op,
 
   // Nothing below fails. Give each dynamic axis the static extent its letter
   // has, and remember where each remaining dynamic extent can be read.
+  //
+  // The types do not prove that a dynamic axis has its letter's extent: ONNX
+  // lets an axis that is 1 at run time broadcast, which is not built here.
+  // Each such axis is compared with the extent the ops below use, the static
+  // one or the one read from the first operand that has the letter, so a
+  // shorter or longer axis ends the inference instead of being read as if it
+  // had that extent.
   mlir::Location loc = op->getLoc();
-  llvm::SmallVector<Term> terms;
   llvm::DenseMap<char, DynamicAxis> dynamicAxis;
+  for (auto [operand, shape, axes] :
+       llvm::zip(op->getOperands(), shapes, letters->operands))
+    for (auto [axis, letter] : llvm::enumerate(axes))
+      if (mlir::ShapedType::isDynamic(shape[axis]))
+        dynamicAxis.try_emplace(
+            letter, DynamicAxis{operand, static_cast<int64_t>(axis)});
+  EinsumBuilder builder(rewriter, loc, *ctxOrFailure, elem, extent,
+                        dynamicAxis);
+
+  llvm::SmallVector<Term> terms;
   for (auto [operand, type, shape, axes] :
        llvm::zip(op->getOperands(), types, shapes, letters->operands)) {
+    for (auto [index, letter] : llvm::enumerate(axes)) {
+      auto axis = static_cast<int64_t>(index);
+      // The axis the letter's extent is read from needs no comparison.
+      DynamicAxis source = dynamicAxis.lookup(letter);
+      if (type.isDynamicDim(axis) &&
+          !(source.operand == operand && source.axis == axis))
+        builder.checkExtent(operand, axis, letter);
+    }
     mlir::Value value = operand;
     if (type.getShape() != llvm::ArrayRef<int64_t>(shape))
       value = mlir::tensor::CastOp::create(
           rewriter, loc, mlir::RankedTensorType::get(shape, elem), operand);
-    for (auto [axis, letter] : llvm::enumerate(axes))
-      if (mlir::ShapedType::isDynamic(shape[axis]))
-        dynamicAxis.try_emplace(letter, DynamicAxis{operand, (int64_t)axis});
     terms.push_back({value, axes});
   }
-  EinsumBuilder builder(rewriter, loc, *ctxOrFailure, elem, extent,
-                        dynamicAxis);
 
   for (auto [term, sum] : llvm::zip(terms, unused))
     term = builder.sumOut(

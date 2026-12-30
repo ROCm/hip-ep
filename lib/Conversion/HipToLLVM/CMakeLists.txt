@@ -76,6 +76,7 @@ add_library(HipToLLVM STATIC
   NonMaxSuppressionLowering.cpp
   ReadbackDimLowering.cpp
   ReadbackScalarLowering.cpp
+  CheckExtentLowering.cpp
   SizeLowering.cpp
   LoopLowering.cpp
   ScanLowering.cpp

@@ -69,3 +69,24 @@ void ReadbackScalarOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                                    MLIRContext *context) {
   patterns.add<ReadbackOfDimensionCast>(context);
 }
+
+// A check that cannot fail is removed. Shape inference makes one whenever it
+// proves the extent the check reads.
+//
+// Before: %n = arith.constant 3 : index
+//         hip.check_extent(%n, %c3)
+// After:  (nothing)
+//
+// Constants that differ are left for run time: the graph may never reach
+// the check.
+LogicalResult CheckExtentOp::canonicalize(CheckExtentOp op,
+                                          PatternRewriter &rewriter) {
+  APInt actual, expected;
+  if (op.getActual() != op.getExpected() &&
+      !(matchPattern(op.getActual(), m_ConstantInt(&actual)) &&
+        matchPattern(op.getExpected(), m_ConstantInt(&expected)) &&
+        actual == expected))
+    return failure();
+  rewriter.eraseOp(op);
+  return success();
+}

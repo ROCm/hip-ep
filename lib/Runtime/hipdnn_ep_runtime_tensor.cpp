@@ -733,6 +733,16 @@ void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head) {
   }
 }
 
+int wrap_check_extent(int64_t actual, int64_t expected) {
+  if (actual == expected)
+    return HIPDNN_EP_SUCCESS;
+  fprintf(stderr,
+          "wrap_check_extent: a tensor extent is %lld at run time where the "
+          "compiled graph requires %lld\n",
+          static_cast<long long>(actual), static_cast<long long>(expected));
+  return HIPDNN_EP_ERR_INVALID_DIMENSION;
+}
+
 // Release input tensor buffer (no D2H transfer needed)
 void hipdnn_ep_tensor_free_input(RuntimeState *state, TensorBuffer *buffer) {
   (void)state;
