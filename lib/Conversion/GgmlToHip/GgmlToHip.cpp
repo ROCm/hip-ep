@@ -6,6 +6,7 @@
 //===- GgmlToHip.cpp - Direct GGML-to-HIP conversion pass ----------------===//
 
 #include "GgmlToHipUtils.h"
+#include "hip/Conversion/UnsupportedOps.h"
 #include "hip/Dialect/Ggml/IR/GgmlDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -588,7 +589,9 @@ struct ConvertGgmlToHipPass
     populateGgmlRecurrentConversionPatterns(patterns);
     populateGgmlRmsNormConversionPatterns(patterns);
 
-    if (failed(applyFullConversion(module, target, std::move(patterns)))) {
+    FrozenRewritePatternSet frozen(std::move(patterns));
+    if (failed(applyFullConversion(module, target, frozen))) {
+      hip::markUnsupportedOps(module, target, frozen);
       signalPassFailure();
       return;
     }
