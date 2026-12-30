@@ -275,15 +275,30 @@ static bool named(StringRef name, ArrayRef<StringRef> ops) {
 /// QuantizeLinear and DequantizeLinear keep the shape at every granularity:
 /// per tensor, per axis and blocked differ only in the scale's shape.
 static bool preservesShape(StringRef name) {
-  static constexpr StringRef kOps[] = {
-      "onnx.Cast",       "onnx.Identity",       "onnx.Sqrt",
-      "onnx.Reciprocal", "onnx.Tanh",           "onnx.Softmax",
-      "onnx.Relu",       "onnx.LeakyRelu",      "onnx.Sigmoid",
-      "onnx.Exp",        "onnx.Log",            "onnx.Neg",
-      "onnx.Abs",        "onnx.Erf",            "onnx.Floor",
-      "onnx.Ceil",       "onnx.Round",          "onnx.Not",
-      "onnx.Sign",       "onnx.Clip",           "onnx.ScatterElements",
-      "onnx.BitwiseNot", "onnx.QuantizeLinear", "onnx.DequantizeLinear"};
+  static constexpr StringRef kOps[] = {"onnx.Cast",
+                                       "onnx.Identity",
+                                       "onnx.Sqrt",
+                                       "onnx.Reciprocal",
+                                       "onnx.Tanh",
+                                       "onnx.Softmax",
+                                       "onnx.Relu",
+                                       "onnx.LeakyRelu",
+                                       "onnx.Sigmoid",
+                                       "onnx.Exp",
+                                       "onnx.Log",
+                                       "onnx.Neg",
+                                       "onnx.Abs",
+                                       "onnx.Erf",
+                                       "onnx.Floor",
+                                       "onnx.Ceil",
+                                       "onnx.Round",
+                                       "onnx.Not",
+                                       "onnx.Sign",
+                                       "onnx.Clip",
+                                       "onnx.ScatterElements",
+                                       "onnx.BitwiseNot",
+                                       "onnx.QuantizeLinear",
+                                       "onnx.DequantizeLinear"};
   return named(name, kOps);
 }
 
