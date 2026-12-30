@@ -20,6 +20,7 @@
 #include <cmath>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 
@@ -30,7 +31,8 @@ namespace {
 /// step's): the carried columns the convolution's past state, the step's its
 /// input, channels first; its [B, C, T] output transposed to GGML's
 /// [1, B, T, C]. The new state it computes is unused: GGML publishes it as a
-/// view of the input.
+/// view of the input. An input that is the transposed copy of token-major
+/// columns is convolved where it was, channels last, with no transposes.
 struct SsmConvToHip final : OpRewritePattern<ggml::SsmConvOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -59,6 +61,8 @@ struct SsmConvToHip final : OpRewritePattern<ggml::SsmConvOp> {
     FailureOr<Value> context = getHipContext(op, rewriter);
     if (failed(context))
       return failure();
+    if (Value rows = tokenMajorSource(op))
+      return convolveTokenMajor(op, rewriter, *context, rows, kernelSize);
     const Location loc = op.getLoc();
     const auto index = [&](int64_t value) {
       return OpFoldResult(rewriter.getIndexAttr(value));
@@ -140,11 +144,181 @@ struct SsmConvToHip final : OpRewritePattern<ggml::SsmConvOp> {
     rewriter.replaceOp(op, result);
     return success();
   }
+
+private:
+  /// The token-major rows [1, B, K - 1 + T, C] the input is the transposed
+  /// copy of (llama.cpp builds a convolution's columns token-major, then
+  /// cont(transpose(...)) them): the copy is left to its other readers.
+  static Value tokenMajorSource(ggml::SsmConvOp op) {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    // Converted already: the transpose of its last two dimensions.
+    if (auto transpose = op.getInput().getDefiningOp<hip::TransposeOp>()) {
+      SmallVector<int64_t> perm;
+      for (Attribute axis : transpose.getPerm())
+        perm.push_back(cast<IntegerAttr>(axis).getInt());
+      auto rowsType =
+          dyn_cast<RankedTensorType>(transpose.getInput().getType());
+      if (perm != SmallVector<int64_t>{0, 1, 3, 2} || !rowsType ||
+          rowsType.getRank() != 4 || rowsType.getDimSize(0) != 1 ||
+          rowsType.getElementType() != inputType.getElementType())
+        return {};
+      return transpose.getInput();
+    }
+    auto cont = op.getInput().getDefiningOp<ggml::ContOp>();
+    auto permute = cont ? cont.getInput().getDefiningOp<ggml::PermuteOp>()
+                        : ggml::PermuteOp{};
+    if (!permute)
+      return {};
+    SmallVector<int64_t> axes;
+    for (Attribute axis : permute.getAxes())
+      axes.push_back(cast<IntegerAttr>(axis).getInt());
+    auto rowsType = dyn_cast<RankedTensorType>(permute.getInput().getType());
+    if (axes != SmallVector<int64_t>{1, 0, 2, 3} || !rowsType ||
+        rowsType.getRank() != 4 || rowsType.getDimSize(0) != 1 ||
+        rowsType.getElementType() != inputType.getElementType())
+      return {};
+    return permute.getInput();
+  }
+
+  /// The convolution over the token-major `rows` [1, B, K - 1 + T, C]
+  /// themselves, channels last: their first K - 1 rows its past state (the
+  /// state channels last too), the others its input - the two parts
+  /// themselves when the rows are their concatenation -, its output
+  /// [B, T, C] GGML's result as it is. A SiLU that is the result's one reader
+  /// is the convolution's activation.
+  static LogicalResult convolveTokenMajor(ggml::SsmConvOp op,
+                                          PatternRewriter &rewriter,
+                                          Value context, Value rows,
+                                          int64_t kernelSize) {
+    const Location loc = op.getLoc();
+    auto rowsType = cast<RankedTensorType>(rows.getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    Type element = rowsType.getElementType();
+    const int64_t batch = rowsType.getDimSize(1);
+    const int64_t channels = rowsType.getDimSize(3);
+    const auto index = [&](int64_t value) {
+      return OpFoldResult(rewriter.getIndexAttr(value));
+    };
+    Value input = tensor::CollapseShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({batch, rowsType.getDimSize(2), channels},
+                              element),
+        rows, SmallVector<ReassociationIndices>{{0, 1}, {2}, {3}});
+    Value length = tensor::DimOp::create(rewriter, loc, input, 1);
+    Value tokens = arith::SubIOp::create(
+        rewriter, loc, length,
+        arith::ConstantIndexOp::create(rewriter, loc, kernelSize - 1));
+    const bool dynamicBatch = ShapedType::isDynamic(batch);
+    Value sequences =
+        dynamicBatch
+            ? tensor::DimOp::create(rewriter, loc, input, 0).getResult()
+            : Value();
+    const OpFoldResult batchSize =
+        dynamicBatch ? OpFoldResult(sequences) : index(batch);
+    const int64_t staticTokens = resultType.getDimSize(2);
+    auto pastType =
+        RankedTensorType::get({batch, kernelSize - 1, channels}, element);
+    auto currentType =
+        RankedTensorType::get({batch, staticTokens, channels}, element);
+    Value past, current;
+    // Rows that are the window concatenated with the step's tokens: the
+    // convolution reads the two where they are.
+    Value window, step;
+    if (auto concat = rows.getDefiningOp<tensor::ConcatOp>();
+        concat && concat.getDim() == 2 && concat.getInputs().size() == 2) {
+      window = concat.getInputs()[0];
+      step = concat.getInputs()[1];
+    } else if (auto concat = rows.getDefiningOp<ggml::ConcatOp>();
+               concat && concat.getDimension() == 1) {
+      window = concat.getLhs();
+      step = concat.getRhs();
+    }
+    if (window) {
+      auto windowType = cast<RankedTensorType>(window.getType());
+      auto stepType = cast<RankedTensorType>(step.getType());
+      if (windowType.getDimSize(2) == kernelSize - 1 &&
+          windowType.getDimSize(1) == batch &&
+          stepType.getDimSize(1) == batch) {
+        const SmallVector<ReassociationIndices> rowsOf{{0, 1}, {2}, {3}};
+        past = tensor::CollapseShapeOp::create(rewriter, loc, pastType, window,
+                                               rowsOf);
+        current = tensor::CollapseShapeOp::create(
+            rewriter, loc,
+            RankedTensorType::get({batch, stepType.getDimSize(2), channels},
+                                  element),
+            step, rowsOf);
+        if (cast<RankedTensorType>(current.getType()) != currentType)
+          current = tensor::CastOp::create(rewriter, loc, currentType, current);
+        // The sizes from the parts, not from their concatenation.
+        tokens = tensor::DimOp::create(rewriter, loc, current, 1);
+        if (dynamicBatch)
+          sequences = tensor::DimOp::create(rewriter, loc, current, 0);
+      }
+    }
+    if (!past) {
+      past = tensor::ExtractSliceOp::create(
+          rewriter, loc, pastType, input,
+          SmallVector<OpFoldResult>{index(0), index(0), index(0)},
+          SmallVector<OpFoldResult>{batchSize, index(kernelSize - 1),
+                                    index(channels)},
+          SmallVector<OpFoldResult>{index(1), index(1), index(1)});
+      current = tensor::ExtractSliceOp::create(
+          rewriter, loc, input,
+          SmallVector<OpFoldResult>{index(0), index(kernelSize - 1), index(0)},
+          SmallVector<OpFoldResult>{batchSize,
+                                    ShapedType::isDynamic(staticTokens)
+                                        ? OpFoldResult(tokens)
+                                        : index(staticTokens),
+                                    index(channels)},
+          SmallVector<OpFoldResult>{index(1), index(1), index(1)});
+    }
+    Value weight = tensor::ExpandShapeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({channels, 1, kernelSize}, element),
+        tensor::CollapseShapeOp::create(
+            rewriter, loc,
+            RankedTensorType::get({channels, kernelSize}, element),
+            op.getKernel(), SmallVector<ReassociationIndices>{{0, 1, 2}, {3}}),
+        SmallVector<ReassociationIndices>{{0}, {1, 2}});
+    SmallVector<Value> dynamicSizes, dynamicBatchOnly;
+    if (dynamicBatch) {
+      dynamicSizes.push_back(sequences);
+      dynamicBatchOnly.push_back(sequences);
+    }
+    if (ShapedType::isDynamic(staticTokens))
+      dynamicSizes.push_back(tokens);
+    Value outputInit = tensor::EmptyOp::create(
+        rewriter, loc, currentType.getShape(), element, dynamicSizes);
+    Value stateInit = tensor::EmptyOp::create(
+        rewriter, loc, pastType.getShape(), element, dynamicBatchOnly);
+    ggml::UnaryOp silu;
+    if (op->hasOneUse())
+      if (auto unary = dyn_cast<ggml::UnaryOp>(*op->getUsers().begin());
+          unary && unary.getUnaryKind() == ggml::UnaryKind::Silu &&
+          unary.getResult().getType() == op.getResult().getType())
+        silu = unary;
+    auto conv = hip::CausalConvWithStateOp::create(
+        rewriter, loc, TypeRange{currentType, pastType}, context, current,
+        weight, Value(), past, outputInit, stateInit,
+        /*activation=*/silu ? "silu" : "none", /*ndim=*/1,
+        /*channelsLast=*/true, /*dilation=*/1, /*stateChannelsLast=*/true);
+    Value result = tensor::ExpandShapeOp::create(
+        rewriter, loc, resultType, conv->getResult(0),
+        SmallVector<ReassociationIndices>{{0, 1}, {2}, {3}});
+    Operation *replaced = silu ? silu.getOperation() : op.getOperation();
+    copyGgmlResultProvenanceAttrs(replaced, result.getDefiningOp());
+    result.getDefiningOp()->setAttr("ggml.contiguous",
+                                    rewriter.getBoolAttr(true));
+    rewriter.replaceOp(replaced, result);
+    if (silu)
+      rewriter.eraseOp(op);
+    return success();
+  }
 };
 
 /// GGML's GATED_DELTA_NET, as hip.gated_delta_net_ggml: the packed result's
 /// rows, B * T attention rows and K * D * B state rows, from the value's
-/// sequences and tokens.
+/// sequences and tokens, a replay's pending tokens run first.
 struct GatedDeltaNetToHip final : OpRewritePattern<ggml::GatedDeltaNetOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1104,6 +1278,165 @@ struct SsmConvStateInPlace final : OpRewritePattern<ggml::SsmConvOp> {
   }
 };
 
+/// GGML's SSM_CONV of a speculative step (llama.cpp's recurrent memory
+/// keeping a step's columns for a rollback): its window rows picked from a
+/// cache of token-major rows, the step's tokens after them, and all of the
+/// columns written back over the cache's first rows:
+///
+///   %w   = get_rows(reshape(%cache) [1, 1, R, C], %ids)   [1, 1, K - 1, C]
+///   %cat = concat(%w, %x, 1)                               [1, 1, K-1+T, C]
+///   %y   = ssm_conv(cont(permute(%cat)), %k) [, silu(%y)]  [1, 1, T, C]
+///   store(%cache, cpy(%cat, view reshape(%cache) [its first K - 1 + T rows]))
+///
+/// as hip.ssm_conv_ggml_cache with the window: nothing gathered, concatenated
+/// or copied apart.
+struct SsmConvWindowInPlace final : OpRewritePattern<ggml::SsmConvOp> {
+  SsmConvWindowInPlace(MLIRContext *context)
+      : OpRewritePattern(context, /*benefit=*/3) {}
+
+  LogicalResult matchAndRewrite(ggml::SsmConvOp op,
+                                PatternRewriter &rewriter) const override {
+    auto kernelType = cast<RankedTensorType>(op.getKernel().getType());
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    if (!kernelType.hasStaticShape() || kernelType.getRank() != 4 ||
+        !kernelType.getElementType().isF32() || resultType.getRank() != 4 ||
+        resultType.getDimSize(0) != 1 || resultType.getDimSize(1) != 1)
+      return failure();
+    const int64_t kernel = kernelType.getDimSize(3);
+    const int64_t channels = kernelType.getDimSize(2);
+    if (kernel < 2 || kernel > 4 || resultType.getDimSize(3) != channels)
+      return failure();
+    // The input: the transposed copy of the concatenated rows.
+    auto cont = op.getInput().getDefiningOp<ggml::ContOp>();
+    auto permute = cont ? cont.getInput().getDefiningOp<ggml::PermuteOp>()
+                        : ggml::PermuteOp{};
+    if (!permute || !cont->hasOneUse() || !permute->hasOneUse())
+      return failure();
+    SmallVector<int64_t> axes;
+    for (Attribute axis : permute.getAxes())
+      axes.push_back(cast<IntegerAttr>(axis).getInt());
+    auto concat = permute.getInput().getDefiningOp<ggml::ConcatOp>();
+    if (axes != SmallVector<int64_t>{1, 0, 2, 3} || !concat ||
+        concat.getDimension() != 1)
+      return failure();
+    // The window: rows of the cache by index.
+    auto window = concat.getLhs().getDefiningOp<ggml::GetRowsOp>();
+    auto windowType = dyn_cast<RankedTensorType>(concat.getLhs().getType());
+    if (!window || !windowType ||
+        windowType.getShape() !=
+            ArrayRef<int64_t>{1, 1, kernel - 1, channels} ||
+        !windowType.getElementType().isF32())
+      return failure();
+    auto idsType = dyn_cast<RankedTensorType>(window.getIndices().getType());
+    auto rowsType = dyn_cast<RankedTensorType>(window.getData().getType());
+    if (!idsType || !idsType.getElementType().isInteger(32) ||
+        !idsType.hasStaticShape() || idsType.getNumElements() != kernel - 1 ||
+        !rowsType || !rowsType.hasStaticShape() || rowsType.getRank() != 4 ||
+        rowsType.getDimSize(0) != 1 || rowsType.getDimSize(1) != 1 ||
+        rowsType.getDimSize(3) != channels)
+      return failure();
+    // The step's tokens, token-major.
+    Value x = concat.getRhs();
+    auto xType = dyn_cast<RankedTensorType>(x.getType());
+    if (!xType || xType.getShape() != resultType.getShape() ||
+        !xType.getElementType().isF32() ||
+        !haveEquivalentGgmlDimensionExtent(x, 2, op.getResult(), 2))
+      return failure();
+
+    // The rows' other reader: their copy (through a whole view of them) over
+    // the cache's first rows, stored into the cache.
+    Operation *other = nullptr;
+    for (Operation *user : concat->getUsers()) {
+      if (user == permute.getOperation())
+        continue;
+      if (other)
+        return failure();
+      other = user;
+    }
+    auto whole = dyn_cast_or_null<ggml::ViewOp>(other);
+    if (whole && (whole.getResult().getType() != concat.getResult().getType() ||
+                  !whole->hasOneUse()))
+      return failure();
+    Operation *copyUser = whole ? *whole->getUsers().begin() : other;
+    auto copy = dyn_cast_or_null<ggml::CpyOp>(copyUser);
+    Value rows = whole ? whole.getResult() : concat.getResult();
+    if (!copy || copy.getSource() != rows || copy.getImplicitDestination() ||
+        !copy.getDestination() || !copy->hasOneUse() ||
+        cast<RankedTensorType>(copy.getResult().getType()).getShape() !=
+            cast<RankedTensorType>(rows.getType()).getShape())
+      return failure();
+    auto slots = copy.getDestination().getDefiningOp<ggml::ViewOp>();
+    Attribute slotsOffset =
+        slots ? getConvertedGgmlOffset(slots.getResult()) : nullptr;
+    auto store = dyn_cast<ggml::StoreOp>(*copy->getUsers().begin());
+    // The cache: a function's state argument, which the window is read from
+    // and the rows are written over, from its first row.
+    Value cache = store ? store.getStorage() : Value();
+    auto cacheType =
+        cache ? dyn_cast<RankedTensorType>(cache.getType()) : nullptr;
+    if (!slots || !store || store.getValue() != copy.getResult() ||
+        !isa<BlockArgument>(cache) || !cacheType ||
+        !cacheType.hasStaticShape() ||
+        cacheType.getNumElements() != rowsType.getNumElements() ||
+        !isWholeOf(window.getData(), cache) ||
+        !isWholeOf(slots.getInput(), cache) || !slotsOffset ||
+        constantShapeExpr(slotsOffset) != 0 ||
+        deriveConvertedContiguity(slots.getResult()) != ggml::Contiguity::Dense)
+      return failure();
+    ggml::UnaryOp silu;
+    if (op->hasOneUse())
+      if (auto unary = dyn_cast<ggml::UnaryOp>(*op->getUsers().begin());
+          unary && unary.getUnaryKind() == ggml::UnaryKind::Silu &&
+          unary.getResult().getType() == op.getResult().getType())
+        silu = unary;
+
+    FailureOr<Value> context = getHipContext(op, rewriter);
+    if (failed(context))
+      return failure();
+    const Location loc = op.getLoc();
+    Value weights = reshapeTensor(
+        rewriter, loc, op.getKernel(),
+        RankedTensorType::get({channels, kernel}, rewriter.getF32Type()),
+        {rewriter.getIndexAttr(channels), rewriter.getIndexAttr(kernel)});
+    Value ids = reshapeTensor(
+        rewriter, loc, window.getIndices(),
+        RankedTensorType::get({kernel - 1}, rewriter.getI32Type()),
+        {rewriter.getIndexAttr(kernel - 1)});
+    Value outputInit = createGgmlEmptyTensor(rewriter, loc, resultType, x);
+    if (!outputInit)
+      return failure();
+    Value cacheInit = bufferization::AllocTensorOp::create(
+        rewriter, loc, cacheType, ValueRange{});
+    auto lowered = hip::SsmConvGgmlCacheOp::create(
+        rewriter, loc, TypeRange{resultType, cacheType}, *context, x, weights,
+        cache, Value(), ids, ValueRange{outputInit, cacheInit},
+        rewriter.getI64IntegerAttr(kernel),
+        rewriter.getStringAttr(silu ? "silu" : "none"));
+    Operation *replaced = silu ? silu.getOperation() : op.getOperation();
+    copyGgmlResultProvenanceAttrs(replaced, lowered);
+    lowered->setAttr("ggml.contiguous", rewriter.getBoolAttr(true));
+    for (StringRef name :
+         {"ggml.storage_byte_length", "ggml.value_id", "ggml.source_name",
+          "ggml.ne", "ggml.nb", "ggml.storage_offset", "ggml.contiguous"})
+      if (Attribute attribute =
+              ggml::getProvenanceAttr(store.getResult(), name))
+        lowered->setAttr((name + "#1").str(), attribute);
+    rewriter.replaceOp(store, lowered.getResultTensors()[1]);
+    rewriter.eraseOp(copy);
+    if (whole)
+      rewriter.eraseOp(whole);
+    eraseUnusedChain(rewriter, slots);
+    rewriter.replaceOp(replaced, lowered.getResultTensors()[0]);
+    if (replaced != op.getOperation())
+      rewriter.eraseOp(op);
+    rewriter.eraseOp(cont);
+    rewriter.eraseOp(permute);
+    rewriter.eraseOp(concat);
+    eraseUnusedChain(rewriter, window);
+    return success();
+  }
+};
+
 /// `value` as view(%rows) [1, T, heads, D] at `byteOffset`: %rows.
 static Value viewOfRowsAt(Value value, int64_t byteOffset, int64_t heads,
                           int64_t width) {
@@ -1372,9 +1705,9 @@ void populateGgmlRecurrentConversionPatterns(RewritePatternSet &patterns) {
 }
 
 void populateGgmlRecurrentFusionPatterns(RewritePatternSet &patterns) {
-  patterns
-      .add<SingleRowCacheSelfMove, SsmConvStateInPlace, GatedDeltaNetPacked>(
-          patterns.getContext());
+  patterns.add<SingleRowCacheSelfMove, SsmConvStateInPlace,
+               SsmConvWindowInPlace, GatedDeltaNetPacked>(
+      patterns.getContext());
 }
 
 } // namespace mlir::hip
