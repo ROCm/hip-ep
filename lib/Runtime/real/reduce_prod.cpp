@@ -23,6 +23,8 @@
 
 static int reduce_prod_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   switch (hipdnn_type) {
+  case HIPDNN_EP_DATATYPE_FLOAT:
+    return HIP_DTYPE_FLOAT32;
   case HIPDNN_EP_DATATYPE_HALF:
     return HIP_DTYPE_FLOAT16;
   case HIPDNN_EP_DATATYPE_INT32:
@@ -89,7 +91,7 @@ int wrap_reduce_prod(RuntimeState *state, void *data, void *axes, void *output,
   if (hip_dtype < 0) {
     fprintf(stderr,
             "error: [REAL] wrap_reduce_prod: unsupported data_type=%s(%lld) "
-            "(supported: f16, i32, i64)\n",
+            "(supported: f32, f16, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
   }
