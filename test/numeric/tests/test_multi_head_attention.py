@@ -308,6 +308,113 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("head_dim", [8, 40, 80, 104, 120, 128, 136, 160])
+    def test_flash_prefill_bsnd_output_groups(self, model_runner, head_dim):
+        """Every 8-channel store must contain both WMMA accumulator parities.
+
+        One key makes the expected output exactly V for every query. Distinct,
+        exactly representable channels expose a swapped half-wave or a missing
+        last group; query 128 is alone in the last tile.
+        """
+        batch, seq_q, num_heads = 2, 129, 3
+        model = _make_mha_model(batch, seq_q, 1, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, 1, num_heads, head_dim)
+        v[:] = np.arange(v.size, dtype=np.float16).reshape(v.shape) / 1024
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=0, rtol=0, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "batch, seq_q, seq_kv, num_heads, head_dim",
+        [
+            (1, 512, 512, 4, 128),  # first complete 8-wave tile range
+            (2, 512, 544, 2, 128),  # odd tile count, distinct batches and heads
+            (1, 512, 4096, 8, 128),  # exactly 8 MiB of K, transposed K/V
+            (1, 384, 512, 2, 128),  # aligned, too few queries
+            (1, 512, 480, 2, 128),  # aligned, too few keys
+            (1, 513, 512, 2, 128),  # partial query block
+            (1, 512, 513, 2, 128),  # partial key tile
+            (1, 512, 512, 2, 120),  # padded to 128, must not read channel 120
+            (1, 2048, 77, 2, 128),  # long queries, short cross-attention
+        ],
+    )
+    def test_flash_prefill_bsnd_d128(
+        self, model_runner, batch, seq_q, seq_kv, num_heads, head_dim
+    ):
+        """Exercise the exact d128 tile and its masked neighbors with peaked scores."""
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "seq_q, seq_kv, head_dim",
+        [
+            (4096, 4096, 40),  # first complete long tile range
+            (4097, 4160, 40),  # last query block has one valid query
+            (4095, 4096, 40),  # short query range
+            (4096, 4032, 40),  # aligned, too few keys
+            (4096, 4097, 40),  # last key tile needs masking
+            (4096, 4096, 48),  # same WMMA width, no padding
+        ],
+    )
+    def test_flash_prefill_bsnd_d40(self, model_runner, seq_q, seq_kv, head_dim):
+        """Check the full tile and its masked neighbors with peaked scores."""
+        # The native test covers multiple batches and heads in both K/V
+        # layouts. Keep the CPU reference's quadratic score buffer to one head.
+        batch, num_heads = 1, 1
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    @pytest.mark.parametrize(
+        "seq_q, seq_kv, head_dim",
+        [
+            (256, 256, 64),  # whole 64-key tiles and query blocks
+            (200, 300, 64),  # partial last key tile, waves without a query
+            (2752, 200, 64),  # 258 query blocks: past the read-ahead
+            (129, 77, 64),  # 32-key tiles
+            (65, 128, 64),  # last short-key length
+            (65, 129, 64),  # one key in the first read-ahead tail
+            (200, 300, 72),  # half of the last WMMA tile is padding
+            (130, 33, 72),  # one key in the last tile
+            (17, 65, 72),  # reuse the first V buffer with two empty query waves
+            (257, 257, 80),
+            (200, 320, 96),
+        ],
+    )
+    def test_flash_prefill_bsnd_stream(self, model_runner, seq_q, seq_kv, head_dim):
+        """Head dims whose tiles read K from memory on Strix Halo.
+
+        Peaked scores and 3 heads make an output row depend on which key, head
+        and tile its K and V came from.
+        """
+        batch, num_heads = 2, 3
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim, scale=2.5)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
+    def test_flash_prefill_bsnd_padding_is_not_the_next_head(self, model_runner):
+        """K past a padded head dim must be zero, not whatever follows it.
+
+        In [B, S, N, H] that is the next head. Finite values there would go
+        unnoticed, because they meet Q's zero padding; an infinity turns every
+        score of the first head into NaN.
+        """
+        batch, seq, num_heads, head_dim = 1, 100, 2, 72
+        model = _make_mha_model(batch, seq, seq, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq, seq, num_heads, head_dim)
+        k[..., head_dim : head_dim + 8] = np.inf
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(
+            [out[..., :head_dim] for out in actual],
+            [out[..., :head_dim] for out in expected],
+            atol=1e-2,
+            rtol=1e-2,
+            cos_threshold=0.999,
+        )
+
     @pytest.mark.parametrize("head_dim, scale", [(36, 0.0), (64, -0.125)])
     def test_flash_prefill_bsnd_declined(self, model_runner, head_dim, scale):
         """Shapes the BSND kernel declines run the transposing kernel: a head

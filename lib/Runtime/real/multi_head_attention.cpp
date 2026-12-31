@@ -11,6 +11,7 @@
 #include "error_check_macros.h"
 #include "hip_arch_compat.h"
 #include "hip_custom_kernels.h"
+#include "mha_bsnd_dispatch.h"
 #include "runtime_types.h"
 
 #include <algorithm>
@@ -701,8 +702,7 @@ static int multi_head_attention_impl(
     // long key range those staging loads cost more than the two transposes
     // that put a head's keys back to back; shorter key ranges keep the
     // in-place read and skip the transposes.
-    constexpr size_t kKvContigMinBytes = size_t{8} << 20; // K, one batch item
-    const bool kv_contig = (size_t)Skv * N * H * 2 >= kKvContigMinBytes;
+    const bool kv_contig = hipdnn_ep::mha::usePerHeadKv(Skv, N, H);
     // Logs the outcome of a BSND launch and passes its rc through.
     auto bsnd_result = [&](int bsnd_rc, const char *kv_layout) {
       if (bsnd_rc == 0) {
