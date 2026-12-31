@@ -507,6 +507,35 @@ set_target_properties(test-nearest-conv-tune PROPERTIES
   FOLDER "mlir/Test/Unit"
 )
 
+# The unpacker of the shipped problem-cache tables. GPU-free: every checked-in
+# table is gzipped as lib/Compiler does it and must unpack to the same bytes.
+set(_gunzip_test_dir ${CMAKE_CURRENT_BINARY_DIR}/problem_cache_gz)
+file(MAKE_DIRECTORY ${_gunzip_test_dir})
+file(GLOB _gunzip_test_tables CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/tools/problem-cache/lut/*.fb")
+set(_gunzip_test_args "")
+foreach(_fb IN LISTS _gunzip_test_tables)
+  # The glob notices new files only; this one repacks a table that changed.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_fb})
+  get_filename_component(_stem ${_fb} NAME_WE)
+  file(ARCHIVE_CREATE OUTPUT ${_gunzip_test_dir}/${_stem}.fb.gz PATHS ${_fb}
+    FORMAT raw COMPRESSION GZip COMPRESSION_LEVEL 9)
+  list(APPEND _gunzip_test_args ${_fb} ${_gunzip_test_dir}/${_stem}.fb.gz)
+endforeach()
+add_executable(test-problem-cache-gunzip
+  test_problem_cache_gunzip.cpp
+  ${CMAKE_SOURCE_DIR}/tools/problem-cache/gunzip.cpp
+)
+target_compile_features(test-problem-cache-gunzip PRIVATE cxx_std_17)
+target_include_directories(test-problem-cache-gunzip PRIVATE
+  ${CMAKE_SOURCE_DIR}/tools/problem-cache
+)
+add_test(NAME ProblemCacheGunzipUnit
+  COMMAND test-problem-cache-gunzip ${_gunzip_test_args})
+set_target_properties(test-problem-cache-gunzip PROPERTIES
+  FOLDER "mlir/Test/Unit"
+)
+
 # libhipep_backend (HIPDNN_EP_BUILD_GGML).
 if(HIPDNN_EP_BUILD_GGML)
   add_subdirectory(hipep_backend)

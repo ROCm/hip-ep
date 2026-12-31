@@ -150,7 +150,8 @@ jobs:
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $rawSha = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.event.pull_request.head.sha }}" } else { "${{ github.sha }}" }
           $sha = $rawSha.Substring(0, 7)
-          $prNumber = "${{ github.event.pull_request.number }}"
+          # Empty for a fork: its read-only token cannot comment.
+          $prNumber = "${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number || '' }}"
 
           if (Test-Path $csv) {
             $rows = @(Import-Csv $csv)
@@ -188,7 +189,7 @@ jobs:
               --jq '.[] | select(.body != null and (.body | startswith($ENV.KUT_MARKER))) | .id'
             if ($LASTEXITCODE -ne 0) {
               Write-Host "WARNING: gh api unreachable, skipping kernel UT PR comment"
-              return
+              exit 0
             }
             $existing = @($ids) | Select-Object -First 1
 
@@ -203,3 +204,5 @@ jobs:
               if ($LASTEXITCODE -ne 0) { Write-Host "WARNING: Failed to create kernel UT PR comment" }
             }
           }
+          # A failed comment must not fail the step through gh's exit code.
+          exit 0

@@ -187,6 +187,11 @@ void mlir::hip::buildOnnxToHipPipelineTail(
   // The rocMLIR path runs the same pass in its separate pre-fusion head.
   pm.addNestedPass<func::FuncOp>(mlir::hip::createDecomposeConvTransposePass());
 
+  // The runtime attention kernel reads separate Q, K and V. In the tail, so
+  // that on the rocMLIR path it follows the fusion: an attention kernel reads
+  // a packed operand itself, and only the attentions left as HIP ops unpack.
+  pm.addNestedPass<func::FuncOp>(mlir::hip::createUnpackAttentionInputsPass());
+
   // 1a*. Resolve constant-index `tensor.extract` of assembled constant
   //      vectors (ONNX shape vectors) to the scalar they read, so 1b sees
   //      them as constants and no host readback is left for them. Reads

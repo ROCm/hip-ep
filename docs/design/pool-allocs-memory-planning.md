@@ -381,23 +381,30 @@ QMoEs runs. On an integrated GPU under Windows, pinned host memory and device
 allocations past the carve-out share the adapter's shared system memory
 segment, and filling it fails kernels and copies with
 `hipErrorLaunchFailure` instead of failing the allocation. There, a state with
-a slot cache also treats a charge as refused when it would leave less than
-512 MiB of that segment and the carve-out has no room for it, and reclaims the
+a slot cache also treats a charge as refused when it would leave less than 512
+MiB of that segment and the carve-out has no room for it, and reclaims the
 whole shortfall so the rebuilt pool leaves that margin free. The carve-out
-counts only while none of the state's allocations has gone to the shared
-segment, because HIP can place later ones there too, and only for requests that
-leave 512 MiB of it free. An allocation that still ends up in the segment and
-overfills it is freed again and handled as out of memory. A reclaimed pool only makes room there once the
-segment's measured usage drops; when no pool is left to free, a required
-charge may use the margin and fails only when the segment cannot hold it. A
-reclaim there also stops the background pinning of expert tables.
-Freeing one pool may not lower it, because the pool was in the carve-out
-or because HIP keeps it cached until the next one is freed, so one request can
-reclaim several pools. The last planned pools go first, since the carve-out
-fills before the shared segment. A freed pool is rebuilt only as large as the
-measured headroom allows after leaving 1 GiB and the pending pool bytes, or as
-the carve-out has room for besides those bytes when that is more; otherwise its nodes move to another pool. The first offloaded QMoE call
-allocates its workspace before the cache sizes itself from free device memory.
+counts only for requests that leave 512 MiB of it free. It stops counting once
+one of the state's allocations has gone to the shared segment, because HIP can
+place later ones there too, until a reclaim lowers the carve-out usage. An
+allocation that still ends up in the segment and overfills it, for example
+after a spill of ORT's own allocations that the runtime does not track, cannot
+be undone: HIP fails later calls with `hipErrorLaunchFailure` whatever is
+freed. The runtime reports it and fails the request without retrying, and the
+process has to be restarted. With little of the segment left, the usage
+counters may not show the overfill, and then a later call fails instead. A
+reclaimed pool only makes room there once the segment's measured usage drops;
+when no pool is left to free, a required charge may use the margin and fails
+only when the segment cannot hold it. A reclaim there also stops the background
+pinning of expert tables. Freeing one pool may not lower it, because the pool
+was in the carve-out or because HIP keeps it cached until the next one is
+freed, so one request can reclaim several pools. The last planned pools go
+first, since the carve-out fills before the shared segment. A freed pool is
+rebuilt only as large as the measured headroom allows after leaving 1 GiB and
+the pending pool bytes, or as the carve-out has room for besides those bytes
+when that is more; otherwise its nodes move to another pool. The first
+offloaded QMoE call allocates its workspace before the cache sizes itself from
+free device memory.
 
 Required runtime allocations can also reclaim idle slot pools from other
 sessions on the same device. Requests larger than the entire process budget
