@@ -21,6 +21,7 @@
 #include "hip/Frontend/Ggml/SplitCompiler.h"
 #include "hip/Support/DiskFileSystem.h"
 #include "hip/artifact_abi.h"
+#include "hip/env.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -77,6 +78,18 @@ std::string environment(const char *name, const std::string &fallback) {
 bool logging() {
   static const bool log = environment("HIPEP_BACKEND_LOG", "0") != "0";
   return log;
+}
+
+/// Diagnostic only, off by default: HIPDNN_EP_PERF (or HIPDNN_EP_TRACE_FILE),
+/// read as the runtime and the ONNX EP read it. Each compiled run then
+/// reports the ONNX EP's per-Compute PERF sample (same line, same fields),
+/// a timestamp line and the runtime's per-op table. It synchronizes the
+/// device after every run, so it is a profile, never an untraced timing.
+bool perfDiagnostics() {
+  static const bool enabled =
+      hipdnn_ep::env_enabled("HIPDNN_EP_PERF") ||
+      !hipdnn_ep::env_string("HIPDNN_EP_TRACE_FILE").empty();
+  return enabled;
 }
 
 /// Whether each compile also keeps what only a person reads (SplitCompiler.h).
@@ -260,6 +273,12 @@ struct Compiled {
   /// caller, and the code's stream.
   int (*deferCompletion)(void *) = nullptr;
   void *(*getStream)(void *) = nullptr;
+  /// Optional runtime profile hooks, called only under perfDiagnostics():
+  /// the per-op table of the run, and its outer CPU span.
+  void (*flushOpProfile)(void *) = nullptr;
+  void (*addCpuProfile)(void *, const char *, double, double) = nullptr;
+  mutable hipEvent_t perfStart = nullptr;
+  mutable hipEvent_t perfStop = nullptr;
   /// Asynchronous runs (on a caller's stream): the code's stream waits for
   /// `before`, recorded on the caller's, and the caller's for `after`.
   mutable hipEvent_t before = nullptr;
@@ -322,6 +341,10 @@ struct Compiled {
       (void)hipEventDestroy(before);
     if (after)
       (void)hipEventDestroy(after);
+    if (perfStart)
+      (void)hipEventDestroy(perfStart);
+    if (perfStop)
+      (void)hipEventDestroy(perfStop);
     if (state && cleanup)
       cleanup(state);
     for (Staging &buffer : staging)
@@ -1270,6 +1293,13 @@ std::shared_ptr<Compiled> Engine::load(const std::string &directory,
   code->deferCompletion =
       code->jit->get_method<int, void *>(abi::kStateDeferCompletion);
   code->getStream = code->jit->get_method<void *, void *>(abi::kStateGetStream);
+  if (perfDiagnostics()) {
+    code->flushOpProfile =
+        code->jit->get_method<void, void *>(abi::kRuntimeFlushOpProfile);
+    code->addCpuProfile =
+        code->jit->get_method<void, void *, const char *, double, double>(
+            "hipdnn_ep_runtime_add_cpu_profile");
+  }
   if (!init || !metadataJson || !code->compute || !code->cleanup ||
       !code->setOutputAllocator) {
     error = "the code lacks an artifact entry point";
@@ -1558,14 +1588,79 @@ bool Engine::planRun(const hipep_backend_code &handle, void *const *data,
   return true;
 }
 
+// Diagnostic only (perfDiagnostics()): the ONNX EP's PERF sample of one
+// compiled run -- wall from entry to the device fence, marshal_in = the host
+// work before the code is called (plan, output allocator), compute_cpu = the
+// call itself, gpu = events around it on the code's stream, fence_residual =
+// the host wait after the call -- then the run's timestamps and Q4_0 cache
+// counters, and the runtime's per-op table (resolved after the fence, outside
+// wall, as the ONNX EP does).
+static void
+reportRunProfile(const Compiled &code, const std::vector<tensor_t> &inputs,
+                 const Q40Cache::Stats &q40Before,
+                 std::chrono::steady_clock::time_point enter,
+                 std::chrono::steady_clock::time_point beforeCompute,
+                 std::chrono::steady_clock::time_point afterCompute) {
+  using perfClock = std::chrono::steady_clock;
+  const auto ms = [](perfClock::time_point a, perfClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  const auto us = [](perfClock::time_point t) {
+    return std::chrono::duration<double, std::micro>(t.time_since_epoch())
+        .count();
+  };
+  (void)hipDeviceSynchronize();
+  const perfClock::time_point fenced = perfClock::now();
+  float gpuMs = 0.0f;
+  if (code.perfStart && code.perfStop)
+    (void)hipEventElapsedTime(&gpuMs, code.perfStart, code.perfStop);
+  static std::atomic<uint64_t> runs{0};
+  const uint64_t index = ++runs;
+  const double wallMs = ms(enter, fenced);
+  std::fprintf(stderr,
+               "[PERF] #%llu wall=%.3f marshal_in=%.3f marshal_out=%.3f "
+               "compute_cpu=%.3f gpu=%.3f fence_residual=%.3f (ms)\n",
+               static_cast<unsigned long long>(index), wallMs,
+               ms(enter, beforeCompute), 0.0, ms(beforeCompute, afterCompute),
+               static_cast<double>(gpuMs), ms(afterCompute, fenced));
+  const Q40Cache::Stats q40After =
+      code.q40Cache ? code.q40Cache->stats() : Q40Cache::Stats{};
+  std::string shapes;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    shapes += i ? ";" : "";
+    for (size_t d = 0; d < inputs[i].rank; ++d)
+      shapes += (d ? "x" : "") + std::to_string(inputs[i].shape[d]);
+  }
+  std::fprintf(
+      stderr,
+      "[PERF-TS] side=ggml run=%llu enter_us=%.1f exit_us=%.1f "
+      "q40_preparations=%llu q40_reuses=%llu inputs=%s\n",
+      static_cast<unsigned long long>(index), us(enter), us(fenced),
+      static_cast<unsigned long long>(q40After.preparations -
+                                      q40Before.preparations),
+      static_cast<unsigned long long>(q40After.reuses - q40Before.reuses),
+      shapes.c_str());
+  std::fflush(stderr);
+  if (code.addCpuProfile)
+    code.addCpuProfile(code.state, "[outer] Compute", us(enter), wallMs);
+  if (code.flushOpProfile)
+    code.flushOpProfile(code.state);
+}
+
 bool Engine::run(const hipep_backend_code &handle, void *const *data,
                  void *stream, std::string &error) {
   const Compiled &code = *handle.compiled;
+  using perfClock = std::chrono::steady_clock;
+  const bool perf = perfDiagnostics();
+  const perfClock::time_point perfEnter =
+      perf ? perfClock::now() : perfClock::time_point{};
   std::lock_guard<std::mutex> lock(code.runMutex);
   if (hipSetDevice(device_) != hipSuccess) {
     error = "cannot select HIP device " + std::to_string(device_);
     return false;
   }
+  const Q40Cache::Stats q40Before =
+      perf && code.q40Cache ? code.q40Cache->stats() : Q40Cache::Stats{};
   // The host's side of a run (the shapes it hands the code, its staging) is
   // the code's one: a run waits for the code's last before it. Done already
   // whenever the caller has waited for its stream since.
@@ -1618,7 +1713,21 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
   if (code.beginCompute)
     code.beginCompute(code.state);
   span_t span{inputs.data(), inputs.size()};
+  const auto perfStream = static_cast<hipStream_t>(
+      perf && code.getStream ? code.getStream(code.state) : nullptr);
+  if (perf) {
+    if (!code.perfStart)
+      (void)hipEventCreateWithFlags(&code.perfStart,
+                                    hipEventDisableSystemFence);
+    if (!code.perfStop)
+      (void)hipEventCreateWithFlags(&code.perfStop, hipEventDisableSystemFence);
+    (void)hipEventRecord(code.perfStart, perfStream);
+  }
+  const perfClock::time_point perfBeforeCompute =
+      perf ? perfClock::now() : perfClock::time_point{};
   const int status = code.compute(code.state, &span);
+  const perfClock::time_point perfAfterCompute =
+      perf ? perfClock::now() : perfClock::time_point{};
   code.setOutputAllocator(code.state, nullptr);
   // An output the code could not be handed was not written, whatever the
   // code returned.
@@ -1637,6 +1746,8 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
       error = "cannot copy output " + std::to_string(o);
       return false;
     }
+  if (perf)
+    (void)hipEventRecord(code.perfStop, perfStream);
   if (async) {
     if (hipEventRecord(code.after, codeStream) != hipSuccess ||
         hipStreamWaitEvent(static_cast<hipStream_t>(stream), code.after, 0) !=
@@ -1651,6 +1762,9 @@ bool Engine::run(const hipep_backend_code &handle, void *const *data,
     error = "the run's copies did not finish";
     return false;
   }
+  if (perf)
+    reportRunProfile(code, inputs, q40Before, perfEnter, perfBeforeCompute,
+                     perfAfterCompute);
   return true;
 }
 

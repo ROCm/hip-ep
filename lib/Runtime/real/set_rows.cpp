@@ -8,6 +8,7 @@
 // on the session's stream.
 
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
 #include "hip_custom_kernels.h"
 
 #include <cstdint>
@@ -37,6 +38,22 @@ static int setRows(RuntimeState *state, const void *rows, const void *indices,
     std::fprintf(stderr, "wrap_set_rows: null tensor or stream\n");
     return finish(-1);
   }
+  // Diagnostic marker (HIPDNN_EP_PERF only): copy=1 means the whole state is
+  // copied before the rows are written (no in-place donation).
+  OP_PROFILE(
+      "ggml_set_rows",
+      [&] {
+        char b[160];
+        std::snprintf(b, sizeof(b),
+                      "t=%lld,w=%lld,cap=%lld,sb=%lld,rope=%d,norm=%d,"
+                      "copy=%d,f16=%d",
+                      (long long)tokens, (long long)width, (long long)capacity,
+                      (long long)state_bytes, cos ? 1 : 0, norm ? 1 : 0,
+                      (output != destination && capacity > 0) ? 1 : 0,
+                      rows_f16 ? 1 : 0);
+        return std::string(b);
+      },
+      state);
   // The state as it was, unless bufferization gave it the destination's
   // buffer.
   if (output != destination && capacity > 0) {
@@ -111,6 +128,17 @@ int wrap_head_norm_rope(RuntimeState *state, const float *rows, float *output,
     std::fprintf(stderr, "wrap_head_norm_rope: null tensor or stream\n");
     return finish(-1);
   }
+  OP_PROFILE(
+      "ggml_head_norm_rope",
+      [&] {
+        char b[128];
+        std::snprintf(b, sizeof(b), "t=%lld,w=%lld,heads=%lld,rd=%lld,norm=%d",
+                      (long long)tokens, (long long)width,
+                      (long long)rope_heads, (long long)rotary_dim,
+                      norm ? 1 : 0);
+        return std::string(b);
+      },
+      state);
   return finish(hip_ggml_head_norm_rope(
       stream, rows, cos, sin, norm, norm_width, epsilon, scale, output, tokens,
       width, static_cast<int>(interleaved), rope_heads, rotary_dim));

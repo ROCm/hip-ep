@@ -26,6 +26,39 @@
 #include <utility>
 #include <vector>
 
+// Diagnostic only (HIPDNN_EP_PERF or HIPDNN_MATMUL_AUTOTUNE_LOG, off by
+// default): the wrapper route each distinct MatMulNBits shape takes, printed
+// once per process. The kernel library's own autotune log then names the
+// final configuration of the "kernel_lib" route. Plain arrays, no containers:
+// this file is also runtime bitcode.
+static void mnb_diag_route(const char *route, int64_t M, int64_t N, int64_t K,
+                           int64_t block_size) {
+  static const bool enabled =
+      hipdnn_ep_perf_enabled() ||
+      hipdnn_ep::env_enabled("HIPDNN_MATMUL_AUTOTUNE_LOG");
+  if (!enabled)
+    return;
+  static std::mutex mutex;
+  static const char *seenRoute[512];
+  static int64_t seenShape[512][3];
+  static int seen = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (int i = 0; i < seen; ++i)
+    if (seenRoute[i] == route && seenShape[i][0] == M && seenShape[i][1] == N &&
+        seenShape[i][2] == K)
+      return;
+  if (seen < 512) {
+    seenRoute[seen] = route;
+    seenShape[seen][0] = M;
+    seenShape[seen][1] = N;
+    seenShape[seen][2] = K;
+    ++seen;
+  }
+  std::fprintf(stderr, "[MNB-ROUTE] route=%s M=%lld N=%lld K=%lld block=%lld\n",
+               route, (long long)M, (long long)N, (long long)K,
+               (long long)block_size);
+}
+
 #define HIP_CHECK(cmd) HIP_CHECK_GOTO(cmd, cleanup)
 #define HIPBLAS_CHECK(cmd) HIPBLAS_CHECK_GOTO(cmd, cleanup)
 
@@ -851,6 +884,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
       (!zero_points || (zp_elem_size == 1 && pre_zp_u8)) &&
       hip_matmul_nbits_m1_smallk(stream, A, B, scales, pre_zp_u8, bias, output,
                                  N, K, block_size) == 0) {
+    mnb_diag_route("m1_smallk", M, N, K, block_size);
     result = 0;
     goto cleanup;
   }
@@ -897,6 +931,7 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
             hip_matmul_nbits_dp4a(stream, A, B, scales, pre_zp_u8, bias, output,
                                   M, N, K, block_size, a_qb, a_scale);
         if (rc == 0) {
+          mnb_diag_route("dp4a", M, N, K, block_size);
           result = 0;
           goto cleanup;
         }
@@ -982,13 +1017,16 @@ int run_matmul_nbits(RuntimeState *state, int op_state_slot, const void *A,
           static_cast<int>(K), static_cast<int>(block_size), A,
           /*lda=*/static_cast<int>(K), B, scales, zeros_fp16, output,
           /*ldc=*/static_cast<int>(N));
-      if (rc == 0)
+      if (rc == 0) {
+        mnb_diag_route("padrow_wmma", M, N, K, block_size);
         goto cleanup;
+      }
       RUNTIME_DEBUG_LOG("[REAL] matmul_nbits padrow wmma rc=%d, falling back\n",
                         rc);
     }
   }
 
+  mnb_diag_route("kernel_lib", M, N, K, block_size);
   HIP_CHECK(hip_matmul_nbits(stream, A, B, scales, zero_points, bias, output, M,
                              N, K, batch_count, bits, block_size, elem_size,
                              zp_elem_size, pre_zp_u8, pre_zp_fp16));
@@ -1094,8 +1132,12 @@ int wrap_matmul_nbits_group(
           stream, A, static_cast<int>(nseg), Bs, Ss, zps, Os, Ns, K, block_size,
           static_cast<int>(epilogue), /*quantize_a=*/0,
           const_cast<void *>(a_quant), const_cast<void *>(a_scale));
-      if (rc == 0)
+      if (rc == 0) {
+        mnb_diag_route(silu ? "group_dp4a_prequant_silu"
+                            : "group_dp4a_prequant",
+                       M, N0 + N1 + N2 + N3, K, block_size);
         return 0;
+      }
       RUNTIME_DEBUG_LOG(
           "[REAL] matmul_nbits_group dp4a rc=%d, running per segment\n", rc);
     }
@@ -1112,8 +1154,11 @@ int wrap_matmul_nbits_group(
             stream, A, static_cast<int>(nseg), Bs, Ss, zps, Os, Ns, K,
             block_size, static_cast<int>(epilogue), /*quantize_a=*/1, base,
             base + scale_off);
-        if (rc == 0)
+        if (rc == 0) {
+          mnb_diag_route(silu ? "group_dp4a_silu" : "group_dp4a", M,
+                         N0 + N1 + N2 + N3, K, block_size);
           return 0;
+        }
         RUNTIME_DEBUG_LOG(
             "[REAL] matmul_nbits_group dp4a rc=%d, running per segment\n", rc);
       }
@@ -1243,6 +1288,9 @@ int wrap_ggml_q40_matmul_nbits(RuntimeState *state, const void *activation,
       k <= 0 || k % 32 != 0 || batch_count <= 0 ||
       m > INT64_MAX / batch_count || op_state_slot < 0)
     return -1;
+  // Diagnostic CPU-only span (HIPDNN_EP_PERF only, no GPU marker): the whole
+  // prepared-weight lookup plus the inner matmul_nbits call it dispatches.
+  OP_PROFILE_CPU("ggml_q40_wrapper_cpu", state);
   const auto *runner = hipdnn_ep_state_get_ggml_q40_runner(state);
   void *stream = hipdnn_ep_state_get_stream(state);
   if (!runner || !runner->run || !stream)

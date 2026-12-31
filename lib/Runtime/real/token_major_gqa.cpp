@@ -6,6 +6,7 @@
 // Runtime wrapper of hip.token_major_gqa.
 
 #include "../hipdnn_ep_runtime.h"
+#include "../op_profile.h"
 #include "hip/token_major_gqa_abi.h"
 #include "hip_custom_kernels.h"
 
@@ -63,6 +64,23 @@ int wrap_token_major_gqa(
       std::fprintf(stderr, "error: wrap_token_major_gqa: null HIP stream\n");
       return -1;
     }
+    // Diagnostic marker (HIPDNN_EP_PERF only): the traversed capacity and the
+    // written-row bound the kernel receives.
+    OP_PROFILE(
+        "token_major_gqa",
+        [&] {
+          char b[192];
+          std::snprintf(b, sizeof(b),
+                        "b=%lld,q=%lld,hq=%lld,hkv=%lld,cap=%lld,d=%lld,"
+                        "dv=%lld,written=%lld,maxvis=%lld,sinks=%d",
+                        (long long)batchCount, (long long)queryTokens,
+                        (long long)queryHeads, (long long)kvHeads,
+                        (long long)cacheCapacity, (long long)headDimension,
+                        (long long)valueDimension, (long long)writtenRowCount,
+                        (long long)maxVisible, sinks ? 1 : 0);
+          return std::string(b);
+        },
+        state);
 
     // Scratch sized by the kernel library for this shape: the tile kernel's
     // parallel-block partials, and its visible-row lists when it gathers.

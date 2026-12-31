@@ -861,6 +861,13 @@ void MlirCustomOp::compute_with_output_allocator(
                                       .count();
     inference_state_->add_cpu_profile("[outer] Compute", outer_start_us,
                                       s.wall_ms);
+    // Diagnostic timestamps on the same steady_clock axis (HIPDNN_EP_PERF
+    // only), matching libhipep_backend's line for the GGML caller.
+    std::fprintf(stderr, "[PERF-TS] side=onnx enter_us=%.1f exit_us=%.1f\n",
+                 outer_start_us,
+                 std::chrono::duration<double, std::micro>(
+                     EpPerfTimer::clock::now().time_since_epoch())
+                     .count());
     // Resolve the per-op table AFTER the timing window closes (see the
     // flush_op_profile contract -- keeps the resolve cost out of wall_ms).
     inference_state_->flush_op_profile();
