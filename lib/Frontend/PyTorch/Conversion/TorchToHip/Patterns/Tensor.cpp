@@ -168,6 +168,42 @@ class ToDtypeLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+// Replaces `op` with one hip.cast of `input` to the op's result type, or with
+// `input` itself when it already has that type.
+LogicalResult replaceWithCast(Operation *op, Value torchInput, Value input,
+                              const TypeConverter &converter,
+                              ConversionPatternRewriter &rewriter) {
+  Value torchResult = op->getResult(0);
+  auto source = dyn_cast<RankedTensorType>(input.getType());
+  auto result = converter.convertType<RankedTensorType>(torchResult);
+  if (!source || !result ||
+      (source.hasStaticShape() && !getStaticElementCount(source)) ||
+      source.getShape() != result.getShape())
+    return rewriter.notifyMatchFailure(op, "requires matching shapes");
+  Type from = cast<Torch::ValueTensorType>(torchInput.getType()).getDtype();
+  Type target = cast<Torch::ValueTensorType>(torchResult.getType()).getDtype();
+  if (from != target && !hasExpressibleSignedness(from, target))
+    return rewriter.notifyMatchFailure(
+        op, "unsigned integer casts need signedness the IR cannot carry");
+
+  if (source == result) {
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
+  Type to = result.getElementType();
+  std::optional<int64_t> code = hip::pytorch::getCastCode(to);
+  if (!code)
+    return rewriter.notifyMatchFailure(op, "unsupported cast target type");
+  Location loc = op->getLoc();
+  Value init = hip::pytorch::emptyLike(rewriter, loc, input, to);
+  rewriter.replaceOp(
+      op, emitCast(rewriter, loc, *ctxOrFailure, input, init, *code));
+  return success();
+}
+
 class PrimsCastLowering
     : public OpConversionPattern<Torch::PrimsConvertElementTypeOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -175,44 +211,34 @@ class PrimsCastLowering
   LogicalResult
   matchAndRewrite(Torch::PrimsConvertElementTypeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value input = adaptor.getA();
-    auto source = dyn_cast<RankedTensorType>(input.getType());
-    auto result =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!source || !result ||
-        (source.hasStaticShape() && !getStaticElementCount(source)) ||
-        source.getShape() != result.getShape())
-      return rewriter.notifyMatchFailure(op, "requires matching shapes");
-    Type to = result.getElementType();
     Type torchDtype =
         cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
-    Type sourceTorchDtype =
-        cast<Torch::ValueTensorType>(op.getA().getType()).getDtype();
-    if (!hasExpressibleSignedness(sourceTorchDtype, torchDtype))
-      return rewriter.notifyMatchFailure(
-          op, "unsigned integer casts need signedness the IR cannot carry");
-
     int64_t dtype;
     if (!matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) ||
         dtype != static_cast<int64_t>(Torch::getScalarTypeForType(torchDtype)))
       return rewriter.notifyMatchFailure(op,
                                          "requires a matching constant dtype");
-    if (source == result) {
-      rewriter.replaceOp(op, input);
-      return success();
-    }
-    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
-    if (failed(ctxOrFailure))
-      return failure();
-    Value context = *ctxOrFailure;
-    std::optional<int64_t> code = hip::pytorch::getCastCode(to);
-    if (!code)
-      return rewriter.notifyMatchFailure(op, "unsupported cast target type");
-    Location loc = op.getLoc();
-    Value init = hip::pytorch::emptyLike(rewriter, loc, input, to);
-    rewriter.replaceOp(op,
-                       emitCast(rewriter, loc, context, input, init, *code));
-    return success();
+    return replaceWithCast(op, op.getA(), adaptor.getA(), *getTypeConverter(),
+                           rewriter);
+  }
+};
+
+// aten.type_as reads only the dtype of `other`, never its values or shape.
+class TypeAsLowering : public OpConversionPattern<Torch::AtenTypeAsOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenTypeAsOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type target =
+        cast<Torch::BaseTensorType>(op.getOther().getType()).getOptionalDtype();
+    if (!target ||
+        target !=
+            cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype())
+      return rewriter.notifyMatchFailure(
+          op, "requires the result to have the dtype of other");
+    return replaceWithCast(op, op.getSelf(), adaptor.getSelf(),
+                           *getTypeConverter(), rewriter);
   }
 };
 
@@ -606,11 +632,12 @@ namespace mlir::hip::pytorch {
 
 void populateTensorPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter) {
-  patterns.add<ToDtypeLowering<Torch::AtenToDtypeOp>,
-               ToDtypeLowering<Torch::Aten_ToCopyOp>, PrimsCastLowering,
-               ToDeviceLowering, ViewLowering<Torch::AtenViewOp>,
-               ViewLowering<Torch::AtenReshapeOp>, PermuteLowering,
-               TransposeLowering>(converter, patterns.getContext());
+  patterns
+      .add<ToDtypeLowering<Torch::AtenToDtypeOp>,
+           ToDtypeLowering<Torch::Aten_ToCopyOp>, PrimsCastLowering,
+           TypeAsLowering, ToDeviceLowering, ViewLowering<Torch::AtenViewOp>,
+           ViewLowering<Torch::AtenReshapeOp>, PermuteLowering,
+           TransposeLowering>(converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch
