@@ -345,6 +345,23 @@ def DecomposeConvTransposePass
   ];
 }
 
+def UnpackAttentionInputsPass
+    : Pass<"hip-unpack-attention-inputs", "mlir::func::FuncOp"> {
+  let summary = "Separate the packed Q, K and V of hip.multi_head_attention";
+  let description = [{
+    Rewrites a `hip.multi_head_attention` whose key packs K and V
+    ([B, S, N, 2, H]) or whose query packs Q, K and V ([B, S, N, 3, H]) to
+    separate [B, S, N * H] operands, the form the runtime kernel reads. One
+    `hip.transpose` moves the pack axis to the front, and each part is a
+    contiguous `tensor.extract_slice` of the result.
+
+    N and H must be static; B and S may be dynamic. Other forms are left
+    unchanged. On the rocMLIR path the pass must run after the fusion, since a
+    rocMLIR attention kernel reads the packed operand itself.
+  }];
+  let dependentDialects = ["mlir::tensor::TensorDialect"];
+}
+
 def RecognizeNearestUpsamplePass
     : Pass<"hip-recognize-nearest-upsample", "mlir::func::FuncOp"> {
   let summary = "Replace a nearest upsample written as reshapes, broadcasts "

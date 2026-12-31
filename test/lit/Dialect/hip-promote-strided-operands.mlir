@@ -861,3 +861,40 @@ func.func @unknown_origin_input_copied(
                     outs(%out : memref<1x8xf16, strided<[8, 1]>>)
   return
 }
+
+// ----------------------------------------------------------------------------
+// One part of a packed attention operand whose pack axis is in front (see
+// hip-unpack-attention-inputs) is one packed block at any batch and sequence
+// length. The copy runs only when hip.is_contiguous fails, so the attention
+// reads the part in place.
+// ----------------------------------------------------------------------------
+// CHECK-LABEL: func.func @attention_reads_packed_part_in_place
+// CHECK:         %[[SV:.*]] = memref.subview
+// CHECK:         %[[TMP:.*]] = memref.alloc({{.*}}) : memref<?x?x320xf16>
+// CHECK:         %[[DENSE:.*]] = hip.is_contiguous %[[SV]] {alignment = 16 : i64}
+// CHECK:         scf.if
+// CHECK-NEXT:      memref.copy %[[SV]], %[[TMP]]
+// CHECK-NEXT:    }
+// CHECK-NOT:     memref.copy
+// CHECK:         %[[ALIAS:.*]] = hip.contiguous_alias %[[SV]]
+// CHECK:         %[[V:.*]] = arith.select %[[DENSE]], %[[ALIAS]], %[[TMP]] : memref<?x?x320xf16>
+// CHECK:         hip.multi_head_attention({{.*}}) ins(%{{.*}}, %{{.*}}, %[[V]] :
+func.func @attention_reads_packed_part_in_place(
+    %ctx: !hip.context,
+    %q: memref<?x?x320xf16>,
+    %k: memref<?x?x320xf16>,
+    %out: memref<?x?x320xf16>,
+    %b: index,
+    %s: index) {
+  %kv = memref.alloc(%b, %s) : memref<2x?x?x320xf16>
+  %v = memref.subview %kv[1, 0, 0, 0][1, %b, %s, 320][1, 1, 1, 1]
+      : memref<2x?x?x320xf16>
+        to memref<?x?x320xf16, strided<[?, 320, 1], offset: ?>>
+  hip.multi_head_attention(%ctx)
+    ins(%q, %k, %v : memref<?x?x320xf16>, memref<?x?x320xf16>,
+                     memref<?x?x320xf16, strided<[?, 320, 1], offset: ?>>)
+    outs(%out : memref<?x?x320xf16>)
+    {num_heads = 8 : i64, mask_filter_value = -1.000000e+04 : f32,
+     scale = 0.000000e+00 : f32, unidirectional = 0 : i64}
+  return
+}

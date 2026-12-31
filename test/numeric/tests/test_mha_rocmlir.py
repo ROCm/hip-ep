@@ -36,10 +36,11 @@ kernel differs by design.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import ml_dtypes
 import numpy as np
+import onnxruntime as ort
 import pytest
 from onnx import helper, numpy_helper
 
@@ -97,6 +98,8 @@ class Form:
     causal: bool = False
     # The sequence dimensions are symbolic in the model.
     dynamic_sequence: bool = False
+    # The batch dimension is symbolic in the model.
+    dynamic_batch: bool = False
 
     @property
     def keys(self) -> int:
@@ -238,6 +241,10 @@ FORMS = {
 RUNTIME_FORMS = {
     "dynamic_sequence": Form(dynamic_sequence=True),
     "dynamic_sequence_causal": Form(dynamic_sequence=True, causal=True),
+    "dynamic_sequence_packed_qkv": Form(dynamic_sequence=True, layout="packed_qkv"),
+    "dynamic_sequence_packed_kv": Form(
+        dynamic_sequence=True, seq_kv=6, layout="packed_kv"
+    ),
     # The operation leaves its last query unmasked, the kernel's causal mask
     # does not, so the two agree only for as many queries as keys.
     "causal_more_keys_than_queries": Form(seq_q=4, seq_kv=6, causal=True),
@@ -264,10 +271,11 @@ def _hip_runtime_gap(form: Form, dtype: np.dtype) -> str | None:
     """
     if dtype != F16:
         return "only f16"
-    if form.layout != "separate":
-        return "only separate rank-3 query, key and value"
-    if form.bias or form.mask or form.attention_bias:
-        return "no projection bias, key_padding_mask or attention_bias"
+    # hip-unpack-attention-inputs separates packed operands for the runtime.
+    if form.layout == "split_heads":
+        return "no key and value split into heads"
+    if form.attention_bias:
+        return "no attention_bias"
     if form.hidden_v != form.hidden:
         return "value and query of one hidden size only"
     if form.causal and form.keys != form.seq_q:
@@ -327,12 +335,16 @@ def _tensors(form: Form, dtype: np.dtype) -> dict[str, np.ndarray]:
 
 
 def _symbolic(form: Form, name: str, shape: list[int]) -> list:
-    """`shape` with the sequence dimensions named when the form asks so."""
-    if not form.dynamic_sequence:
+    """`shape` with the batch and sequence dimensions named when the form asks so."""
+    if not (form.dynamic_sequence or form.dynamic_batch):
         return shape
-    axis = {"query": 1, "key": 1, "value": 1, "output": 1}[name]
-    symbol = "S" if name in ("query", "output") else "T"
-    return [symbol if i == axis else dim for i, dim in enumerate(shape)]
+    assert name in ("query", "key", "value", "output")
+    symbolic = list(shape)
+    if form.dynamic_batch:
+        symbolic[0] = "B"
+    if form.dynamic_sequence:
+        symbolic[1] = "S" if name in ("query", "output") else "T"
+    return symbolic
 
 
 _NODE_INPUTS = ["query", "key", "value", "bias", "key_padding_mask", "attention_bias"]
@@ -426,9 +438,10 @@ def _reference_model(form: Form, dtype: np.dtype, tensors: dict[str, np.ndarray]
         initializers.append(numpy_helper.from_array(np.array(values, np.int64), name))
         return name
 
-    def unpack(packed: str, parts: list[str], seq: int):
-        """[B, seq, N, len(parts), H] -> one [B, seq, N * H] per part."""
-        shape = constant(packed + "_shape", [form.batch, seq, form.hidden])
+    def unpack(packed: str, parts: list[str]):
+        """[B, L, N, len(parts), H] -> one [B, L, N * H] per part."""
+        # 0 copies the batch and the sequence length of the input.
+        shape = constant(packed + "_shape", [0, 0, form.hidden])
         for index, part in enumerate(parts):
             nodes.append(
                 helper.make_node(
@@ -457,9 +470,9 @@ def _reference_model(form: Form, dtype: np.dtype, tensors: dict[str, np.ndarray]
         wiring[part] = f"{part}_joined"
 
     if form.layout == "packed_qkv":
-        unpack(wiring["query"], ["query", "key", "value"], form.seq_q)
+        unpack(wiring["query"], ["query", "key", "value"])
     elif form.layout == "packed_kv":
-        unpack(wiring["key"], ["key", "value"], form.keys)
+        unpack(wiring["key"], ["key", "value"])
     elif form.layout == "split_heads" and form.hidden_v != form.hidden:
         # Joined K and V would take the projection bias, split ones do not.
         assert not form.bias
@@ -887,6 +900,39 @@ class TestRuntimeAttention:
         """A form the kernel does not take stays on the HIP runtime kernel."""
         attention.check(form, F16, in_kernel=False)
 
+    @pytest.mark.parametrize("layout", ["packed_qkv", "packed_kv"])
+    def test_packed_dynamic_shapes_in_one_session(
+        self, attention, model_runner, tmp_path, layout
+    ):
+        """A packed operand with a symbolic batch and sequence length, run at
+        growing and shrinking shapes in one session without CPU fallback."""
+        form = Form(layout=layout, dynamic_batch=True, dynamic_sequence=True)
+        # (batch, queries, keys); a packed query has as many keys as queries.
+        shapes = [(2, 8, 6), (1, 8, 6), (5, 16, 12), (3, 4, 9)]
+        model = _model(form, F16, _tensors(form, F16))
+        path = tmp_path / "packed_dynamic.onnx"
+        path.write_bytes(model.SerializeToString())
+
+        attention._fusion.start()
+        session = model_runner.backend.create_session(str(path))
+        for batch, seq_q, seq_kv in shapes:
+            sample = replace(
+                form,
+                batch=batch,
+                seq_q=seq_q,
+                seq_kv=seq_kv if layout == "packed_kv" else None,
+            )
+            tensors = _tensors(sample, F16)
+            reference = ort.InferenceSession(
+                _reference_model(sample, F16, tensors).SerializeToString(),
+                providers=["CPUExecutionProvider"],
+            )
+            actual = session.run(None, tensors)
+            expected = reference.run(None, tensors)
+            compare_outputs(actual, expected, **_TOLERANCE[F16])
+        if attention._fusion.active:
+            attention._assert_placement(in_kernel=False)
+
     @pytest.mark.parametrize("form", GQA_FORMS.values(), ids=GQA_FORMS.keys())
     def test_gqa_form_stays_on_runtime(self, attention, form):
         """A form that is imported as hip.gqa runs on its runtime kernel, on
@@ -1026,7 +1072,7 @@ class TestScoresAndMasks:
         attention = _Attention(model_runner, rocmlir_fusion)
         limits = dict(atol=1e-2, rtol=1e-2, cos_threshold=0.999)
         if not rocmlir_fusion.active:
-            # The HIP runtime kernel, which does not run a key padding mask.
+            # The HIP runtime kernel.
             gap = _hip_runtime_gap(form, dtype)
             try:
                 actual, expected = attention._run(form, dtype, tensors)
