@@ -437,6 +437,10 @@ struct RuntimeState {
   // allocation of `bytes` can be retried; returns the bytes freed, 0 when
   // nothing more can be freed. Synchronizes the state stream.
   size_t (*qmoe_expert_cache_reclaim)(RuntimeState *state, size_t bytes);
+  // Set when the last hip-qmoe-next-router guess ran, and read and cleared by
+  // the offloaded wrap_qmoe it feeds: a skipped guess leaves its logits
+  // unwritten.
+  bool qmoe_guess_ready;
   bool qmoe_expert_cache_busy;
 
   // KV mirror (real/kv_mirror.cpp). The table is borrowed from the caller and

@@ -113,7 +113,10 @@ struct MatMulNBitsOpLowering : public ConvertOpToLLVMPattern<MatMulNBitsOp> {
     };
 
     FailureOr<LLVM::LLVMFuncOp> funcOp = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapMatMulNBits, paramTypes, i32Type);
+        rewriter, module,
+        op->hasAttr(kQMoEGuessAttrName) ? kWrapMatMulNBitsQMoEGuess
+                                        : kWrapMatMulNBits,
+        paramTypes, i32Type);
     if (failed(funcOp)) {
       return failure();
     }

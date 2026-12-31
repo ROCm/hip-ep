@@ -59,6 +59,9 @@ static CompilationConfig load_config(PassContext *ctx) {
   // Only an explicit zero disables this correctness pass.
   config.resolvePoolDomainConflicts =
       ctx->get_provider_option("resolve_pool_domain_conflicts") != "0";
+  const auto qmoe_prefetch = ctx->get_provider_option("qmoe_expert_prefetch_k");
+  config.qmoeExpertPrefetch =
+      !qmoe_prefetch.has_value() || std::atoll(qmoe_prefetch->c_str()) != 0;
 
   // Single compile option selecting the per-model artifact format.
   //   "LLVM_IR" (default) -> OS-portable LLVM IR (.bc), JIT-loaded by the EP.
@@ -114,7 +117,9 @@ static CompilationConfig load_config(PassContext *ctx) {
             << (epctxExport ? " (EPContext export -> constants file)"
                             : " (streaming default)")
             << "; qmoeExpertOffload="
-            << (config.qmoeExpertOffload ? "true" : "false");
+            << (config.qmoeExpertOffload ? "true" : "false")
+            << "; qmoeExpertPrefetch="
+            << (config.qmoeExpertPrefetch ? "true" : "false");
 
   return config;
 }

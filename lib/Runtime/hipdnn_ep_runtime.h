@@ -2159,6 +2159,20 @@ int wrap_matmul_nbits(
     int64_t zp_elem_size,    // zero_points element size: 1=uint8 packed, 2=fp16
     int64_t scale_elem_size); // scales element size in bytes: 2=fp16, 4=fp32
 
+// wrap_matmul_nbits for the next router that hip-qmoe-next-router clones onto
+// an offloaded hip.qmoe's input. Its logits only feed that op's guess at the
+// next node's experts, so it does nothing when the expert cache would not use
+// the guess: resident experts, no pinned host copies, or
+// qmoe_expert_prefetch_k 0. The op reads the guess only if this call ran.
+int wrap_matmul_nbits_qmoe_guess(RuntimeState *state, int op_state_slot,
+                                 const void *A, const void *B,
+                                 const void *scales, const void *zero_points,
+                                 const void *g_idx, const void *bias,
+                                 void *output, int64_t M, int64_t N, int64_t K,
+                                 int64_t batch_count, int64_t bits,
+                                 int64_t block_size, int64_t elem_size,
+                                 int64_t zp_elem_size, int64_t scale_elem_size);
+
 // MatMulNBits (no zero points / g_idx / bias) whose [rows, branches * hidden]
 // output is the sigmoid feature gate of a HyperConnectionPreMix, fused:
 //   output[r, h] = reduction_scale *
@@ -2333,11 +2347,15 @@ int wrap_dequantize_linear(
 // are disk-resident constant indices (-1 for an absent bias), and `node` is
 // this call's position among the num_nodes offloaded QMoE calls. When all of
 // their experts fit in device memory, each node uploads its tables once;
-// otherwise experts are served from a bounded slot cache.
+// otherwise experts are served from a bounded slot cache. next_router_probs
+// (nullable) holds node + 1's router logits on this call's input, [num_tokens,
+// num_experts] with router_probs' element type; the slot cache copies the
+// experts of its top-k that it lacks while this call computes.
 typedef struct {
   int64_t constants[6]; // fc1 weights, scales, bias, fc2 weights, scales, bias
   int64_t node;
   int64_t num_nodes;
+  const void *next_router_probs;
 } hipdnn_qmoe_offload_t;
 
 int wrap_qmoe(

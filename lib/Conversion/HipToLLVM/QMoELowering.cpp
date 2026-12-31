@@ -245,19 +245,25 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    routedScaleVal,
                                    routingNormEpsVal};
     if (offload) {
-      // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes.
+      // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes, then
+      // the next_router_probs pointer in the ninth 8-byte slot.
       SmallVector<int64_t, 8> fields(diskIndices.begin(), diskIndices.end());
       fields.push_back(offloadNode[0]);
       fields.push_back(offloadNode[1]);
-      auto arrType = LLVM::LLVMArrayType::get(i64Type, fields.size());
+      auto arrType = LLVM::LLVMArrayType::get(i64Type, fields.size() + 1);
       Value info = LLVM::AllocaOp::create(rewriter, loc, ptrType, arrType,
                                           createI64Const(1), 8);
-      for (auto [i, field] : llvm::enumerate(fields)) {
-        Value slot = LLVM::GEPOp::create(
+      auto slotAt = [&](size_t i) {
+        return LLVM::GEPOp::create(
             rewriter, loc, ptrType, i64Type, info,
             ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
-        LLVM::StoreOp::create(rewriter, loc, createI64Const(field), slot);
-      }
+      };
+      for (auto [i, field] : llvm::enumerate(fields))
+        LLVM::StoreOp::create(rewriter, loc, createI64Const(field), slotAt(i));
+      Value nextRouterPtr =
+          extractOptionalMemRefPtr(adaptor.getNextRouterProbs(), rewriter, loc);
+      LLVM::StoreOp::create(rewriter, loc, nextRouterPtr,
+                            slotAt(fields.size()));
       for (size_t i = 0; i < diskIndices.size(); ++i) {
         args[4 + i] = LLVM::ZeroOp::create(rewriter, loc, ptrType);
       }

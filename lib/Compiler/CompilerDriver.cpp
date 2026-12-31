@@ -682,6 +682,7 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::kDefaultExternalizeMinNumElements;
   tailOpts.skipConstantData = options.skip_constant_data;
   tailOpts.qmoeExpertOffload = options.qmoe_expert_offload;
+  tailOpts.qmoeExpertPrefetch = options.qmoe_expert_prefetch;
   tailOpts.resolvePoolDomainConflicts = options.resolve_pool_domain_conflicts;
   // The EP injects a FileSystem and keeps the importer's memory-backed
   // initializers alive for the whole compile.

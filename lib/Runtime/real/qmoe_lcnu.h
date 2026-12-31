@@ -197,11 +197,13 @@ public:
     stats.total_demand += stats.distinct;
   }
 
+  // Slots with a nonzero `skip` entry are never victims.
   bool selectVictims(int64_t layer, int64_t pool_slots,
                      const std::vector<int> &node_pool,
                      const std::vector<int32_t> &key_slot,
                      const std::vector<uint8_t> &demanded, size_t count,
-                     std::vector<int32_t> &victims) {
+                     std::vector<int32_t> &victims,
+                     const std::vector<uint8_t> *skip = nullptr) {
     victims.clear();
     if (count == 0) {
       return true;
@@ -239,7 +241,8 @@ public:
           continue;
         }
         const int32_t slot = key_slot[score.key];
-        if (slot < 0 || (owner == layer && demanded[score.key - base])) {
+        if (slot < 0 || (skip && (*skip)[slot]) ||
+            (owner == layer && demanded[score.key - base])) {
           continue;
         }
         cutoff = addCandidate({distance, score.key, slot}, count);
