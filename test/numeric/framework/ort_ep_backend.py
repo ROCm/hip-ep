@@ -128,10 +128,18 @@ class OrtEpBackend(Backend):
             )
         return ep_device
 
-    def create_session(self, model_path: str) -> ort.InferenceSession:
-        """Session for tests that need IO binding instead of :meth:`run`."""
+    def create_session(
+        self, model_path: str, *, optimize: bool = True
+    ) -> ort.InferenceSession:
+        """Session for tests that need IO binding instead of :meth:`run`.
+
+        ``optimize=False`` turns off ORT's graph rewrites, so the graph reaches
+        the EP as the importer wrote it.
+        """
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        if not optimize:
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         opts.add_provider_for_devices([self._ep_device], dict(self._provider_options))
         return ort.InferenceSession(model_path, sess_options=opts)
@@ -140,8 +148,10 @@ class OrtEpBackend(Backend):
         self,
         model_path: str,
         inputs: list[np.ndarray],
+        *,
+        optimize: bool = True,
     ) -> list[np.ndarray]:
-        sess = self.create_session(model_path)
+        sess = self.create_session(model_path, optimize=optimize)
         input_dict = {sess.get_inputs()[i].name: inp for i, inp in enumerate(inputs)}
         outputs = sess.run(None, input_dict)
         del sess
