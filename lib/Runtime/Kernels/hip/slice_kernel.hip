@@ -33,7 +33,6 @@
 #include "hip_custom_kernels.h"
 #include "debug_log.h"
 
-#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -218,30 +217,36 @@ extern "C" int hip_slice(void *stream, const void *input, void *output,
                            "num_out=%lld\n",
                            hip_dtype, rank, (long long)num_output_elements);
 
+  // A slice moves elements without looking at them: launch on an unsigned
+  // type of the element's size, so every dtype of 1, 2, 4 or 8 bytes works
+  // (u8 / bool masks included).
+  auto launch = [&](auto zero) {
+    using T = decltype(zero);
+    (void)hipGetLastError();
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<T>), dim3(grid_size),
+                       dim3(kBlockSize), 0, hip_stream,
+                       static_cast<const T *>(input), static_cast<T *>(output),
+                       p, num_output_elements);
+  };
   switch (hip_dtype) {
+  case HIP_DTYPE_UINT8:
+  case HIP_DTYPE_INT8:
+  case HIP_DTYPE_BOOL:
+    launch(uint8_t{});
+    break;
   case HIP_DTYPE_FLOAT16:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<__half>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const __half *>(input),
-                       static_cast<__half *>(output), p, num_output_elements);
+  case HIP_DTYPE_BFLOAT16:
+  case HIP_DTYPE_INT16:
+  case HIP_DTYPE_UINT16:
+    launch(uint16_t{});
     break;
   case HIP_DTYPE_FLOAT32:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<float>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const float *>(input),
-                       static_cast<float *>(output), p, num_output_elements);
-    break;
   case HIP_DTYPE_INT32:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<int32_t>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int32_t *>(input),
-                       static_cast<int32_t *>(output), p, num_output_elements);
+    launch(uint32_t{});
     break;
   case HIP_DTYPE_INT64:
-    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_slice_kernel<int64_t>),
-                       dim3(grid_size), dim3(kBlockSize), 0, hip_stream,
-                       static_cast<const int64_t *>(input),
-                       static_cast<int64_t *>(output), p, num_output_elements);
+  case HIP_DTYPE_FLOAT64:
+    launch(uint64_t{});
     break;
   default:
     fprintf(stderr, "[custom_kernels] hip_slice: unsupported dtype=%d\n",
@@ -284,11 +289,6 @@ __device__ __forceinline__ int64_t slice_dynamic_k1_load(const IndexT *data) {
 
 template <typename T> __device__ __forceinline__ T slice_dynamic_zero() {
   return T(0);
-}
-
-template <>
-__device__ __forceinline__ __half slice_dynamic_zero<__half>() {
-  return __float2half(0.0f);
 }
 
 template <typename T, typename IndexT>
@@ -448,10 +448,17 @@ extern "C" int hip_slice_dynamic_k1(
       !input_shape_host || !output_shape_host ||
       (axes_num_elements != 0 && !axes) ||
       (steps_num_elements != 0 && !steps) ||
-      (data_hip_dtype != HIP_DTYPE_FLOAT16 &&
+      (data_hip_dtype != HIP_DTYPE_UINT8 &&
+       data_hip_dtype != HIP_DTYPE_BOOL &&
+       data_hip_dtype != HIP_DTYPE_INT8 &&
+       data_hip_dtype != HIP_DTYPE_FLOAT16 &&
+       data_hip_dtype != HIP_DTYPE_BFLOAT16 &&
+       data_hip_dtype != HIP_DTYPE_INT16 &&
+       data_hip_dtype != HIP_DTYPE_UINT16 &&
        data_hip_dtype != HIP_DTYPE_FLOAT32 &&
        data_hip_dtype != HIP_DTYPE_INT32 &&
-       data_hip_dtype != HIP_DTYPE_INT64) ||
+       data_hip_dtype != HIP_DTYPE_INT64 &&
+       data_hip_dtype != HIP_DTYPE_FLOAT64) ||
       (index_hip_dtype != HIP_DTYPE_INT32 &&
        index_hip_dtype != HIP_DTYPE_INT64)) {
     fprintf(stderr, "[custom_kernels] hip_slice_dynamic_k1: invalid argument\n");
@@ -481,41 +488,38 @@ extern "C" int hip_slice_dynamic_k1(
   (void)hipGetLastError();
 
   const int grid = static_cast<int>(grid_size);
-  if (data_hip_dtype == HIP_DTYPE_FLOAT16) {
+  // The copy never looks at element values, so one instantiation per element
+  // size covers every dtype of that size (u8 masks, bf16, f64, ...).
+  auto launch_k1 = [&](auto zero) {
+    using T = decltype(zero);
     if (index_hip_dtype == HIP_DTYPE_INT32)
-      launch_slice_dynamic_k1_typed<__half, int32_t>(
+      launch_slice_dynamic_k1_typed<T, int32_t>(
           hip_stream, input, starts, ends, axes, steps, output, layout,
           num_output_elements, grid);
     else
-      launch_slice_dynamic_k1_typed<__half, int64_t>(
+      launch_slice_dynamic_k1_typed<T, int64_t>(
           hip_stream, input, starts, ends, axes, steps, output, layout,
           num_output_elements, grid);
-  } else if (data_hip_dtype == HIP_DTYPE_FLOAT32) {
-    if (index_hip_dtype == HIP_DTYPE_INT32)
-      launch_slice_dynamic_k1_typed<float, int32_t>(
-          hip_stream, input, starts, ends, axes, steps, output, layout,
-          num_output_elements, grid);
-    else
-      launch_slice_dynamic_k1_typed<float, int64_t>(
-          hip_stream, input, starts, ends, axes, steps, output, layout,
-          num_output_elements, grid);
-  } else if (data_hip_dtype == HIP_DTYPE_INT32) {
-    if (index_hip_dtype == HIP_DTYPE_INT32)
-      launch_slice_dynamic_k1_typed<int32_t, int32_t>(
-          hip_stream, input, starts, ends, axes, steps, output, layout,
-          num_output_elements, grid);
-    else
-      launch_slice_dynamic_k1_typed<int32_t, int64_t>(
-          hip_stream, input, starts, ends, axes, steps, output, layout,
-          num_output_elements, grid);
-  } else if (index_hip_dtype == HIP_DTYPE_INT32) {
-    launch_slice_dynamic_k1_typed<int64_t, int32_t>(
-        hip_stream, input, starts, ends, axes, steps, output, layout,
-        num_output_elements, grid);
-  } else {
-    launch_slice_dynamic_k1_typed<int64_t, int64_t>(
-        hip_stream, input, starts, ends, axes, steps, output, layout,
-        num_output_elements, grid);
+  };
+  switch (data_hip_dtype) {
+  case HIP_DTYPE_UINT8:
+  case HIP_DTYPE_INT8:
+  case HIP_DTYPE_BOOL:
+    launch_k1(uint8_t{});
+    break;
+  case HIP_DTYPE_FLOAT16:
+  case HIP_DTYPE_BFLOAT16:
+  case HIP_DTYPE_INT16:
+  case HIP_DTYPE_UINT16:
+    launch_k1(uint16_t{});
+    break;
+  case HIP_DTYPE_FLOAT32:
+  case HIP_DTYPE_INT32:
+    launch_k1(uint32_t{});
+    break;
+  default:
+    launch_k1(uint64_t{});
+    break;
   }
 
   const hipError_t error = hipGetLastError();
