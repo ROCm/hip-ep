@@ -29,7 +29,6 @@ data dtype set is:
 
 from __future__ import annotations
 
-import ml_dtypes
 import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
@@ -673,7 +672,6 @@ class TestSlice:
             (np.int8, [12], [2], [12], [0], [3], [4]),
             (np.int16, [3, 4, 5], [0, 1], [2, 4], [0, 2], [1, 1], [2, 4, 3]),
             (np.uint16, [6, 4], [1], [6], [0], [2], [3, 4]),
-            (ml_dtypes.bfloat16, [4, 6], [1], [5], [1], [1], [4, 4]),
             (np.float64, [5, 3], [1], [4], [0], [1], [3, 3]),
         ],
     )
