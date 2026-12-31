@@ -69,7 +69,7 @@ module {
   // Test 4: dynamic result shape with a non-constant shape input -- the
   // fold path bails (no compile-time shape attr AND result is dynamic)
   // and the dynamic pattern reads each dynamic result dim with
-  // tensor.extract + index_cast, then fills on the device with hip.expand
+  // synchronized readback + index_cast, then fills on the device with hip.expand
   // of a rank-0 fill. A tensor.splat here would bufferize to host loops
   // storing into GPU-pool memory.
   func.func @test_constant_of_shape_dynamic(%shape: tensor<2xi64>) -> tensor<?x?xf32> {
@@ -80,11 +80,9 @@ module {
     // CHECK-NOT: onnx.ConstantOfShape
     // CHECK-NOT: tensor.splat
     // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
-    // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
-    // CHECK-DAG: %[[E0:.*]] = tensor.extract %[[SHAPE]][%[[C0]]] : tensor<2xi64>
+    // CHECK-DAG: %[[E0:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
     // CHECK-DAG: %[[D0:.*]] = arith.index_cast %[[E0]] : i64 to index
-    // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-    // CHECK-DAG: %[[E1:.*]] = tensor.extract %[[SHAPE]][%[[C1]]] : tensor<2xi64>
+    // CHECK-DAG: %[[E1:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
     // CHECK-DAG: %[[D1:.*]] = arith.index_cast %[[E1]] : i64 to index
     // CHECK: %[[S:.*]] = tensor.empty() : tensor<f32>
     // CHECK: %[[F:.*]] = linalg.fill ins(%[[ZERO]] : f32) outs(%[[S]] : tensor<f32>) -> tensor<f32>
@@ -96,7 +94,7 @@ module {
 
   // Test 5: partially dynamic result with custom int value attribute --
   // the static dim is encoded in the result type and only the dynamic
-  // dim gets a tensor.extract.
+  // dim gets a synchronized readback.
   func.func @test_constant_of_shape_partial_dynamic(%shape: tensor<2xi64>) -> tensor<3x?xi64> {
     // CHECK-LABEL: func.func @test_constant_of_shape_partial_dynamic
     // CHECK-SAME: (%[[CTX:.*]]: !hip.context, %[[SHAPE:.*]]: tensor<2xi64>)
@@ -107,8 +105,7 @@ module {
     // CHECK-NOT: onnx.ConstantOfShape
     // CHECK-NOT: tensor.splat
     // CHECK-DAG: %[[VAL:.*]] = arith.constant 42 : i64
-    // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-    // CHECK-DAG: %[[E1:.*]] = tensor.extract %[[SHAPE]][%[[C1]]] : tensor<2xi64>
+    // CHECK-DAG: %[[E1:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
     // CHECK-DAG: %[[D1:.*]] = arith.index_cast %[[E1]] : i64 to index
     // CHECK: %[[F:.*]] = linalg.fill ins(%[[VAL]] : i64) outs(%{{.*}} : tensor<i64>) -> tensor<i64>
     // CHECK: %[[I:.*]] = tensor.empty(%[[D1]]) : tensor<3x?xi64>
@@ -129,8 +126,7 @@ module {
     // CHECK-NOT: onnx.ConstantOfShape
     // CHECK-NOT: tensor.splat
     // CHECK-DAG: %[[VAL:.*]] = arith.constant true
-    // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
-    // CHECK-DAG: %[[E0:.*]] = tensor.extract %[[SHAPE]][%[[C0]]] : tensor<1xi64>
+    // CHECK-DAG: %[[E0:.*]] = hip.readback_scalar(%[[CTX]], %{{.*}} : tensor<i64>) -> i64
     // CHECK-DAG: %[[D0:.*]] = arith.index_cast %[[E0]] : i64 to index
     // CHECK: %[[F:.*]] = linalg.fill ins(%[[VAL]] : i1) outs(%{{.*}} : tensor<i1>) -> tensor<i1>
     // CHECK: %[[I:.*]] = tensor.empty(%[[D0]]) : tensor<?xi1>
