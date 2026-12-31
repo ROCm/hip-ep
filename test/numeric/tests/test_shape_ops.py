@@ -806,6 +806,11 @@ class TestSlice:
             (np.int64, [10], [100], [-100], [0], [-3], [4]),
             # Two axes with mixed signs: rows 4..1, columns 1 and 3.
             (np.int32, [5, 6], [4, 1], [0, 5], [0, 1], [-1, 2], [4, 2]),
+            # 1-byte dtypes on both the single-axis (k1) and multi-axis paths.
+            (np.uint8, [3, 8], [-2], [1], [1], [-2], [3, 3]),
+            (np.uint8, [5, 6], [4, 1], [0, 5], [0, 1], [-1, 2], [4, 2]),
+            (np.bool_, [3, 8], [-2], [1], [1], [-2], [3, 3]),
+            (np.bool_, [5, 6], [4, 1], [0, 5], [0, 1], [-1, 2], [4, 2]),
         ],
     )
     def test_slice_negative_step_runtime(
@@ -823,7 +828,11 @@ class TestSlice:
             constant_indices=False,
         )
         rng = np.random.default_rng(506)
-        if np.issubdtype(dtype, np.integer):
+        if dtype == np.bool_:
+            x = rng.integers(0, 2, shape).astype(np.bool_)
+        elif np.issubdtype(dtype, np.unsignedinteger):
+            x = rng.integers(0, np.iinfo(dtype).max, shape, dtype=dtype, endpoint=True)
+        elif np.issubdtype(dtype, np.integer):
             x = rng.integers(-50, 50, shape, dtype=dtype)
         else:
             x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
@@ -912,8 +921,9 @@ class TestSlice:
         actual, expected = model_runner.run_sample(model, feeds)
         compare_outputs(actual, expected, atol=0)
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.uint8, np.bool_])
     @pytest.mark.parametrize("index_dtype", [np.int32, np.int64])
-    def test_slice_negative_graph_indices(self, model_runner, index_dtype):
+    def test_slice_negative_graph_indices(self, model_runner, dtype, index_dtype):
         """Graph-input indices with negative bounds, axes, and steps.
 
         Constants would be folded or widened before wrap_slice. Negative
@@ -926,7 +936,7 @@ class TestSlice:
         starts, ends, axes, steps = [-1, -1], [-5, -7], [-2, -1], [-1, -1]
         out_shape = [4, 6]
         model, _ = _make_slice_model(
-            np.float32,
+            dtype,
             shape,
             starts,
             ends,
@@ -937,13 +947,74 @@ class TestSlice:
             index_dtype=index_dtype,
         )
         rng = np.random.default_rng(505)
-        x = rng.uniform(-2.0, 2.0, shape).astype(np.float32)
+        if dtype == np.bool_:
+            x = rng.integers(0, 2, shape).astype(np.bool_)
+        elif np.issubdtype(dtype, np.unsignedinteger):
+            x = rng.integers(0, np.iinfo(dtype).max, shape, dtype=dtype, endpoint=True)
+        else:
+            x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
         feeds = [
             x,
             np.array(starts, dtype=index_dtype),
             np.array(ends, dtype=index_dtype),
             np.array(axes, dtype=index_dtype),
             np.array(steps, dtype=index_dtype),
+        ]
+        actual, expected = model_runner.run_sample(model, feeds)
+        compare_outputs(actual, expected, atol=0)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.bool_])
+    @pytest.mark.parametrize(
+        "shape,starts,ends,axes,steps",
+        [
+            ([4, 64], [3], [9], [1], [1]),
+            ([4, 64], [5], [5], [1], [1]),
+            ([16, 64], [2, 3], [5, 9], [0, 1], [1, 1]),
+            ([16, 64], [2, 3], [2, 9], [0, 1], [1, 1]),
+        ],
+        ids=["k1_short", "k1_empty", "two_axis_short", "two_axis_empty"],
+    )
+    def test_slice_zero_fill_one_byte(
+        self, model_runner, dtype, shape, starts, ends, axes, steps
+    ):
+        """Empty or shorter-than-allocated 1-byte slice zeroes the tail.
+
+        Runtime axes leave the output buffer at the full input extent, so
+        reducing with ReduceSum produces the same scalar for the logical
+        slice and the zero-padded buffer, while any unwritten tail changes
+        the sum.
+        """
+        names = ["starts", "ends", "axes", "steps"]
+        k = len(starts)
+        model = make_model_from_nodes(
+            [
+                helper.make_node("Slice", ["x", *names], ["s"]),
+                helper.make_node("Cast", ["s"], ["f"], to=TensorProto.FLOAT),
+                helper.make_node("ReduceSum", ["f", "all"], ["y"], keepdims=0),
+            ],
+            [
+                helper.make_tensor_value_info("x", np_to_onnx_type(dtype), shape),
+                *[
+                    helper.make_tensor_value_info(n, TensorProto.INT64, [k])
+                    for n in names
+                ],
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [])],
+            initializers=[
+                numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "all")
+            ],
+        )
+        rng = np.random.default_rng(507)
+        if dtype == np.bool_:
+            x = rng.integers(0, 2, shape).astype(np.bool_)
+        else:
+            x = rng.integers(0, 256, shape, dtype=dtype)
+        feeds = [
+            x,
+            np.array(starts, dtype=np.int64),
+            np.array(ends, dtype=np.int64),
+            np.array(axes, dtype=np.int64),
+            np.array(steps, dtype=np.int64),
         ]
         actual, expected = model_runner.run_sample(model, feeds)
         compare_outputs(actual, expected, atol=0)
