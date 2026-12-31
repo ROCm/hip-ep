@@ -132,9 +132,12 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                            : HIPDNN_EP_QMOE_ROUTING_SOFTMAX);
 
     Value expertOperands[] = {
-        op.getFc1ExpertsWeights(), op.getFc1Scales(), op.getFc1ExpertsBias(),
-        op.getFc2ExpertsWeights(), op.getFc2Scales(), op.getFc2ExpertsBias()};
-    SmallVector<int64_t, 6> diskIndices;
+        op.getFc1ExpertsWeights(), op.getFc1Scales(),    op.getFc1ExpertsBias(),
+        op.getFc2ExpertsWeights(), op.getFc2Scales(),    op.getFc2ExpertsBias(),
+        op.getFc1ZeroPoints(),     op.getFc2ZeroPoints()};
+    // wrap_qmoe argument position of each expertOperands entry.
+    constexpr size_t kExpertArgs[] = {4, 5, 6, 7, 8, 9, 13, 14};
+    SmallVector<int64_t, 8> diskIndices;
     int numPresent = 0;
     int numDisk = 0;
     for (Value operand : expertOperands) {
@@ -160,7 +163,7 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
     if (offload &&
         (numDisk != numPresent || !offloadNode || offloadNode.size() != 2)) {
       return op.emitOpError("expert offload needs every fc1/fc2 weight, scale, "
-                            "and bias disk-resident and a "
+                            "bias, and zero point disk-resident and a "
                             "hip.expert_offload_node attribute");
     }
 
@@ -245,8 +248,8 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
                                    routedScaleVal,
                                    routingNormEpsVal};
     if (offload) {
-      // Layout of hipdnn_qmoe_offload_t: constants[6], node, num_nodes.
-      SmallVector<int64_t, 8> fields(diskIndices.begin(), diskIndices.end());
+      // Layout of hipdnn_qmoe_offload_t: constants[8], node, num_nodes.
+      SmallVector<int64_t, 10> fields(diskIndices.begin(), diskIndices.end());
       fields.push_back(offloadNode[0]);
       fields.push_back(offloadNode[1]);
       auto arrType = LLVM::LLVMArrayType::get(i64Type, fields.size());
@@ -259,7 +262,9 @@ struct QMoEOpLowering : public ConvertOpToLLVMPattern<QMoEOp> {
         LLVM::StoreOp::create(rewriter, loc, createI64Const(field), slot);
       }
       for (size_t i = 0; i < diskIndices.size(); ++i) {
-        args[4 + i] = LLVM::ZeroOp::create(rewriter, loc, ptrType);
+        if (diskIndices[i] >= 0) {
+          args[kExpertArgs[i]] = LLVM::ZeroOp::create(rewriter, loc, ptrType);
+        }
       }
       args.push_back(info);
     } else {

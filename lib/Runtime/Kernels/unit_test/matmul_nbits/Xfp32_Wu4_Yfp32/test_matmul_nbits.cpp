@@ -668,11 +668,12 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     HIP_CHECK(hipMemcpy(device_packed, packed.data(), packed.size(), hipMemcpyHostToDevice));
     if (c.route == 1) {
       HIP_CHECK(hipMalloc(&zero_u8, d.zeros.size()));
-      hip_matmul_nbits_unpack_zp_u8(stream, device_packed, zero_u8, c.N, groups);
+      HIP_CHECK(static_cast<hipError_t>(
+          hip_matmul_nbits_unpack_zp_u8(stream, device_packed, zero_u8, c.N, groups)));
     } else {
-      hip_matmul_nbits_convert_zp_fp16(stream, device_packed, dZ, c.N, groups);
+      HIP_CHECK(static_cast<hipError_t>(
+          hip_matmul_nbits_convert_zp_fp16(stream, device_packed, dZ, c.N, groups)));
     }
-    HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipStreamSynchronize(stream));
     HIP_CHECK(hipFree(device_packed));
   }

@@ -3972,18 +3972,19 @@ HIP_KERNEL_API int hip_matmul_nbits_silu_mul(void* stream, const void* gate,
  *   dst_*:     GPU output buffer, caller-allocated
  *   N:         output rows
  *   groups_k:  K / block_size (round-up)
+ *   returns:   0, or the hipError_t of a failed launch; dst is then unwritten
  */
-HIP_KERNEL_API void hip_matmul_nbits_unpack_zp_u8(
+HIP_KERNEL_API int hip_matmul_nbits_unpack_zp_u8(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k);
 /* Same as above but for the bits=2 packing (4 group zero_points per byte,
  * [N, ceil(groups_k/4)] packed input). */
-HIP_KERNEL_API void hip_matmul_nbits_unpack_zp_u8_2bit(
+HIP_KERNEL_API int hip_matmul_nbits_unpack_zp_u8_2bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k);
 /* Same as above but for the bits=3 packing (continuous per-row 3-bit stream,
  * [N, ceil(groups_k*3/8)] packed input). */
-HIP_KERNEL_API void hip_matmul_nbits_unpack_zp_u8_3bit(
+HIP_KERNEL_API int hip_matmul_nbits_unpack_zp_u8_3bit(
     void* stream, const void* zp_packed, void* dst_u8, int N, int groups_k);
-HIP_KERNEL_API void hip_matmul_nbits_convert_zp_fp16(
+HIP_KERNEL_API int hip_matmul_nbits_convert_zp_fp16(
     void* stream, const void* zp_packed, void* dst_fp16, int N, int groups_k);
 
 /* Flat fp32 -> fp16 cast for a MatMulNBits `scales` buffer ([N, num_groups_k],

@@ -717,11 +717,12 @@ static bool runOne(const Case& c, int idx, const hipdnn_ep_test::timing::RankRow
     HIP_CHECK(hipMemcpy(device_packed, packed.data(), packed.size(), hipMemcpyHostToDevice));
     if (c.route == 1) {
       HIP_CHECK(hipMalloc(&zero_u8, d.zeros.size()));
-      hip_matmul_nbits_unpack_zp_u8(stream, device_packed, zero_u8, c.N, groups);
+      HIP_CHECK(static_cast<hipError_t>(
+          hip_matmul_nbits_unpack_zp_u8(stream, device_packed, zero_u8, c.N, groups)));
     } else {
-      hip_matmul_nbits_convert_zp_fp16(stream, device_packed, dZ, c.N, groups);
+      HIP_CHECK(static_cast<hipError_t>(
+          hip_matmul_nbits_convert_zp_fp16(stream, device_packed, dZ, c.N, groups)));
     }
-    HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipStreamSynchronize(stream));
     HIP_CHECK(hipFree(device_packed));
   }
@@ -2704,6 +2705,61 @@ static int runCustom(const sweep::Case& c) {
   return sweep::runOne(c, /*idx=*/0) ? 0 : 1;
 }
 
+namespace zp_unpack {
+
+// Every packing is an LSB-first bit stream per row, padded to a byte. The row
+// counts exceed what gfx12 accepts as the y size of a launch grid.
+static int run() {
+  using Launch = int (*)(void*, const void*, void*, int, int);
+  const struct { const char* name; int bits; Launch launch; bool fp16; } packings[] = {
+      {"u2_to_u8", 2, hip_matmul_nbits_unpack_zp_u8_2bit, false},
+      {"u3_to_u8", 3, hip_matmul_nbits_unpack_zp_u8_3bit, false},
+      {"u4_to_u8", 4, hip_matmul_nbits_unpack_zp_u8, false},
+      {"u4_to_fp16", 4, hip_matmul_nbits_convert_zp_fp16, true}};
+  const struct { int rows, groups; } shapes[] = {{70001, 1}, {70001, 5}, {201088, 90}};
+  constexpr size_t kGuard = 64;
+  int cases = 0, failed = 0;
+  std::mt19937 rng(4242);
+  for (const auto& p : packings)
+    for (const auto& s : shapes) {
+      const size_t stride = (static_cast<size_t>(s.groups) * p.bits + 7) / 8;
+      const size_t count = static_cast<size_t>(s.rows) * s.groups;
+      const size_t bytes = count * (p.fp16 ? sizeof(__half) : 1);
+      std::vector<uint8_t> packed(s.rows * stride), out(bytes + kGuard);
+      for (auto& b : packed) b = static_cast<uint8_t>(rng());
+      void *src = nullptr, *dst = nullptr;
+      HIP_CHECK(hipMalloc(&src, packed.size()));
+      HIP_CHECK(hipMalloc(&dst, out.size()));
+      HIP_CHECK(hipMemcpy(src, packed.data(), packed.size(), hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemset(dst, 0xFF, out.size()));
+      const int rc = p.launch(nullptr, src, dst, s.rows, s.groups);
+      HIP_CHECK(hipDeviceSynchronize());
+      HIP_CHECK(hipMemcpy(out.data(), dst, out.size(), hipMemcpyDeviceToHost));
+      HIP_CHECK(hipFree(src));
+      HIP_CHECK(hipFree(dst));
+      const auto* half = reinterpret_cast<const __half*>(out.data());
+      size_t bad = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const uint8_t* row = &packed[i / s.groups * stride];
+        const size_t bit = i % s.groups * p.bits;
+        unsigned v = row[bit / 8];
+        if (bit / 8 + 1 < stride) v |= static_cast<unsigned>(row[bit / 8 + 1]) << 8;
+        v = (v >> (bit % 8)) & ((1u << p.bits) - 1);
+        bad += p.fp16 ? half_to_float(half[i]) != static_cast<float>(v) : out[i] != v;
+      }
+      for (size_t i = bytes; i < out.size(); ++i) bad += out[i] != 0xFF;
+      ++cases;
+      if (rc != 0 || bad != 0) {
+        ++failed;
+        std::printf("FAIL zp_unpack %s N%d_G%d rc=%d mismatches=%zu\n", p.name, s.rows, s.groups, rc, bad);
+      }
+    }
+  std::printf("Zero-point unpack: %d cases, %d failed\n", cases, failed);
+  return failed != 0;
+}
+
+}  // namespace zp_unpack
+
 static int runMain(int argc, char* argv[]) {
   if (argc == 2 && std::strcmp(argv[1], "--list-configs") == 0) {
     for (int cfg = 0; cfg < hip_matmul_nbits_u4_wmma_config_count(); ++cfg) {
@@ -2818,6 +2874,7 @@ static int runMain(int argc, char* argv[]) {
   const int frac_zp_rc = frac_zp::run();
   const int smallm_rc = smallm_dense::run();
   const int group_rc = group::run();
+  const int zp_unpack_rc = zp_unpack::run();
   // Last: it fills the device for a moment.
   int oom_rc = 0;
   const char* oom = std::getenv("HIPDNN_UT_SCRATCH_OOM");
@@ -2830,7 +2887,8 @@ static int runMain(int argc, char* argv[]) {
   else
     oom_rc = scratch_oom::run();
   return sweep_rc != 0 || dp4a_rc != 0 || forced_rc != 0 || frac_zp_rc != 0 ||
-                 smallm_rc != 0 || group_rc != 0 || oom_rc != 0
+                 smallm_rc != 0 || group_rc != 0 || zp_unpack_rc != 0 ||
+                 oom_rc != 0
              ? 1
              : 0;
 }

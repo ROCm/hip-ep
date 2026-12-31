@@ -41,7 +41,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
-#include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
@@ -57,8 +56,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#define DEBUG_TYPE "hip-externalize-constants"
 
 namespace mlir {
 namespace hip {
@@ -448,9 +445,6 @@ private:
       Operation *op = qmoe.getOperation();
       qmoes.push_back(qmoe);
       groups.insert(op);
-      if (qmoe.getFc1ZeroPoints() || qmoe.getFc2ZeroPoints()) {
-        rejected.insert(op);
-      }
       for (OpOperand &operand : qmoe->getOpOperands()) {
         if (!qmoe.isExpertOperand(operand)) {
           continue;
@@ -475,14 +469,14 @@ private:
     for (Operation *op : rejected) {
       rejectedGroups.insert(groups.getLeaderValue(op));
     }
-    SmallVector<Type, 6> layout;
+    SmallVector<Type, 8> layout;
     SmallVector<Operation *> carriers;
     bool uniform = true;
     for (hip::QMoEOp qmoe : qmoes) {
       if (rejectedGroups.contains(groups.getLeaderValue(qmoe.getOperation()))) {
         continue;
       }
-      SmallVector<Type, 6> types;
+      SmallVector<Type, 8> types;
       for (OpOperand &operand : qmoe->getOpOperands()) {
         if (qmoe.isExpertOperand(operand)) {
           types.push_back(operand.get().getType());
@@ -498,8 +492,10 @@ private:
     if (uniform) {
       offloadedQMoEExperts.insert(carriers.begin(), carriers.end());
     } else {
-      LLVM_DEBUG(llvm::dbgs() << "hip.qmoe expert layouts differ; expert "
-                                 "offload disabled for every hip.qmoe\n");
+      // MLIR drops warning diagnostics when the context has no handler, as in
+      // the EP.
+      llvm::errs() << "warning: hip.qmoe expert layouts differ; expert offload "
+                      "is disabled and all expert tables stay in GPU memory\n";
     }
   }
 
