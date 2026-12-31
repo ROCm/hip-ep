@@ -70,6 +70,10 @@ module.
   A 1D convolution (and transposed convolution) lowers as the 2D one over a
   unit height: the input and weight gain that axis, the window attributes gain
   a neutral leading entry, and the result collapses back to NCL.
+  A `matmul` broadcasts its batches like `numpy.matmul` and is one `hip.matmul`.
+  That op repeats only a right operand, so one right matrix for several left ones
+  folds the batches into rows without a copy. One left matrix for several right
+  ones is expanded or multiplied as `B^T @ A^T`, whichever writes less memory.
   Broadcast and reduction shapes are validated through the HIP dialect's
   `inferBroadcastShape` and `inferReductionShape` in `HipShapeUtils`; see
   [hip-shape-inference.md](hip-shape-inference.md).
