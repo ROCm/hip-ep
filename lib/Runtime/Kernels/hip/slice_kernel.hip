@@ -33,7 +33,6 @@
 #include "hip_custom_kernels.h"
 #include "debug_log.h"
 
-#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -232,6 +231,7 @@ extern "C" int hip_slice(void *stream, const void *input, void *output,
   switch (hip_dtype) {
   case HIP_DTYPE_UINT8:
   case HIP_DTYPE_INT8:
+  case HIP_DTYPE_BOOL:
     launch(uint8_t{});
     break;
   case HIP_DTYPE_FLOAT16:
@@ -289,11 +289,6 @@ __device__ __forceinline__ int64_t slice_dynamic_k1_load(const IndexT *data) {
 
 template <typename T> __device__ __forceinline__ T slice_dynamic_zero() {
   return T(0);
-}
-
-template <>
-__device__ __forceinline__ __half slice_dynamic_zero<__half>() {
-  return __float2half(0.0f);
 }
 
 template <typename T, typename IndexT>
@@ -454,6 +449,7 @@ extern "C" int hip_slice_dynamic_k1(
       (axes_num_elements != 0 && !axes) ||
       (steps_num_elements != 0 && !steps) ||
       (data_hip_dtype != HIP_DTYPE_UINT8 &&
+       data_hip_dtype != HIP_DTYPE_BOOL &&
        data_hip_dtype != HIP_DTYPE_INT8 &&
        data_hip_dtype != HIP_DTYPE_FLOAT16 &&
        data_hip_dtype != HIP_DTYPE_BFLOAT16 &&
@@ -508,6 +504,7 @@ extern "C" int hip_slice_dynamic_k1(
   switch (data_hip_dtype) {
   case HIP_DTYPE_UINT8:
   case HIP_DTYPE_INT8:
+  case HIP_DTYPE_BOOL:
     launch_k1(uint8_t{});
     break;
   case HIP_DTYPE_FLOAT16:

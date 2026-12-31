@@ -33,7 +33,7 @@ import numpy as np
 import pytest
 from onnx import TensorProto, helper, numpy_helper
 
-from framework.comparator import compare_outputs
+from framework.comparator import bitwise_equal, compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
 
 
@@ -708,7 +708,7 @@ class TestSlice:
         if steps is not None:
             feeds.append(np.array(steps, dtype=np.int64))
         actual, expected = model_runner.run_sample(model, feeds)
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     @pytest.mark.parametrize(
         "dtype,shape,starts,ends,axes,steps,out_shape",
@@ -760,7 +760,7 @@ class TestSlice:
         else:
             x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float16])
     def test_slice_flip_of_view_joined(self, model_runner, dtype):
@@ -844,7 +844,7 @@ class TestSlice:
             np.array(steps, dtype=np.int64),
         ]
         actual, expected = model_runner.run_sample(model, feeds)
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     # Constant negative-step slices over static inputs are resolved at compile
     # time (ONNX negative-index and clamping rules) into a positive-step view
@@ -891,7 +891,7 @@ class TestSlice:
             x = rng.uniform(-2.0, 2.0, shape).astype(dtype)
         actual, expected = model_runner.run_sample(model, [x])
         assert actual[0].shape == tuple(out_shape)
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     def test_slice_negative_indices(self, model_runner):
         """Negative start/end with positive step -- runtime path, fp16."""
@@ -919,7 +919,7 @@ class TestSlice:
             np.array(steps, dtype=np.int64),
         ]
         actual, expected = model_runner.run_sample(model, feeds)
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     @pytest.mark.parametrize("dtype", [np.float32, np.uint8, np.bool_])
     @pytest.mark.parametrize("index_dtype", [np.int32, np.int64])
@@ -961,7 +961,7 @@ class TestSlice:
             np.array(steps, dtype=index_dtype),
         ]
         actual, expected = model_runner.run_sample(model, feeds)
-        compare_outputs(actual, expected, atol=0)
+        assert bitwise_equal(actual[0], expected[0]), "slice output is not bit-exact"
 
     @pytest.mark.parametrize("dtype", [np.uint8, np.bool_])
     @pytest.mark.parametrize(
@@ -1017,7 +1017,7 @@ class TestSlice:
             np.array(steps, dtype=np.int64),
         ]
         actual, expected = model_runner.run_sample(model, feeds)
-        compare_outputs(actual, expected, atol=0)
+        compare_outputs(actual, expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("seq_len,total_len", [(1, 20), (3, 12), (7, 7)])
     def test_slice_mask_tail_by_sequence_length(self, model_runner, seq_len, total_len):
