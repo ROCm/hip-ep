@@ -8,6 +8,11 @@
 #include "hip/Dialect/Hip/IR/RuntimeAccessOpInterface.h"
 
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
+// LLVM 076bd55e20 moved populateCeilFloorDivExpandOpsPatterns out of
+// Arith/Transforms/Passes.h; older LLVMs still declare it there.
+#if __has_include("mlir/Conversion/ArithCommon/CeilFloorDivExpansion.h")
+#include "mlir/Conversion/ArithCommon/CeilFloorDivExpansion.h"
+#endif
 #include "mlir/Dialect/Bufferization/Transforms/BufferViewFlowAnalysis.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
