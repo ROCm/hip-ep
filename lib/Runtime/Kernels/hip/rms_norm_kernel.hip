@@ -387,13 +387,23 @@ __global__ void hip_rms_norm_steps_kernel(const TI *__restrict__ input,
   }
 }
 
+// Elements 2 * i and 2 * i + 1 of a scale row. The f16 row is 4-byte aligned
+// (rms_can_vectorize).
+__device__ __forceinline__ float2 rms_load_pair(const __half *p, int i) {
+  return __half22float2(reinterpret_cast<const __half2 *>(p)[i]);
+}
+__device__ __forceinline__ float2 rms_load_pair(const float *p, int i) {
+  return make_float2(p[2 * i], p[2 * i + 1]);
+}
+
 // One logical wave per narrow row, eight rows per block. The shuffle tree
 // reproduces the original 256-thread VEC2 reduction: unused lanes contributed
 // zero, then offsets64/32 (width256) or32 (width128) joined each lane's pairs.
 // Keep loaded pairs in registers for the output pass; no block barriers/LDS.
-template <int NORM>
+// The scale is f16, or f32 when it multiplied the norm in fp32.
+template <int NORM, typename TS = __half>
 __device__ __forceinline__ void hip_rms_norm_narrow_device(
-    const __half *__restrict__ input, const __half *__restrict__ scale,
+    const __half *__restrict__ input, const TS *__restrict__ scale,
     __half *__restrict__ output, int64_t outer, int64_t scale_rows,
     float epsilon) {
   static_assert(NORM == 128 || NORM == 256, "narrow VEC2 reduction width");
@@ -406,8 +416,7 @@ __device__ __forceinline__ void hip_rms_norm_narrow_device(
   if (row >= outer)
     return;
   const __half2 *x = reinterpret_cast<const __half2 *>(input + row * NORM);
-  const __half2 *g = reinterpret_cast<const __half2 *>(
-      scale + (scale_rows == 1 ? 0 : row % scale_rows) * NORM);
+  const TS *g = scale + (scale_rows == 1 ? 0 : row % scale_rows) * NORM;
   __half2 *y = reinterpret_cast<__half2 *>(output + row * NORM);
   float2 values[kPairsPerLane];
   float partial[kPairsPerLane];
@@ -431,7 +440,7 @@ __device__ __forceinline__ void hip_rms_norm_narrow_device(
   const float inv_rms = rsqrtf(sumsq / static_cast<float>(NORM) + epsilon);
 #pragma unroll
   for (int i = 0; i < kPairsPerLane; ++i) {
-    float2 gain = __half22float2(g[lane + i * kWave]);
+    const float2 gain = rms_load_pair(g, lane + i * kWave);
     float2 result;
     result.x = values[i].x * inv_rms * gain.x;
     result.y = values[i].y * inv_rms * gain.y;
@@ -439,10 +448,10 @@ __device__ __forceinline__ void hip_rms_norm_narrow_device(
   }
 }
 
-template <int NORM>
+template <int NORM, typename TS = __half>
 __global__ __launch_bounds__(256)
 void hip_rms_norm_narrow_kernel(const __half *__restrict__ input,
-                                const __half *__restrict__ scale,
+                                const TS *__restrict__ scale,
                                 __half *__restrict__ output, int64_t outer,
                                 int64_t scale_rows, float epsilon) {
   hip_rms_norm_narrow_device<NORM>(input, scale, output, outer, scale_rows,
@@ -723,6 +732,32 @@ static bool rms_narrow_enabled() {
   return supported;
 }
 
+// Whether f16 rows of this width take the one-wave-per-row kernel.
+static bool rms_takes_narrow(int64_t outer, int64_t norm_size) {
+  return outer >= 128 && (norm_size == 128 || norm_size == 256) &&
+         rms_narrow_enabled();
+}
+
+template <typename TS>
+static void launch_rms_norm_narrow(hipStream_t stream, const void *input,
+                                   const void *scale, void *output,
+                                   int64_t outer, int64_t norm_size,
+                                   int64_t scale_rows, float epsilon) {
+  const dim3 grid(static_cast<unsigned int>((outer + 7) / 8));
+  const dim3 block(kRmsNormBlockSize);
+  auto *x = static_cast<const __half *>(input);
+  auto *g = static_cast<const TS *>(scale);
+  auto *y = static_cast<__half *>(output);
+  if (norm_size == 128)
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_narrow_kernel<128, TS>),
+                       grid, block, 0, stream, x, g, y, outer, scale_rows,
+                       epsilon);
+  else
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_narrow_kernel<256, TS>),
+                       grid, block, 0, stream, x, g, y, outer, scale_rows,
+                       epsilon);
+}
+
 // All three tensors share hip_dtype: the packed and narrow fast paths live here.
 static int hip_rms_norm_uniform(void *stream, const void *input,
                                 const void *scale, void *output, int64_t outer,
@@ -756,9 +791,7 @@ static int hip_rms_norm_uniform(void *stream, const void *input,
       hip_dtype, (long long)outer, (long long)norm_size, (long long)scale_rows,
       epsilon, vec2 ? "yes" : "no");
 
-  const bool narrow = vec2 && outer >= 128 &&
-                      (norm_size == 128 || norm_size == 256) &&
-                      rms_narrow_enabled();
+  const bool narrow = vec2 && rms_takes_narrow(outer, norm_size);
   CUSTOM_KERNELS_DEBUG_LOG(
       "[custom_kernels] rms_narrow: dtype=%d outer=%lld width=%lld "
       "scale_rows=%lld vec2=%d narrow=%d\n",
@@ -766,22 +799,8 @@ static int hip_rms_norm_uniform(void *stream, const void *input,
       (int)vec2, (int)narrow);
   if (hip_dtype == HIP_DTYPE_FLOAT16) {
     if (narrow) {
-      dim3 narrow_grid(static_cast<unsigned int>((outer + 7) / 8));
-      if (norm_size == 128) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_narrow_kernel<128>),
-                           narrow_grid, block, 0, hip_stream,
-                           static_cast<const __half *>(input),
-                           static_cast<const __half *>(scale),
-                           static_cast<__half *>(output), outer, scale_rows,
-                           epsilon);
-      } else {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_narrow_kernel<256>),
-                           narrow_grid, block, 0, hip_stream,
-                           static_cast<const __half *>(input),
-                           static_cast<const __half *>(scale),
-                           static_cast<__half *>(output), outer, scale_rows,
-                           epsilon);
-      }
+      launch_rms_norm_narrow<__half>(hip_stream, input, scale, output, outer,
+                                     norm_size, scale_rows, epsilon);
     } else if (vec2) {
       hipLaunchKernelGGL(HIP_KERNEL_NAME(hip_rms_norm_kernel<__half, __half,
                                                              __half, true>),
@@ -862,7 +881,8 @@ void launch_gated_block(hipStream_t stream, dim3 grid, dim3 block, bool silu,
 
 } // namespace
 
-// Any other FP16/FP32 combination: the scalar body with a type per tensor.
+// Any other FP16/FP32 combination: the scalar body with a type per tensor,
+// or the narrow kernel for an f16 norm with an f32 scale.
 static int hip_rms_norm_mixed(void *stream, const void *input,
                               const void *scale, void *output, int64_t outer,
                               int64_t norm_size, int64_t scale_rows,
@@ -877,6 +897,19 @@ static int hip_rms_norm_mixed(void *stream, const void *input,
   }
   hipStream_t hip_stream = static_cast<hipStream_t>(stream);
   (void)hipGetLastError();
+  if (input_dtype == HIP_DTYPE_FLOAT16 && scale_dtype == HIP_DTYPE_FLOAT32 &&
+      output_dtype == HIP_DTYPE_FLOAT16 &&
+      rms_can_vectorize(input, scale, output, norm_size) &&
+      rms_takes_narrow(outer, norm_size)) {
+    launch_rms_norm_narrow<float>(hip_stream, input, scale, output, outer,
+                                  norm_size, scale_rows, epsilon);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+      fprintf(stderr,
+              "[custom_kernels] hip_rms_norm narrow launch failed: %s\n",
+              hipGetErrorString(err));
+    return static_cast<int>(err);
+  }
   bool supported = false;
   rms_with_elem(input_dtype, [&](auto ti) {
     rms_with_elem(scale_dtype, [&](auto ts) {

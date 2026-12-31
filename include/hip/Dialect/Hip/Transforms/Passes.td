@@ -475,6 +475,13 @@ def FoldLayerNormPass
     without round_steps all-f16: that kernel rounds its result once. A
     residual whose dynamic extents are not proven equal stays separate.
 
+    A fully static chain folds when it is a written-out RMSNormalization of an
+    f16 tensor: x is widened to f32, the normalized value is rounded to f16
+    and its one reader multiplies it by a per-channel scale, in f16 or in f32
+    between two more casts. It becomes the hip.rms_norm on f16 tensors that a
+    RMSNormalization node lowers to, which rounds once, after the scale, so a
+    last place may differ from the separate ops.
+
     Only f16 and f32 LayerNorm chains with a static normalized dimension and a
     scalar constant epsilon fold; an intermediate with other users stays for
     them. The pass runs in the shared ONNX->HIP head right after

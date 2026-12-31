@@ -3132,7 +3132,9 @@ HIP_KERNEL_API int hip_group_norm_qdq(
  *
  * When all three dtypes are FLOAT16 it automatically uses a packed __half2
  * body when norm_size is even and all three pointers are 4-byte aligned;
- * otherwise it falls back to scalar. Mixed dtypes take the scalar body.
+ * otherwise it falls back to scalar. Mixed dtypes take the scalar body,
+ * except an FP16 norm with an FP32 scale at the widths of the one-wave-per-row
+ * kernel, which has a variant for it.
  */
 HIP_KERNEL_API int hip_rms_norm(
     void* stream,
