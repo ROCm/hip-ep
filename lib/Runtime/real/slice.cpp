@@ -62,6 +62,7 @@ static int slice_hipdnn_to_hip_dtype(int64_t hipdnn_type) {
   case HIPDNN_EP_DATATYPE_INT8:
     return HIP_DTYPE_INT8;
   case HIPDNN_EP_DATATYPE_UINT8:
+  case HIPDNN_EP_DATATYPE_FLOAT8E4M3FN:
     return HIP_DTYPE_UINT8;
   case HIPDNN_EP_DATATYPE_INT16:
     return HIP_DTYPE_INT16;

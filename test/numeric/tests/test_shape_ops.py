@@ -668,6 +668,7 @@ class TestSlice:
             # takes the same path. A runtime-bounded Slice of a u8 / bool
             # [1, T] frame mask is what needs the 1-byte types.
             (np.uint8, [1, 16], [3], [11], [1], [1], [1, 8]),
+            (np.uint8, [4, 8], [1, 2], [3, 6], [0, 1], [1, 1], [2, 4]),
             (np.bool_, [1, 16], [3], [11], [1], [1], [1, 8]),
             (np.int8, [12], [2], [12], [0], [3], [4]),
             (np.int16, [3, 4, 5], [0, 1], [2, 4], [0, 2], [1, 1], [2, 4, 3]),
