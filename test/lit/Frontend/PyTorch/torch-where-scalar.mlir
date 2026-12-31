@@ -126,3 +126,28 @@ func.func @table_transformer_cross_mask(%1173: !torch.vtensor<[1,1,15,1],i1>, %1
   %1269 = torch.aten.add.Tensor %1268, %1181, %int1_1590 : !torch.vtensor<[1,8,15,625],f32>, !torch.vtensor<[1,1,15,625],f32>, !torch.int -> !torch.vtensor<[1,8,15,625],f32>
   return %1269 : !torch.vtensor<[1,8,15,625],f32>
 }
+
+// -----
+
+// The importer writes the Python scalar True as aten.Int.bool.
+// CHECK-LABEL: func.func @bool_scalar(
+// CHECK: %[[ONE:.*]] = hip.constant {value = dense<1.000000e+00> : tensor<f32>} : tensor<f32>
+// CHECK: hip.where({{.*}}, %[[ONE]] : tensor<2x8xi1>, tensor<2x8xf32>, tensor<f32>)
+func.func @bool_scalar(%mask: !torch.vtensor<[2,8],i1>, %x: !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[2,8],f32> {
+  %true = torch.constant.bool true
+  %one = torch.aten.Int.bool %true : !torch.bool -> !torch.int
+  %r = torch.aten.where.ScalarOther %mask, %x, %one : !torch.vtensor<[2,8],i1>, !torch.vtensor<[2,8],f32>, !torch.int -> !torch.vtensor<[2,8],f32>
+  return %r : !torch.vtensor<[2,8],f32>
+}
+
+// -----
+
+// Unlike FP32, FP16 overflows to infinity in PyTorch.
+// CHECK-LABEL: func.func @half_overflow(
+// CHECK: %[[INF:.*]] = hip.constant {value = dense<0xFC00> : tensor<f16>} : tensor<f16>
+// CHECK: hip.where({{.*}}, %[[INF]] : tensor<2x8xi1>, tensor<2x8xf16>, tensor<f16>)
+func.func @half_overflow(%mask: !torch.vtensor<[2,8],i1>, %x: !torch.vtensor<[2,8],f16>) -> !torch.vtensor<[2,8],f16> {
+  %lowest = torch.constant.float -3.4028234663852886E+38
+  %r = torch.aten.where.ScalarOther %mask, %x, %lowest : !torch.vtensor<[2,8],i1>, !torch.vtensor<[2,8],f16>, !torch.float -> !torch.vtensor<[2,8],f16>
+  return %r : !torch.vtensor<[2,8],f16>
+}
