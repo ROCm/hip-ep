@@ -22,7 +22,8 @@ make clean
 `test_gqa_decode.cpp`'s `main()` has 19 named categorical situations (real
 models -- gpt-oss-20b full/sliding/smooth, llama-3.1-8b, llama-3.2-1b,
 qwen2.5-14b, phi-3-mini full/sliding (d=96), Mistral-Small-4 absorbed latent
-attention (HpG 32, d=320) with separate and with shared K/V buffers -- plus a
+attention (HpG 32, d=320) with separate and with shared K/V buffers,
+GLM-4.7-Flash absorbed latent attention (HpG 20, d=576, shared K/V) -- plus a
 geometry sweep over MHA
 (HpG==1) and GQA (HpG in {2,4,8,16}) x head_dim in {64,96,128,256}), which
 run in full at **every**
