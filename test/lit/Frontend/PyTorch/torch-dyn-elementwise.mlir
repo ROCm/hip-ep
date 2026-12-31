@@ -54,8 +54,7 @@ module {
 // -----
 
 // CHECK-LABEL: func.func @int_maximum(
-// CHECK: hip.less({{.*}}) ins({{.*}} : tensor<?xi64>, tensor<?xi64>) outs({{.*}} : tensor<?xi1>)
-// CHECK: hip.where({{.*}}) ins({{.*}} : tensor<?xi1>, tensor<?xi64>, tensor<?xi64>) outs({{.*}} : tensor<?xi64>)
+// CHECK: hip.max({{.*}}) ins({{.*}} : tensor<?xi64>, tensor<?xi64>) outs({{.*}} : tensor<?xi64>)
 // CHECK-NOT: torch.
 module {
   func.func @int_maximum(%arg0: !torch.vtensor<[?],si64>, %arg1: !torch.vtensor<[?],si64>) -> !torch.vtensor<[?],si64> {
