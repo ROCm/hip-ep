@@ -75,3 +75,41 @@ def test_torch_compile_compiles_once(monkeypatch):
             x = torch.randn(size, 5, 16, device="cuda")
             torch.testing.assert_close(compiled(x), model(x), atol=1e-4, rtol=1e-4)
     assert len(compilations) == 1
+
+
+class _RowSelect(torch.nn.Module):
+    """A static table indexed by a dynamic-length position vector."""
+
+    def __init__(self, dtype):
+        super().__init__()
+        self.register_buffer("table", torch.randn(64, 8).to(dtype))
+
+    def forward(self, positions):
+        return self.table.index_select(0, positions) * 2 + 1
+
+
+@pytest.mark.parametrize(
+    "dtype,index_dtype",
+    [
+        (torch.float16, torch.int32),
+        (torch.float32, torch.int64),
+    ],
+)
+def test_index_select_dynamic_length_compiles_once(monkeypatch, dtype, index_dtype):
+    # Strict mode turns an unsupported lowering into a compile error instead of
+    # an eager fallback, so passing proves index_select ran as a HIP gather.
+    monkeypatch.setenv("HIPDNN_EP_STRICT", "1")
+    torch.manual_seed(0)
+    model = _RowSelect(dtype).eval()
+    length = torch.export.Dim("length", min=1, max=64)
+    example = torch.arange(4, dtype=index_dtype)
+    program = torch.export.export(
+        model, (example,), dynamic_shapes={"positions": {0: length}}
+    )
+    compiled = pytorch_hip.compile_exported(program)
+    for size in (4, 1, 9, 2, 33, 1):
+        positions = torch.randint(0, 64, (size,), dtype=index_dtype)
+        torch.testing.assert_close(
+            compiled(positions.cuda()).cpu(), model(positions), atol=0, rtol=0
+        )
+    assert len(compiled._compiled) == 1

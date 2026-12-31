@@ -446,8 +446,33 @@ def _bind_symbolic_inputs(graph_module, example_inputs, tensor_positions):
     return _GraphInputs(graph_module, layout), dynamic_shapes, axes
 
 
-def compile_region(graph_module, example_inputs, *, options=None, mode=None):
-    """Compile a captured inference graph with torch-mlir and hip-ep."""
+def _compile_executable(library, device, assembly, output_leaves, executables):
+    """Compile ``assembly`` natively, or take it from ``executables``.
+
+    ``executables`` is None or a callable ``(key, build)`` that returns the
+    executable stored under ``key`` or else calls ``build()``. The key holds
+    the whole imported module, so it covers the signature, every constant and
+    the symbol ranges; only a module identical byte for byte shares an
+    executable.
+    """
+
+    def build():
+        return Executable(library, device.index, assembly, output_leaves)
+
+    if executables is None:
+        return build()
+    return executables((assembly, device.index, output_leaves), build)
+
+
+def compile_region(
+    graph_module, example_inputs, *, options=None, mode=None, executables=None
+):
+    """Compile a captured inference graph with torch-mlir and hip-ep.
+
+    ``executables`` lets a caller that compiles many graphs share native
+    executables between those whose imported modules are identical; see
+    ``_compile_executable``.
+    """
     if mode not in (None, "default"):
         raise ValueError("hipep supports only the default torch.compile mode")
     if options is None:
@@ -490,8 +515,8 @@ def compile_region(graph_module, example_inputs, *, options=None, mode=None):
                     dynamic_shapes,
                     keep_whole=keep_whole_ops(library),
                 )
-            executable = Executable(
-                library, device.index, assembly, output_tree.num_leaves
+            executable = _compile_executable(
+                library, device, assembly, output_tree.num_leaves, executables
             )
     except HipepUnsupportedError as error:
         if strict:
