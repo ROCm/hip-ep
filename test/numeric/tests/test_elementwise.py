@@ -183,6 +183,18 @@ class TestElementwiseMul:
         actual, expected = model_runner.run_sample(model, [lhs, rhs])
         compare_outputs(actual, expected, atol=1e-6)
 
+    def test_mul_5d_dynamic_empty(self, model_runner):
+        """Rank-5 multiplication whose leading extent is 0 at run time."""
+        lhs_shape = [None, 3, 4, 2, 5]
+        rhs_shape = [1, 3, 1, 2, 5]
+        model = _make_broadcast_binary_model(
+            "Mul", np.float32, lhs_shape, rhs_shape, lhs_shape
+        )
+        lhs = np.ones([0, 3, 4, 2, 5], dtype=np.float32)
+        rhs = np.ones(rhs_shape, dtype=np.float32)
+        actual, expected = model_runner.run_sample(model, [lhs, rhs])
+        assert actual[0].shape == expected[0].shape == (0, 3, 4, 2, 5)
+
     @pytest.mark.parametrize("op_type", ["Add", "Mul"])
     def test_add_mul_8d_broadcast(self, model_runner, op_type):
         """Rank-8 Add/Mul exercise the configured ND rank limit."""

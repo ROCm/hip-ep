@@ -96,6 +96,10 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
         return std::string(b);
       },
       state);
+  // An empty output needs no work, and its buffers can be null.
+  const bool out_empty = (out_n == 0 || out_c == 0 || out_h == 0 || out_w == 0);
+  if (state && out_empty)
+    return 0;
   if (!state || !lhs || !rhs || !output) {
     fprintf(stderr,
             "error: wrap_elementwise: null argument (state=%p lhs=%p rhs=%p "
@@ -121,28 +125,24 @@ int wrap_elementwise(RuntimeState *state, int op_state_slot, void *lhs,
   // for the custom elementwise kernels either, so we must handle this here.
   //
   // Treatment: if one operand is empty and the other has the same
-  // shape as OUT, copy the non-empty operand into OUT. If both
-  // operands are empty OR OUT itself is empty, the call is a no-op.
-  const bool out_empty = (out_n == 0 || out_c == 0 || out_h == 0 || out_w == 0);
+  // shape as OUT, copy the non-empty operand into OUT. An empty OUT
+  // returned above.
   const bool lhs_empty = (lhs_n == 0 || lhs_c == 0 || lhs_h == 0 || lhs_w == 0);
   const bool rhs_empty = (rhs_n == 0 || rhs_c == 0 || rhs_h == 0 || rhs_w == 0);
-  if (out_empty || lhs_empty || rhs_empty) {
+  if (lhs_empty || rhs_empty) {
     static int dbg_count = 0;
     if (dbg_count++ < 4) {
       fprintf(stderr,
               "[elementwise-empty] op=%s dtype=%s "
               "lhs=[%lld,%lld,%lld,%lld]%s "
               "rhs=[%lld,%lld,%lld,%lld]%s "
-              "out=[%lld,%lld,%lld,%lld]%s\n",
+              "out=[%lld,%lld,%lld,%lld]\n",
               op_name, type_name, (long long)lhs_n, (long long)lhs_c,
               (long long)lhs_h, (long long)lhs_w, lhs_empty ? "(E)" : "",
               (long long)rhs_n, (long long)rhs_c, (long long)rhs_h,
               (long long)rhs_w, rhs_empty ? "(E)" : "", (long long)out_n,
-              (long long)out_c, (long long)out_h, (long long)out_w,
-              out_empty ? "(E)" : "");
+              (long long)out_c, (long long)out_h, (long long)out_w);
     }
-    if (out_empty)
-      return 0;
     int64_t elem_size = hipdnn_ep_datatype_size(data_type);
     if (elem_size <= 0) {
       fprintf(stderr, "error: [elementwise-empty] unsupported dtype %lld\n",
@@ -366,8 +366,7 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
                            tensor_op == HIP_ELEMENTWISE_BINARY_MUL ||
                            tensor_op == HIP_ELEMENTWISE_BINARY_SUB ||
                            tensor_op == HIP_ELEMENTWISE_BINARY_DIV;
-  if (!state || !lhs || !rhs || !output || rank < 0 ||
-      rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
+  if (!state || rank < 0 || rank > HIP_ELEMENTWISE_MAX_BROADCAST_RANK ||
       (rank > 0 && (!lhs_shape || !rhs_shape || !out_shape)) || !supportedOp) {
     fprintf(stderr, "error: wrap_elementwise_nd: invalid argument\n");
     return -1;
@@ -389,8 +388,13 @@ int wrap_elementwise_nd(RuntimeState *state, int op_state_slot, void *lhs,
     if (out_shape[dim] == 0)
       empty = true;
   }
+  // An empty output needs no work, and its buffers can be null.
   if (empty)
     return 0;
+  if (!lhs || !rhs || !output) {
+    fprintf(stderr, "error: wrap_elementwise_nd: null argument\n");
+    return -1;
+  }
 
   int64_t outVolume = 1;
   for (int64_t index = 0; index < rank; ++index) {

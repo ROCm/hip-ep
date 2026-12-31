@@ -192,6 +192,44 @@ _RUN_SIZES = [
 ]
 
 
+# Equation, declared operand shapes, declared result shape, run-time sizes with
+# a 0 among them. Each op the lowering emits gets an empty operand.
+EMPTY_CASES = [
+    pytest.param(
+        "ij,jk->ik",
+        [["i", "j"], ["j", "k"]],
+        ["i", "k"],
+        {"i": 2, "j": 0, "k": 4},
+        id="matmul_summed",
+    ),
+    pytest.param(
+        "ij,jk->ik",
+        [["i", "j"], ["j", "k"]],
+        ["i", "k"],
+        {"i": 0, "j": 3, "k": 4},
+        id="matmul_rows",
+    ),
+    pytest.param(
+        "bij,bjk->bik",
+        [["b", "i", "j"], ["b", "j", "k"]],
+        ["b", "i", "k"],
+        {"b": 0, "i": 2, "j": 3, "k": 4},
+        id="matmul_batch",
+    ),
+    pytest.param("ij->i", [["i", "j"]], ["i"], {"i": 3, "j": 0}, id="reduce_summed"),
+    pytest.param("ij->i", [["i", "j"]], ["i"], {"i": 0, "j": 3}, id="reduce_kept"),
+    pytest.param(
+        "ij,k->ik",
+        [["i", "j"], ["k"]],
+        ["i", "k"],
+        {"i": 3, "j": 0, "k": 4},
+        id="reduce_then_outer",
+    ),
+    pytest.param("i,j->ij", [["i"], ["j"]], ["i", "j"], {"i": 0, "j": 4}, id="outer"),
+    pytest.param("i,i->", [["i"], ["i"]], [], {"i": 0}, id="dot"),
+]
+
+
 def _bind(shape, sizes):
     return [sizes[d] if isinstance(d, str) else d for d in shape]
 
@@ -215,18 +253,18 @@ class TestEinsumDynamic:
         compare_outputs(actual, expected, atol=tol, rtol=tol)
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float16])
-    def test_zero_summed_extent(self, model_runner, dtype):
-        """A dynamic contracted axis of length 0 yields an all-zero output."""
-        model = _make_general_model(
-            "ij,jk->ik", [["i", "j"], ["j", "k"]], ["i", "k"], dtype
-        )
-        xs = [
-            np.empty((2, 0), dtype=dtype),
-            np.empty((0, 4), dtype=dtype),
-        ]
+    @pytest.mark.parametrize("equation,shapes,y_shape,sizes", EMPTY_CASES)
+    def test_empty_extents(self, model_runner, dtype, equation, shapes, y_shape, sizes):
+        """An extent of 0 at run time: a sum over it is 0, and a result that
+        has it is empty."""
+        model = _make_general_model(equation, shapes, y_shape, dtype)
+        xs = [np.ones(_bind(s, sizes), dtype=dtype) for s in shapes]
         actual, expected = model_runner.run_sample(model, xs)
-        assert actual[0].shape == (2, 4)
-        compare_outputs(actual, expected, atol=0, rtol=0)
+        # The reference cache returns a scalar with shape (1,), so the shape is
+        # checked against the declared one.
+        shape = tuple(_bind(y_shape, sizes))
+        assert actual[0].shape == shape
+        np.testing.assert_array_equal(actual[0], expected[0].reshape(shape))
 
 
 # Equation, declared operand shapes, declared result shape, run-time shapes
@@ -352,6 +390,52 @@ class TestEinsumExtentMismatch:
                 model,
                 [np.array(True), a_good, b_bad],
                 name="einsum_if_branch_mismatch",
+            )
+
+    def test_unequal_extents_fail_in_loop_body(self, model_runner):
+        """A failing extent check inside a Loop body ends the run."""
+        body = helper.make_graph(
+            [
+                helper.make_node("Identity", ["cond_in"], ["cond_out"]),
+                helper.make_node("Einsum", ["a", "b"], ["ab"], equation="ij,jk->ik"),
+                helper.make_node("Add", ["acc_in", "ab"], ["acc_out"]),
+            ],
+            "body",
+            [
+                helper.make_tensor_value_info("iter", TensorProto.INT64, []),
+                helper.make_tensor_value_info("cond_in", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("acc_in", TensorProto.FLOAT, [2, 4]),
+            ],
+            [
+                helper.make_tensor_value_info("cond_out", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("acc_out", TensorProto.FLOAT, [2, 4]),
+            ],
+        )
+        model = make_model_from_nodes(
+            [helper.make_node("Loop", ["trip", "cond", "acc"], ["y"], body=body)],
+            [
+                helper.make_tensor_value_info("a", TensorProto.FLOAT, [2, "j"]),
+                helper.make_tensor_value_info("b", TensorProto.FLOAT, ["m", 4]),
+                helper.make_tensor_value_info("acc", TensorProto.FLOAT, [2, 4]),
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])],
+            initializers=[
+                numpy_helper.from_array(np.array(3, dtype=np.int64), "trip"),
+                numpy_helper.from_array(np.array(True), "cond"),
+            ],
+        )
+        rng = np.random.default_rng(31)
+        a, b, acc = (
+            rng.uniform(-1, 1, s).astype(np.float32) for s in ((2, 5), (5, 4), (2, 4))
+        )
+        actual, expected = model_runner.run_sample(
+            model, [a, b, acc], name="einsum_loop_body_equal"
+        )
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+        with pytest.raises(Exception, match="inference_compute"):
+            model_runner.run_sample(
+                model, [a, b[:1], acc], name="einsum_loop_body_mismatch"
             )
 
 
