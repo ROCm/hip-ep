@@ -214,6 +214,20 @@ class TestEinsumDynamic:
         tol = 1e-4 if dtype == np.float32 else 2e-2
         compare_outputs(actual, expected, atol=tol, rtol=tol)
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float16])
+    def test_zero_summed_extent(self, model_runner, dtype):
+        """A dynamic contracted axis of length 0 yields an all-zero output."""
+        model = _make_general_model(
+            "ij,jk->ik", [["i", "j"], ["j", "k"]], ["i", "k"], dtype
+        )
+        xs = [
+            np.empty((2, 0), dtype=dtype),
+            np.empty((0, 4), dtype=dtype),
+        ]
+        actual, expected = model_runner.run_sample(model, xs)
+        assert actual[0].shape == (2, 4)
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
 
 # Equation, declared operand shapes, declared result shape, run-time shapes
 # the lowering is built for, and run-time shapes where one axis of a letter
@@ -272,6 +286,73 @@ class TestEinsumExtentMismatch:
         xs = [rng.uniform(-1, 1, s).astype(np.float32) for s in bad]
         with pytest.raises(Exception, match="inference_compute"):
             model_runner.run_sample(model, xs, name=f"einsum_unequal_extents_{case}")
+
+    def test_unequal_extents_fail_in_if_branch(self, model_runner):
+        """A failing extent check inside an outlined If branch ends the run
+        when taken, and does not fire when the branch is skipped."""
+        then_graph = helper.make_graph(
+            [helper.make_node("Einsum", ["a", "b"], ["y_then"], equation="ij,jk->ik")],
+            "then_branch",
+            [],
+            [helper.make_tensor_value_info("y_then", TensorProto.FLOAT, ["i", "k"])],
+        )
+        else_graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "ConstantOfShape",
+                    ["out_shape"],
+                    ["y_else"],
+                    value=helper.make_tensor("v", TensorProto.FLOAT, [1], [0.0]),
+                )
+            ],
+            "else_branch",
+            [],
+            [helper.make_tensor_value_info("y_else", TensorProto.FLOAT, ["i", "k"])],
+        )
+        nodes = [
+            helper.make_node(
+                "If",
+                ["cond"],
+                ["y"],
+                then_branch=then_graph,
+                else_branch=else_graph,
+            )
+        ]
+        inputs = [
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("a", TensorProto.FLOAT, ["i", "j"]),
+            helper.make_tensor_value_info("b", TensorProto.FLOAT, ["m", "k"]),
+        ]
+        outputs = [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["i", "k"])]
+        inits = [numpy_helper.from_array(np.array([2, 4], dtype=np.int64), "out_shape")]
+        model = make_model_from_nodes(nodes, inputs, outputs, initializers=inits)
+
+        rng = np.random.default_rng(29)
+        a_good = rng.uniform(-1, 1, (2, 5)).astype(np.float32)
+        b_good = rng.uniform(-1, 1, (5, 4)).astype(np.float32)
+        actual, expected = model_runner.run_sample(
+            model,
+            [np.array(True), a_good, b_good],
+            name="einsum_if_branch_equal",
+        )
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+        b_bad = rng.uniform(-1, 1, (1, 4)).astype(np.float32)
+        # Untaken branch: unequal extents do not fail.
+        actual, expected = model_runner.run_sample(
+            model,
+            [np.array(False), a_good, b_bad],
+            name="einsum_if_branch_skipped",
+        )
+        compare_outputs(actual, expected, atol=0, rtol=0)
+
+        # Taken branch: extent check fails the run.
+        with pytest.raises(Exception, match="inference_compute"):
+            model_runner.run_sample(
+                model,
+                [np.array(True), a_good, b_bad],
+                name="einsum_if_branch_mismatch",
+            )
 
 
 _HEIGHT = 3

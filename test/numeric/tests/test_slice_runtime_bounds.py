@@ -313,3 +313,55 @@ class TestSliceUnrankedRuntimeEnds:
         assert actual[0].shape == (batch, height, width, _CHANNELS)
         tol = 1e-5 if dtype == np.float32 else 1e-2
         compare_outputs(actual, expected, atol=tol, rtol=tol)
+
+    @pytest.mark.parametrize("start,end", [(1, 5), (2, 6)], ids=["mid", "tail"])
+    def test_crop_after_computed_reshape_int32_runtime_starts(
+        self, model_runner, start, end
+    ):
+        """Unranked Slice with int32 runtime starts and ends."""
+        initializers = [
+            numpy_helper.from_array(np.array([0], dtype=np.int64), "zero_vec"),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "one_vec"),
+            numpy_helper.from_array(np.array([1], dtype=np.int32), "axis_i32"),
+            numpy_helper.from_array(np.array([1], dtype=np.int32), "step_i32"),
+            numpy_helper.from_array(np.array([_GRID], dtype=np.int64), "grid_vec"),
+            numpy_helper.from_array(
+                np.array([_GRID, _CHANNELS], dtype=np.int64), "tail"
+            ),
+        ]
+        nodes = [
+            helper.make_node("Shape", ["x"], ["x_shape"]),
+            helper.make_node("Gather", ["x_shape", "zero_vec"], ["batch_dim"], axis=0),
+            helper.make_node("Gather", ["x_shape", "one_vec"], ["tokens"], axis=0),
+            helper.make_node("Mul", ["batch_dim", "tokens"], ["batch_tokens"]),
+            helper.make_node("Div", ["batch_tokens", "tokens"], ["batch_vec"]),
+            helper.make_node("Div", ["tokens", "grid_vec"], ["rows_vec"]),
+            helper.make_node(
+                "Concat", ["batch_vec", "rows_vec", "tail"], ["target"], axis=0
+            ),
+            helper.make_node("Reshape", ["x", "target"], ["grid"]),
+            helper.make_node(
+                "Slice",
+                ["grid", "starts", "ends", "axis_i32", "step_i32"],
+                ["cropped"],
+            ),
+            helper.make_node("Sigmoid", ["cropped"], ["y"]),
+        ]
+        inputs = [
+            helper.make_tensor_value_info("x", _F32, ["batch", "tokens", _CHANNELS]),
+            helper.make_tensor_value_info("starts", _I32, [1]),
+            helper.make_tensor_value_info("ends", _I32, [1]),
+        ]
+        outputs = [
+            helper.make_tensor_value_info("y", _F32, [None, None, _GRID, _CHANNELS])
+        ]
+        model = make_model_from_nodes(
+            nodes, inputs, outputs, initializers=initializers, opset=13
+        )
+        rng = np.random.default_rng(700 + start * 10 + end)
+        x = rng.uniform(-1, 1, [2, _GRID * _GRID, _CHANNELS]).astype(np.float32)
+        starts_a = np.array([start], dtype=np.int32)
+        ends_a = np.array([end], dtype=np.int32)
+        actual, expected = model_runner.run_sample(model, [x, starts_a, ends_a])
+        assert actual[0].shape == (2, end - start, _GRID, _CHANNELS)
+        compare_outputs(actual, expected, atol=1e-5, rtol=1e-5)
