@@ -626,6 +626,27 @@ class TransposeLowering
   }
 };
 
+class TLowering : public OpConversionPattern<Torch::AtenTOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenTOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getSelf();
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputType || inputType.getRank() > 2)
+      return rewriter.notifyMatchFailure(
+          op, "requires a tensor with at most two dimensions");
+
+    // Reversed axes swap a matrix and leave a vector or a scalar as it is.
+    SmallVector<int64_t> permutation(inputType.getRank());
+    std::iota(permutation.rbegin(), permutation.rend(), 0);
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    return lowerPermutation(op, input, resultType, permutation, rewriter);
+  }
+};
+
 } // namespace
 
 namespace mlir::hip::pytorch {
@@ -637,7 +658,7 @@ void populateTensorPatterns(RewritePatternSet &patterns,
            ToDtypeLowering<Torch::Aten_ToCopyOp>, PrimsCastLowering,
            TypeAsLowering, ToDeviceLowering, ViewLowering<Torch::AtenViewOp>,
            ViewLowering<Torch::AtenReshapeOp>, PermuteLowering,
-           TransposeLowering>(converter, patterns.getContext());
+           TransposeLowering, TLowering>(converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch
