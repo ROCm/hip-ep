@@ -15,7 +15,7 @@
 #include "hip/Compiler/WinogradKernel.h"
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
-#include "hip/artifact_abi.h"
+#include "hip/Dialect/Hip/Transforms/WinogradOpConfig.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringSet.h>
@@ -52,83 +52,19 @@ WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
   // lib/Runtime/Kernels/hip/winograd/winograd_conv_nw<waves>.hip.
   (void)h;
   (void)w;
-  WinogradConfig config;
-  config.waves = winogradWaves(params, n, c, k);
-  return config;
+  return selectWinogradConfig(n, c, k, params.eightWaveWork);
 }
-
-namespace {
-
-// Whether `c` has a residual instance for `channels` input channels:
-// 4,1,0 for any C, 8,1,0 for C a multiple of 16 (the residual shape class is
-// WinogradConvOp::isResidualClass).
-bool hasResidualInstance(const WinogradConfig &c, int64_t channels) {
-  return hasResidualClassInstance(c.waves, c.foldAtEnd, c.fullTransform,
-                                  channels);
-}
-
-// A residual conv's configuration: `c` when it has a residual instance, else
-// 4,1,0, the one the runtime falls back to for the T store. Only a residual
-// conv and the odd class reach the fallback: a conv takes a layout or view
-// form only with a residual instance for its own configuration
-// (winogradFormKeepsInstance, where the form is decided).
-WinogradConfig residualConfig(const WinogradConfig &c, int64_t channels) {
-  return hasResidualInstance(c, channels) ? c : WinogradConfig{};
-}
-
-} // namespace
 
 void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
                            bool oddClass, llvm::raw_ostream *log) {
-  MLIRContext *ctx = module.getContext();
-  Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
   unsigned convs = 0, inputNhwc = 0, outputNhwc = 0, inputView = 0;
   module.walk([&](WinogradConvOp op) {
     ++convs;
     inputNhwc += op.getInputNhwc() ? 1 : 0;
     outputNhwc += op.getOutputNhwc() ? 1 : 0;
-    // [N, C, H, W] of the input, however it is stored.
-    SmallVector<int64_t, 4> x = op.getConvInputShape();
     inputView += op.getInputView() != "none" ? 1 : 0;
-    const int64_t k = cast<ShapedType>(op.getWeights().getType()).getDimSize(0);
-    // A configuration already on the op (waves != 0) stays; the rest take
-    // the rule's.
-    WinogradConfig config;
-    if (op.getWaves() != 0) {
-      config.waves = op.getWaves();
-      config.foldAtEnd = op.getFoldAtEnd();
-      config.fullTransform = op.getFullTransform();
-    } else {
-      config = pickWinogradInstance(params, x[0], x[1], k, x[2], x[3]);
-    }
-    // A residual conv runs a residual instance. The channels-last store and
-    // load and the odd class have instances for the same configurations.
-    const bool odd = x[2] % 2 != 0 || x[3] % 2 != 0;
-    const bool oddInstance =
-        oddClass && odd && !op.getResidual() &&
-        WinogradConvOp::isLayoutClass(static_cast<bool>(op.getBias()), k);
-    if (op.getResidual() || op.getOutputNhwc() || op.getInputNhwc() ||
-        op.getInputView() != "none" || oddInstance)
-      config = residualConfig(config, x[1]);
-    if (oddInstance)
-      op.setOddClassAttr(BoolAttr::get(ctx, true));
-    op.setShapeClassAttr(BoolAttr::get(ctx, true));
-    op.setWavesAttr(IntegerAttr::get(i64, config.waves));
-    op.setFoldAtEndAttr(BoolAttr::get(ctx, config.foldAtEnd));
-    op.setFullTransformAttr(BoolAttr::get(ctx, config.fullTransform));
-    op.setInputGuardBytesAttr(
-        IntegerAttr::get(i64, hipdnn::abi::kWinogradInputGuardBytes));
-    if (!log)
-      return;
-    std::string line = llvm::formatv(
-        "[winograd] config {0}x{1}x{2}x{3}->{4} {5} {6} {7:f2}: nw={8} "
-        "fe={9} ft={10}",
-        x[0], x[1], x[2], x[3], k, op.getBias() ? "true" : "false",
-        op.getActivation(), op.getAlpha().convertToDouble(), config.waves,
-        config.foldAtEnd ? 1 : 0, config.fullTransform ? 1 : 0);
-    if (logged.insert(line).second)
-      *log << line << "\n";
+    configureWinogradOp(op, params.eightWaveWork, oddClass, log, logged);
   });
   if (log && convs)
     *log << llvm::formatv("[winograd] layout: {0} convs, {1} input_nhwc, {2} "
