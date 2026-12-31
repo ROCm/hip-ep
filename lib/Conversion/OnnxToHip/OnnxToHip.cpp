@@ -443,7 +443,7 @@ static mlir::LogicalResult generateModuleMetadata(mlir::ModuleOp module) {
       llvm::SmallVector<int64_t> shape(tensorType.getShape().begin(),
                                        tensorType.getShape().end());
       inputShapes.push_back(builder.getDenseI64ArrayAttr(shape));
-      inputElementSizes.push_back(elemType.getIntOrFloatBitWidth() / 8);
+      inputElementSizes.push_back((elemType.getIntOrFloatBitWidth() + 7) / 8);
     } else {
       mainFunc.emitError("non-tensor input type in @main_graph: ") << inputType;
       return mlir::failure();
@@ -465,7 +465,7 @@ static mlir::LogicalResult generateModuleMetadata(mlir::ModuleOp module) {
       llvm::SmallVector<int64_t> shape(tensorType.getShape().begin(),
                                        tensorType.getShape().end());
       outputShapes.push_back(builder.getDenseI64ArrayAttr(shape));
-      outputElementSizes.push_back(elemType.getIntOrFloatBitWidth() / 8);
+      outputElementSizes.push_back((elemType.getIntOrFloatBitWidth() + 7) / 8);
     } else {
       mainFunc.emitError("non-tensor output type in @main_graph: ")
           << resultType;
