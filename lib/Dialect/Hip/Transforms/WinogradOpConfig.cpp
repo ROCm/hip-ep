@@ -40,6 +40,9 @@ void configureWinogradOp(WinogradConvOp op, int64_t eightWaveWork,
   const bool oddInstance =
       oddClass && odd && !op.getResidual() &&
       WinogradConvOp::isLayoutClass(static_cast<bool>(op.getBias()), k);
+  // Without one, use 4,1,0, which has a residual instance for any C. Only a
+  // residual conv and the odd class get here: callers set a layout or view
+  // form only when the op's own configuration has a residual instance.
   if ((op.getResidual() || op.getOutputNhwc() || op.getInputNhwc() ||
        op.getInputView() != "none" || oddInstance) &&
       !hasResidualClassInstance(config.waves, config.foldAtEnd,

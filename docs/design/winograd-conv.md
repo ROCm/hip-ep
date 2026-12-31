@@ -65,7 +65,8 @@ so it need not match the sum of the buffer sizes.
    eligible `hip.conv`, with the activation and residual tail that alone
    consume it, into `hip.winograd_conv`.
 2. After the fusion passes, `assignWinogradConfigs`
-   (`lib/Compiler/WinogradKernel.cpp`) records each op's configuration
+   (`lib/Compiler/WinogradKernel.cpp`) walks the `hip.winograd_conv` ops
+   and calls `configureWinogradOp` to set each op's configuration
    (`waves`, `fold_at_end`, `full_transform`), `shape_class` and
    `input_guard_bytes` (16).
 3. After bufferization, `hip-winograd-guard-inputs` makes sure each conv's
@@ -284,7 +285,8 @@ counts at least 511 with a spatial side of at most 32; with the layout on
 Winograd moves model outputs by about as much as any other exact fp16 conv
 path.
 
-The rule (`pickWinogradInstance` in `lib/Compiler/WinogradKernel.cpp`) then
+The rule (`selectWinogradConfig` in
+`include/hip/Dialect/Hip/Transforms/WinogradConfig.h`) then
 picks the instance of each admitted conv by shape alone: `4,1,0` by default,
 `8,1,0` when N * C * K reaches the parameter set's `eightWaveWork` (1.5M).
 `WinogradRuleUnit`
