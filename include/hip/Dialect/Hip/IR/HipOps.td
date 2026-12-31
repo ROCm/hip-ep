@@ -8185,6 +8185,36 @@ def Hip_StreamWaitOp : Hip_Op<"stream_wait",
   let assemblyFormat = "`(` $ctx `)` attr-dict";
 }
 
+// hip.check_extent : fail the inference when a run-time extent is not the one
+// the following ops were built for. A lowering emits it before it narrows a
+// dynamic axis to an extent that the op's contract requires but the types do
+// not prove, so an input that breaks the contract is rejected instead of being
+// read past its end.
+//
+//   %n = tensor.dim %b, %c0 : tensor<?x4x2xf32>
+//   hip.check_extent(%n, %c3)
+//   %b3 = tensor.cast %b : tensor<?x4x2xf32> to tensor<3x4x2xf32>
+//
+// Both operands are host values, so the check queues no GPU work and does not
+// synchronize the stream.
+def Hip_CheckExtentOp : Hip_Op<"check_extent", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Fail the inference unless two run-time extents are equal";
+  let description = [{
+    Compares `actual` with `expected` on the host. When they differ, the
+    inference stops there and reports an error: no later op of the graph runs.
+
+    The write effect stands for that exit: the op must not be removed,
+    duplicated, or moved below an op that relies on the extent. It folds away
+    when both operands are the same value or equal constants.
+  }];
+
+  let arguments = (ins Index:$actual, Index:$expected);
+
+  let hasCanonicalizeMethod = 1;
+
+  let assemblyFormat = "`(` $actual `,` $expected `)` attr-dict";
+}
+
 def Hip_QuantizeLinearOp : Hip_DpsOp_AutoReifyInfer<"quantize_linear"> {
   let summary = "ONNX QuantizeLinear";
   let description = [{

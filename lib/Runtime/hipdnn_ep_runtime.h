@@ -746,6 +746,11 @@ void hipdnn_ep_graph_host_free(void *ptr);
 // Drain work that may still use the host buffers, then clear the list.
 void hipdnn_ep_graph_host_cleanup(RuntimeState *state, void **head);
 
+// hip.check_extent: HIPDNN_EP_ERR_INVALID_DIMENSION when a run-time extent is
+// not the one the graph was compiled for, which ends the inference. Compares
+// two host values; queues no GPU work.
+int wrap_check_extent(int64_t actual, int64_t expected);
+
 // Per-operator profiling state accessor (OpProfileState*, gated on
 // HIPDNN_EP_PERF)
 void *hipdnn_ep_state_get_op_profile(RuntimeState *state);

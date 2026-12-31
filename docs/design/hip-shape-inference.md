@@ -138,6 +138,8 @@ extent:
   `tensor.extract_slice` of the exact length is the value consumers see;
 - `Slice(x, k, k, axis)`, with one SSA value for both bounds, is empty at compile time and lowers to a bare `tensor.empty` with no `hip.slice`.
 
+When the bounds are only known at run time, `--hip-infer-loop-body-shapes` gives such a result the data rank before conversion, with the sliced axes dynamic, so that the ops reading it can be ranked as well (see [Pre-conversion loop-body rank inference](#pre-conversion-loop-body-rank-inference)). `SliceToHip` lowers that ranked form to the same `hip.slice` and exact view.
+
 An unranked result is never the accumulator seed that needs capacity: `hip.loop` requires a ranked `v_init`, and loop outlining runs before ONNX-to-HIP conversion. A scan loop lowers to `scf.while` in the parent function, where an exact empty seed is correct.
 
 Shared declarations live in `HipShapeUtils.h`; common implementation lives in
@@ -353,6 +355,8 @@ The loop-carried fallback is authoritative: if a carried body output is still un
 
 The forward walk of step 2 also runs on functions that are not loop bodies, so an interior main-graph value that arrives unranked gets a rank when a rule covers the op that produces it. A rule only assigns a type the lowering of that op can produce. These rules leave extents to run time:
 
+- `Einsum`: one axis per output letter of the equation. An extent is static when an operand states it and dynamic otherwise.
+- `Slice` whose `starts` or `ends` are not constants: the data rank, with each sliced axis dynamic. This covers the form `SliceToHip` sizes exactly for an unranked result (see [Slice](#slice)): constant `axes` and positive constant `steps` that the lowering reads directly, and bounds with one entry per axis. One SSA value for both bounds stays unranked, because its ranked form is the loop accumulator seed.
 - `Pad` whose `pads` are not constants: the data rank, with each padded axis dynamic. `axes` has to be absent or a constant the lowering reads directly, at least one axis has to be padded, and `pads` has to be int64 with two entries per padded axis. The pad lowering then sizes each dynamic axis as input + begin + end from the pads it reads.
 
 Any other form stays unranked and remains an explicit conversion failure.

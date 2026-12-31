@@ -596,7 +596,7 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
         return std::string(b);
       },
       state);
-  if (!state || !A || !B || !output) {
+  if (!state) {
     fprintf(stderr, "error: Invalid arguments to wrap_hipblasLtMatmul\n");
     return -1;
   }
@@ -615,6 +615,35 @@ int wrap_hipblasLtMatmul(RuntimeState *state, int op_state_slot, const void *A,
     fprintf(stderr,
             "error: wrap_hipblasLtMatmul: unsupported data_type %s (%lld)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
+    return -1;
+  }
+
+  // Empty output: nothing to compute or write.
+  if (M == 0 || N == 0 || batch_count == 0) {
+    return 0;
+  }
+  // Empty contraction axis: every output element is the empty sum (0).
+  if (K == 0) {
+    if (!output) {
+      fprintf(stderr, "error: Invalid arguments to wrap_hipblasLtMatmul\n");
+      return -1;
+    }
+    const int64_t elem_size = hipdnn_ep_datatype_size(data_type);
+    const size_t bytes = static_cast<size_t>(batch_count) *
+                         static_cast<size_t>(M) * static_cast<size_t>(N) *
+                         static_cast<size_t>(elem_size);
+    hipError_t err = hipMemsetAsync(output, 0, bytes, stream);
+    if (err != hipSuccess) {
+      fprintf(stderr,
+              "error: wrap_hipblasLtMatmul: hipMemsetAsync failed: %s\n",
+              hipGetErrorString(err));
+      return -1;
+    }
+    return 0;
+  }
+
+  if (!A || !B || !output) {
+    fprintf(stderr, "error: Invalid arguments to wrap_hipblasLtMatmul\n");
     return -1;
   }
 

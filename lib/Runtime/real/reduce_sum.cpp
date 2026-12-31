@@ -57,7 +57,11 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
         return std::string(b);
       },
       state);
-  if (!state || !data || !output) {
+  // A tensor with no elements can have a null buffer: an empty output needs no
+  // work, and an empty input is summed below without reading it.
+  if (state && output_num_elements == 0)
+    return 0;
+  if (!state || (!data && data_num_elements != 0) || !output) {
     fprintf(stderr, "error: [REAL] wrap_reduce_sum: null argument\n");
     return -1;
   }
@@ -94,6 +98,16 @@ int wrap_reduce_sum(RuntimeState *state, void *data, void *axes, void *output,
             "(supported: f16, f32, i32, i64)\n",
             hipdnn_ep_datatype_name(data_type), (long long)data_type);
     return -1;
+  }
+
+  // The sum over an axis of extent 0 is 0.
+  if (data_num_elements == 0) {
+    const size_t bytes =
+        static_cast<size_t>(output_num_elements) *
+        static_cast<size_t>(hipdnn_ep_datatype_size(data_type));
+    HIP_CHECK(
+        hipMemsetAsync(output, 0, bytes, static_cast<hipStream_t>(stream)));
+    return 0;
   }
 
   RUNTIME_DEBUG_LOG(

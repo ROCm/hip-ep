@@ -365,6 +365,13 @@ status codes rather than throw through generated code. Other runtime calls,
 including void-declared calls and pointer-returning allocations, are not
 checked by this mechanism.
 
+A lowering that relies on a run-time extent the types do not prove uses the
+same path: `hip.check_extent(%actual, %expected)` lowers to
+`wrap_check_extent`, which compares two host values and returns
+`HIPDNN_EP_ERR_INVALID_DIMENSION` when they differ. It queues no GPU work and
+does not synchronize the stream, and canonicalization removes it once shape
+inference proves the extent.
+
 The failure path stops submitting graph operations; it does not cancel work
 already queued on the GPU. It drains that work before returning input buffers
 to the pool. Graph-local host heap temporaries are also tracked, so the early
