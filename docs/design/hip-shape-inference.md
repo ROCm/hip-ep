@@ -357,6 +357,7 @@ The forward walk of step 2 also runs on functions that are not loop bodies, so a
 
 - `Einsum`: one axis per output letter of the equation. An extent is static when an operand states it and dynamic otherwise.
 - `Slice` whose `starts` or `ends` are not constants: the data rank, with each sliced axis dynamic. This covers the form `SliceToHip` sizes exactly for an unranked result (see [Slice](#slice)): constant `axes` and positive constant `steps` that the lowering reads directly, and bounds with one entry per axis. One SSA value for both bounds stays unranked, because its ranked form is the loop accumulator seed.
+- `Pad` whose `pads` are not constants: the data rank, with each padded axis dynamic. `axes` has to be absent or a constant the lowering reads directly, at least one axis has to be padded, and `pads` has to be int64 with two entries per padded axis. The pad lowering then sizes each dynamic axis as input + begin + end from the pads it reads.
 
 Any other form stays unranked and remains an explicit conversion failure.
 

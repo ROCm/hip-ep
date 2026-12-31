@@ -276,16 +276,36 @@ static bool named(StringRef name, ArrayRef<StringRef> ops) {
   return llvm::is_contained(ops, name);
 }
 
+/// The result has operand 0's shape. The element type comes from the result,
+/// so a rule here also covers ops that change it (Cast, QuantizeLinear).
+/// QuantizeLinear and DequantizeLinear keep the shape at every granularity:
+/// per tensor, per axis and blocked differ only in the scale's shape.
 static bool preservesShape(StringRef name) {
-  static constexpr StringRef kOps[] = {
-      "onnx.Cast",       "onnx.Identity",   "onnx.Sqrt",
-      "onnx.Reciprocal", "onnx.Tanh",       "onnx.Softmax",
-      "onnx.Relu",       "onnx.LeakyRelu",  "onnx.Sigmoid",
-      "onnx.Exp",        "onnx.Log",        "onnx.Neg",
-      "onnx.Abs",        "onnx.Erf",        "onnx.Floor",
-      "onnx.Ceil",       "onnx.Round",      "onnx.Not",
-      "onnx.Sign",       "onnx.Clip",       "onnx.ScatterElements",
-      "onnx.BitwiseNot", "onnx.HardSigmoid"};
+  static constexpr StringRef kOps[] = {"onnx.Cast",
+                                       "onnx.Identity",
+                                       "onnx.Sqrt",
+                                       "onnx.Reciprocal",
+                                       "onnx.Tanh",
+                                       "onnx.Softmax",
+                                       "onnx.Relu",
+                                       "onnx.LeakyRelu",
+                                       "onnx.Sigmoid",
+                                       "onnx.Exp",
+                                       "onnx.Log",
+                                       "onnx.Neg",
+                                       "onnx.Abs",
+                                       "onnx.Erf",
+                                       "onnx.Floor",
+                                       "onnx.Ceil",
+                                       "onnx.Round",
+                                       "onnx.Not",
+                                       "onnx.Sign",
+                                       "onnx.Clip",
+                                       "onnx.ScatterElements",
+                                       "onnx.BitwiseNot",
+                                       "onnx.HardSigmoid",
+                                       "onnx.QuantizeLinear",
+                                       "onnx.DequantizeLinear"};
   return named(name, kOps);
 }
 
@@ -293,6 +313,22 @@ static bool isGlobalPool(StringRef name) {
   static constexpr StringRef kOps[] = {
       "onnx.GlobalAveragePool", "onnx.GlobalMaxPool", "onnx.GlobalLpPool"};
   return named(name, kOps);
+}
+
+/// The importer spells a com.microsoft op `onnx.Custom` and names it in
+/// `function_name`. convert-onnx-to-hip rewrites these to native ONNX ops, but
+/// only after this pass, so they are matched here by that name. Each one has
+/// operand 0's shape; the other operands are scales and zero points.
+static bool isShapePreservingCustomOp(Operation *op) {
+  if (op->getName().getStringRef() != "onnx.Custom")
+    return false;
+  auto domain = op->getAttrOfType<StringAttr>("domain_name");
+  auto function = op->getAttrOfType<StringAttr>("function_name");
+  if (!domain || domain.getValue() != "com.microsoft" || !function)
+    return false;
+  static constexpr StringRef kOps[] = {"QuantizeLinear", "DequantizeLinear",
+                                       "QLinearSigmoid", "QLinearLeakyRelu"};
+  return named(function.getValue(), kOps);
 }
 
 static bool broadcastsShape(StringRef name) {
@@ -706,9 +742,59 @@ static int64_t floorDiv(int64_t n, int64_t d) {
   return q;
 }
 
+/// `onnx.Pad` whose pads are only known at run time. The rank is the
+/// input's, an axis that is not padded keeps its extent, and a padded axis
+/// is dynamic:
+///
+///   %y = "onnx.Pad"(%x, %pads, %none)
+///       : (tensor<?x64x64x8xf32>, tensor<8xi64>, none) -> tensor<*xf32>
+///   ->                                                   tensor<?x?x?x?xf32>
+///
+/// The pad lowering needs a ranked result and sizes each dynamic axis as
+/// input + begin + end, reading the pads it cannot fold. It needs the pads
+/// as an int64 vector with two entries per padded axis, and axes that are
+/// absent or an inline constant, so only that form gets a rank. At least one
+/// axis has to be padded: the lowering and the runtime read an empty `axes`
+/// as every axis, which does not match empty pads, and the runtime takes
+/// neither empty pads nor scalar data.
+static RankedTensorType inferRuntimePadResult(Operation *op,
+                                              RankedTensorType input) {
+  if (op->getNumOperands() < 2 || op->getNumOperands() > 4)
+    return {};
+  int64_t rank = input.getRank();
+  SmallVector<int64_t> axes;
+  if (op->getNumOperands() == 4 && !isOnnxNone(op->getOperand(3))) {
+    if (!readInlineIntParam(op, "hipdnn.pad_axes", op->getOperand(3), axes))
+      return {};
+  } else {
+    for (int64_t axis : llvm::seq<int64_t>(rank))
+      axes.push_back(axis);
+  }
+  if (axes.empty())
+    return {};
+  auto padsType = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+  if (!padsType || padsType.getRank() != 1 ||
+      padsType.getDimSize(0) != 2 * static_cast<int64_t>(axes.size()) ||
+      !padsType.getElementType().isSignlessInteger(64))
+    return {};
+  SmallVector<int64_t> shape(input.getShape());
+  SmallVector<bool> padded(rank, false);
+  for (int64_t axis : axes) {
+    if (axis < 0)
+      axis += rank;
+    if (axis < 0 || axis >= rank || padded[axis])
+      return {};
+    padded[axis] = true;
+    shape[axis] = ShapedType::kDynamic;
+  }
+  return rankedLike(op->getResult(0).getType(), shape);
+}
+
 /// `onnx.Pad`. out[i] = in[i] + begin[i] + end[i]. Pads come from the
-/// attribute, or from a constant pads input. A runtime pads tensor yields
-/// no type, so a stored shape is left alone.
+/// attribute, or from a constant pads input. A runtime pads tensor makes
+/// the padded axes dynamic, in the form `inferRuntimePadResult` accepts,
+/// and otherwise yields no type. A shape already stored on the result is
+/// kept by `mergeInferredType`.
 static RankedTensorType inferPadResult(Operation *op) {
   if (op->getNumOperands() < 1 || op->getNumResults() != 1)
     return {};
@@ -722,7 +808,7 @@ static RankedTensorType inferPadResult(Operation *op) {
       return {};
     auto padValues = readConstInt1D(op->getOperand(1));
     if (!padValues)
-      return {};
+      return inferRuntimePadResult(op, inputType);
     pads = std::move(*padValues);
   }
   SmallVector<int64_t> axes;
@@ -1808,7 +1894,7 @@ static LogicalResult inferUnrankedOnnxResults(Operation *op,
     return pushSingle(inferReduceResult(op));
   if (broadcastsShape(name))
     return pushSingle(inferBroadcastResult(op));
-  if (preservesShape(name)) {
+  if (preservesShape(name) || isShapePreservingCustomOp(op)) {
     if (op->getNumOperands() < 1)
       return failure();
     return pushSingle(

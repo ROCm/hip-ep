@@ -25,6 +25,10 @@
 //     reads its scales attribute, and a Slice with runtime bounds keeps
 //     the stored shape (`average_pool_static`, `upsample_scales_attribute`,
 //     `slice_keeps_stored_shape`).
+//   - A Pad whose pads are not constants keeps the input rank with each
+//     padded axis dynamic (`pad_runtime_pads`), and stays unranked in the
+//     forms pad lowering cannot size (`pad_runtime_pads_stay_unranked`,
+//     `pad_no_axis_stays_unranked`).
 //   - a constant Slice that feeds hip.loop updates the loop result and the
 //     body signature to the refined v_init (`loop_follows_refined_slice`).
 //   - binary Min and Max broadcast like Add, so an unranked tail after a
@@ -250,6 +254,71 @@ func.func @pad_conv_static(%x: tensor<1x3x224x224xf32>,
   %n = "onnx.InstanceNormalization"(%c, %scale, %bias)
       : (tensor<*xf32>, tensor<32xf32>, tensor<32xf32>) -> tensor<*xf32>
   return %n : tensor<*xf32>
+}
+
+// Runtime pads keep the input rank and make each padded axis dynamic. The
+// pad lowering needs a ranked result and reads the pads to size it. Without
+// axes every axis is padded; with constant axes the others keep their
+// extent, and the Relu after the Pad gets its rank.
+// CHECK-LABEL: func.func @pad_runtime_pads
+// CHECK:         "onnx.Pad"{{.*}} -> tensor<?x?x?x?xf32>
+// CHECK:         "onnx.Pad"{{.*}} -> tensor<?x?x?x8xf32>
+// CHECK:         "onnx.Relu"{{.*}} -> tensor<?x?x?x8xf32>
+func.func @pad_runtime_pads(%x: tensor<?x64x64x8xf32>, %pads: tensor<8xi64>,
+                            %some: tensor<4xi64>)
+    -> (tensor<*xf32>, tensor<*xf32>) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %axes = "onnx.Constant"() {value = dense<[1, 2]> : tensor<2xi64>} : () -> tensor<2xi64>
+  %all = "onnx.Pad"(%x, %pads, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<8xi64>, none) -> tensor<*xf32>
+  %two = "onnx.Pad"(%x, %some, %none, %axes) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none, tensor<2xi64>)
+        -> tensor<*xf32>
+  %y = "onnx.Relu"(%two) : (tensor<*xf32>) -> tensor<*xf32>
+  return %all, %y : tensor<*xf32>, tensor<*xf32>
+}
+
+// Forms the pad lowering cannot size stay unranked: runtime axes, pads
+// without two entries per padded axis, and pads that are not int64.
+// CHECK-LABEL: func.func @pad_runtime_pads_stay_unranked
+// CHECK-COUNT-4: "onnx.Pad"{{.*}} -> tensor<*xf32>
+func.func @pad_runtime_pads_stay_unranked(%x: tensor<?x64x64x8xf32>,
+                                          %pads: tensor<8xi64>,
+                                          %some: tensor<4xi64>,
+                                          %open: tensor<?xi64>,
+                                          %axes: tensor<2xi64>,
+                                          %narrow: tensor<8xi32>)
+    -> (tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %runtime_axes = "onnx.Pad"(%x, %some, %none, %axes) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none, tensor<2xi64>)
+        -> tensor<*xf32>
+  %short_pads = "onnx.Pad"(%x, %some, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<4xi64>, none) -> tensor<*xf32>
+  %open_pads = "onnx.Pad"(%x, %open, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<?xi64>, none) -> tensor<*xf32>
+  %i32_pads = "onnx.Pad"(%x, %narrow, %none) {mode = "constant"}
+      : (tensor<?x64x64x8xf32>, tensor<8xi32>, none) -> tensor<*xf32>
+  return %runtime_axes, %short_pads, %open_pads, %i32_pads
+      : tensor<*xf32>, tensor<*xf32>, tensor<*xf32>, tensor<*xf32>
+}
+
+// A Pad of no axis stays unranked too. The pad lowering reads an empty axes
+// as every axis and would look for entries that empty pads do not have, and
+// the runtime takes neither empty pads nor scalar data.
+// CHECK-LABEL: func.func @pad_no_axis_stays_unranked
+// CHECK-COUNT-2: "onnx.Pad"{{.*}} -> tensor<*xf32>
+func.func @pad_no_axis_stays_unranked(%x: tensor<?x4xf32>,
+                                      %scalar: tensor<f32>,
+                                      %pads: tensor<0xi64>)
+    -> (tensor<*xf32>, tensor<*xf32>) {
+  %none = "onnx.NoValue"() {value} : () -> none
+  %axes = "onnx.Constant"() {value = dense<> : tensor<0xi64>} : () -> tensor<0xi64>
+  %empty_axes = "onnx.Pad"(%x, %pads, %none, %axes) {mode = "constant"}
+      : (tensor<?x4xf32>, tensor<0xi64>, none, tensor<0xi64>) -> tensor<*xf32>
+  %scalar_data = "onnx.Pad"(%scalar, %pads, %none) {mode = "constant"}
+      : (tensor<f32>, tensor<0xi64>, none) -> tensor<*xf32>
+  return %empty_axes, %scalar_data : tensor<*xf32>, tensor<*xf32>
 }
 
 // Upsample scales folded from Shape(x) * 2 / Shape(x), i.e. [1, 1, 2, 2].
@@ -748,4 +817,71 @@ func.func @gemm_unranked_a_stays_unranked(%a: tensor<*xf32>, %w: tensor<3x576xf3
   %y = "onnx.Gemm"(%a, %w, %none) {transB = 1 : si64}
       : (tensor<*xf32>, tensor<3x576xf32>, none) -> tensor<*xf32>
   return %y : tensor<*xf32>
+}
+
+// QuantizeLinear and DequantizeLinear keep the input shape and change only the
+// element type. The rank then reaches Shape and ConstantOfShape, whose own
+// rules need a ranked input.
+// CHECK-LABEL: func.func @quantize_dequantize_keep_shape
+// CHECK:         "onnx.QuantizeLinear"{{.*}} -> tensor<?x2x2xui8>
+// CHECK:         "onnx.DequantizeLinear"{{.*}} -> tensor<?x2x2xf32>
+// CHECK:         "onnx.Shape"{{.*}} -> tensor<3xi64>
+// CHECK:         "onnx.ConstantOfShape"{{.*}} -> tensor<?x?x?xf32>
+func.func @quantize_dequantize_keep_shape(%x: tensor<?x2x2xf32>, %s: tensor<f32>,
+                                          %z: tensor<ui8>) -> tensor<*xf32> {
+  %q = "onnx.QuantizeLinear"(%x, %s, %z)
+      : (tensor<?x2x2xf32>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %d = "onnx.DequantizeLinear"(%q, %s, %z)
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>) -> tensor<*xf32>
+  %n = "onnx.Shape"(%d) : (tensor<*xf32>) -> tensor<?xi64>
+  %c = "onnx.ConstantOfShape"(%n) {value = dense<0.0> : tensor<1xf32>}
+      : (tensor<?xi64>) -> tensor<*xf32>
+  return %c : tensor<*xf32>
+}
+
+// A per-axis scale has its own shape; the result still follows the data.
+// CHECK-LABEL: func.func @dequantize_per_axis
+// CHECK:         "onnx.DequantizeLinear"{{.*}} -> tensor<?x4x8xf32>
+func.func @dequantize_per_axis(%x: tensor<?x4x8xi8>, %s: tensor<4xf32>,
+                               %z: tensor<4xi8>) -> tensor<*xf32> {
+  %d = "onnx.DequantizeLinear"(%x, %s, %z) {axis = 1 : si64}
+      : (tensor<?x4x8xi8>, tensor<4xf32>, tensor<4xi8>) -> tensor<*xf32>
+  return %d : tensor<*xf32>
+}
+
+// The com.microsoft spellings arrive as onnx.Custom.
+// CHECK-LABEL: func.func @custom_quantized_ops_keep_shape
+// CHECK:         function_name = "QuantizeLinear"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "QLinearSigmoid"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "QLinearLeakyRelu"{{.*}} -> tensor<?x4xui8>
+// CHECK:         function_name = "DequantizeLinear"{{.*}} -> tensor<?x4xf32>
+func.func @custom_quantized_ops_keep_shape(%x: tensor<?x4xf32>, %s: tensor<f32>,
+                                           %z: tensor<ui8>) -> tensor<*xf32> {
+  %q = "onnx.Custom"(%x, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QuantizeLinear"}
+      : (tensor<?x4xf32>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %g = "onnx.Custom"(%q, %s, %z, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QLinearSigmoid"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %l = "onnx.Custom"(%g, %s, %z, %s, %z)
+      {domain_name = "com.microsoft", function_name = "QLinearLeakyRelu"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>, tensor<f32>, tensor<ui8>) -> tensor<*xui8>
+  %d = "onnx.Custom"(%l, %s, %z)
+      {domain_name = "com.microsoft", function_name = "DequantizeLinear"}
+      : (tensor<*xui8>, tensor<f32>, tensor<ui8>) -> tensor<*xf32>
+  return %d : tensor<*xf32>
+}
+
+// A custom op with no rule, and one from another domain, say nothing about
+// their result.
+// CHECK-LABEL: func.func @custom_unknown_stays_unranked
+// CHECK:         function_name = "Mystery"{{.*}} -> tensor<*xf32>
+// CHECK:         domain_name = "other"{{.*}} -> tensor<*xui8>
+func.func @custom_unknown_stays_unranked(%x: tensor<?x4xf32>)
+    -> (tensor<*xf32>, tensor<*xui8>) {
+  %a = "onnx.Custom"(%x) {domain_name = "com.microsoft", function_name = "Mystery"}
+      : (tensor<?x4xf32>) -> tensor<*xf32>
+  %b = "onnx.Custom"(%x) {domain_name = "other", function_name = "QuantizeLinear"}
+      : (tensor<?x4xf32>) -> tensor<*xui8>
+  return %a, %b : tensor<*xf32>, tensor<*xui8>
 }
