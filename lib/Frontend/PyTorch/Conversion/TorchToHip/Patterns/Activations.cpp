@@ -677,39 +677,6 @@ class NanToNumLowering : public OpConversionPattern<Torch::AtenNanToNumOp> {
   }
 };
 
-// where(c, x, s) and where(c, s, x) with a Python scalar s are masked fills of
-// x, so the scalar is never expanded to a tensor.
-template <typename TorchOp, bool ScalarOther>
-class WhereScalarLowering : public OpConversionPattern<TorchOp> {
-  using Base = OpConversionPattern<TorchOp>;
-  using Base::Base;
-  LogicalResult
-  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    auto type = cast<Torch::ValueTensorType>(op.getType());
-    Value tensor, scalar;
-    if constexpr (ScalarOther) {
-      tensor = op.getSelf();
-      scalar = op.getOther();
-    } else {
-      tensor = op.getOther();
-      scalar = op.getSelf();
-    }
-    // The mask may only broadcast to the tensor, not the other way round.
-    if (tensor.getType() != Type(type))
-      return rewriter.notifyMatchFailure(
-          op, "requires the tensor operand to have the result shape");
-    Value mask = op.getCondition();
-    if constexpr (ScalarOther)
-      mask = Torch::AtenLogicalNotOp::create(
-          rewriter, loc, cast<Torch::ValueTensorType>(mask.getType()), mask);
-    rewriter.template replaceOpWithNewOp<Torch::AtenMaskedFillScalarOp>(
-        op, type, tensor, mask, scalar);
-    return success();
-  }
-};
-
 // maximum and minimum keep a NaN of either operand, as PyTorch does, which
 // the kernel's compare-and-select does not for the first one. fmax and fmin
 // ignore a NaN instead and return the other operand.
@@ -992,8 +959,6 @@ void hip::pytorch::populateActivationPatterns(RewritePatternSet &patterns,
       MathFormLowering<Torch::AtenSinhOp, MathForm::Sinh>,
       MathFormLowering<Torch::AtenCoshOp, MathForm::Cosh>, IsInfLowering,
       NanToNumLowering, ClampTensorLowering,
-      WhereScalarLowering<Torch::AtenWhereScalarOtherOp, true>,
-      WhereScalarLowering<Torch::AtenWhereScalarSelfOp, false>,
       LerpLowering<Torch::AtenLerpScalarOp>,
       LerpLowering<Torch::AtenLerpTensorOp>,
       AddcLowering<Torch::AtenAddcmulOp, false>,
