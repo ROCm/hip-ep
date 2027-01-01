@@ -12,6 +12,7 @@
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <cmath>
@@ -104,19 +105,25 @@ bool inspectUses(Value value, llvm::DenseSet<Value> &visited, bool &hasIndex) {
   return true;
 }
 
-DenseElementsAttr foldRange(Torch::AtenArangeStartStepOp op,
-                            RankedTensorType type) {
+// arange(end) starts at 0, and arange(start, end) has step 1.
+template <typename RangeOp>
+DenseElementsAttr foldRange(RangeOp op, RankedTensorType type) {
+  if constexpr (!std::is_same_v<RangeOp, Torch::AtenArangeOp>)
+    if (scalar<int64_t>(op.getStart()) != 0)
+      return {};
+  if constexpr (std::is_same_v<RangeOp, Torch::AtenArangeStartStepOp>)
+    if (scalar<int64_t>(op.getStep()) != 1)
+      return {};
   if (type.getRank() != 1 || !type.getElementType().isSignedInteger(64) ||
-      scalar<int64_t>(op.getStart()) != 0 ||
       scalar<int64_t>(op.getEnd()) != type.getDimSize(0) ||
-      scalar<int64_t>(op.getStep()) != 1 ||
       !defaultOrType(op.getDtype(), type.getElementType()) ||
       !defaultOrFalse(op.getPinMemory()) ||
       (!isa<Torch::NoneType>(op.getLayout().getType()) &&
        scalar<int64_t>(op.getLayout()) != 0))
     return {};
   if (!isa<Torch::NoneType>(op.getDevice().getType())) {
-    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
+    auto device =
+        op.getDevice().template getDefiningOp<Torch::ConstantDeviceOp>();
     if (!device || (device.getValue() != "cpu" && device.getValue() != "cuda" &&
                     !device.getValue().starts_with("cuda:")))
       return {};
@@ -334,7 +341,8 @@ void hip::pytorch::foldStaticIndexCoordinates(ModuleOp module) {
   for (auto function : module.getOps<func::FuncOp>()) {
     for (Block &block : function.getBody()) {
       for (Operation &op : llvm::make_early_inc_range(block)) {
-        auto range = dyn_cast<Torch::AtenArangeStartStepOp>(op);
+        const bool isRange = isa<Torch::AtenArangeOp, Torch::AtenArangeStartOp,
+                                 Torch::AtenArangeStartStepOp>(op);
         // A reflection computes `extent - |i|`, whose folded operand is the
         // second one of the subtraction.
         const bool fromOperand =
@@ -342,14 +350,20 @@ void hip::pytorch::foldStaticIndexCoordinates(ModuleOp module) {
             (foldedCoordinates.contains(op.getOperand(0)) ||
              (isa<Torch::AtenSubTensorOp>(op) &&
               foldedCoordinates.contains(op.getOperand(1))));
-        if (!range && !fromOperand)
+        if (!isRange && !fromOperand)
           continue;
         Value result = op.getResult(0);
         auto type = getCoordinateType(result);
         if (!type)
           continue;
-        auto literal =
-            range ? foldRange(range, type) : foldCoordinates(&op, type);
+        auto literal = llvm::TypeSwitch<Operation *, DenseElementsAttr>(&op)
+                           .Case<Torch::AtenArangeOp, Torch::AtenArangeStartOp,
+                                 Torch::AtenArangeStartStepOp>([&](auto range) {
+                             return foldRange(range, type);
+                           })
+                           .Default([&](Operation *coordinate) {
+                             return foldCoordinates(coordinate, type);
+                           });
         if (literal) {
           rewriter.setInsertionPoint(&op);
           auto constant =
