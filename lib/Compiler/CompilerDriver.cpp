@@ -277,8 +277,9 @@ struct LayoutFeatures {
   }
   // The artifact target suffix: the parameter set decides the gate, the
   // instances, the forms and the load of every Winograd conv, so its key and
-  // fit name the module whenever Winograd is on. The layout alone reads no
-  // value of the set.
+  // fit name the module whenever Winograd is on. Without Winograd a cached
+  // module keeps the depthwise choices of the set it was compiled with, which
+  // change its speed but not its results.
   std::string tag() const {
     return winograd ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
   }

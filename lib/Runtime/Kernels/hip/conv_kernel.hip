@@ -5,6 +5,7 @@
 
 #include "hip_custom_kernels.h"
 #include "hip_arch_compat.h"
+#include "hip/depthwise_window_abi.h"
 #include "debug_log.h"
 
 #include <hip/hip_runtime.h>
@@ -1848,6 +1849,147 @@ static void launchDepthwise(hipStream_t stream, const void *x, const void *w,
                      static_cast<T *>(y), pr);
 }
 
+// Per-device host caches below hold this many device ordinals; a higher one is
+// queried on every call.
+constexpr int kMaxCachedDevices = 16;
+
+// Depthwise convolution with a square K x K filter, unit stride and dilation.
+//
+// conv_depthwise_kernel reads the input from memory once per tap and works out
+// a 64-bit address for each read. Here a block computes an 8x8 tile of one
+// output plane and stages the input window of the tile, K - 1 wider on each
+// axis, in LDS first. A 7x7 filter then reads most input elements from memory
+// about three times instead of 49, and a tap is an LDS read at a fixed offset
+// and an FMA. Positions outside the input are staged as zero, which covers any
+// padding.
+//
+// Measured on gfx1151 against conv_depthwise_kernel, 12 shapes per filter size
+// (5x5 to 112x112 maps, 16 to 960 channels, batch 1 to 8) in fp16 and fp32:
+// 1.5x to 2.7x faster at 3x3, 2.1x to 4.0x at 5x5, 2.6x to 3.9x at 7x7, 2.8x to
+// 4.3x at 9x9 and 2.7x to 4.7x at 11x11.
+constexpr int kDwTile = hipdnn::abi::kDepthwiseWindowTile;
+
+template <typename T, int kK>
+__global__ __launch_bounds__(kDwTile * kDwTile) void
+conv_depthwise_window_kernel(const T *__restrict__ x, const T *__restrict__ w,
+                             const T *__restrict__ bias, T *__restrict__ y,
+                             ConvParams pr) {
+  constexpr int kThreads = kDwTile * kDwTile;
+  constexpr int kSide = kDwTile + kK - 1;
+  __shared__ float win[kSide * kSide];
+
+  const int tid = threadIdx.x;
+  // blockIdx.x counts the tiles of every plane. The y and z axes of a grid
+  // hold 65536 blocks at most, which batch * channels can pass.
+  const int outH = static_cast<int>(pr.out0), outW = static_cast<int>(pr.out1);
+  const int tilesW = (outW + kDwTile - 1) / kDwTile;
+  const int tiles = tilesW * ((outH + kDwTile - 1) / kDwTile);
+  const int plane = blockIdx.x / tiles; // batch * channels + channel
+  const int tile = blockIdx.x - plane * tiles;
+  const int64_t oc = plane % pr.Cout;
+
+  float wf[kK * kK];
+#pragma unroll
+  for (int k = 0; k < kK * kK; ++k) wf[k] = to_float<T>(w[oc * (kK * kK) + k]);
+
+  const int inH = pr.in0i, inW = pr.in1i;
+  const int tileRow = tile / tilesW;
+  const int row0 = tileRow * kDwTile;
+  const int col0 = (tile - tileRow * tilesW) * kDwTile;
+
+  const T *xPlane = x + plane * pr.inPlane;
+#pragma unroll
+  for (int i = tid; i < kSide * kSide; i += kThreads) {
+    const int r = i / kSide;
+    const int iy = row0 + r - static_cast<int>(pr.p0);
+    const int ix = col0 + (i - r * kSide) - static_cast<int>(pr.p1);
+    const bool inside = static_cast<unsigned>(iy) < static_cast<unsigned>(inH) &&
+                        static_cast<unsigned>(ix) < static_cast<unsigned>(inW);
+    win[i] = inside ? to_float<T>(xPlane[static_cast<int64_t>(iy) * inW + ix])
+                    : 0.0f;
+  }
+  __syncthreads();
+
+  const int r = tid / kDwTile;
+  const int c = tid - r * kDwTile;
+  if (row0 + r >= outH || col0 + c >= outW) return;
+  const float *in = win + r * kSide + c;
+  float acc = bias ? to_float<T>(bias[oc]) : 0.0f;
+#pragma unroll
+  for (int i = 0; i < kK; ++i)
+#pragma unroll
+    for (int j = 0; j < kK; ++j) acc += wf[i * kK + j] * in[i * kSide + j];
+  y[plane * pr.Nout + static_cast<int64_t>(row0 + r) * outW + col0 + c] =
+      from_float<T>(acc);
+}
+
+// Whether conv_depthwise_window_kernel was measured on the current device.
+// Cached per device ordinal; a failed query keeps the general kernel, is not
+// cached, and clears the error it left so the check after the launch does not
+// report it.
+static bool deviceHasDepthwiseWindowKernel() {
+  static int cached[kMaxCachedDevices] = {}; // 0 not queried, 1 no, 2 yes
+  int dev = 0;
+  hipDeviceProp_t prop{};
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (dev < kMaxCachedDevices && cached[dev] > 0) return cached[dev] == 2;
+  if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  const bool has = hipdnn::abi::isDepthwiseWindowArch(prop.gcnArchName);
+  if (dev < kMaxCachedDevices) cached[dev] = has ? 2 : 1;
+  return has;
+}
+
+template <typename T, int kK>
+static void launchDepthwiseWindow(hipStream_t stream, const void *x,
+                                  const void *w, const void *bias, void *y,
+                                  const ConvParams &pr) {
+  const int64_t tiles = ((pr.out0 + kDwTile - 1) / kDwTile) *
+                        ((pr.out1 + kDwTile - 1) / kDwTile);
+  dim3 grid(static_cast<unsigned>(tiles * pr.N * pr.Cout));
+  hipLaunchKernelGGL((conv_depthwise_window_kernel<T, kK>), grid,
+                     dim3(kDwTile * kDwTile), 0, stream,
+                     static_cast<const T *>(x), static_cast<const T *>(w),
+                     static_cast<const T *>(bias), static_cast<T *>(y), pr);
+}
+
+template <typename T, int... kSizes>
+static void launchDepthwiseWindowForSize(hipStream_t stream, const void *x,
+                                         const void *w, const void *bias,
+                                         void *y, const ConvParams &pr,
+                                         std::integer_sequence<int, kSizes...>) {
+  ((pr.k0 == kSizes
+        ? launchDepthwiseWindow<T, kSizes>(stream, x, w, bias, y, pr)
+        : void()),
+   ...);
+}
+
+// Launches the window kernel if it covers this depthwise convolution. Otherwise
+// launches nothing and returns false. bf16 and outputs with a side below 5 were
+// not measured.
+template <typename T>
+static bool tryLaunchDepthwiseWindow(hipStream_t stream, const void *x,
+                                     const void *w, const void *bias, void *y,
+                                     const ConvParams &pr) {
+  if constexpr (!std::is_same<T, hip_bfloat16>::value) {
+    if (pr.k2 == 1 && pr.p2 == 0 && pr.in2 == 1 && pr.out2 == 1 &&
+        pr.k0 == pr.k1 && pr.s0 == 1 && pr.s1 == 1 && pr.d0 == 1 &&
+        pr.d1 == 1 && pr.out0 >= 5 && pr.out1 >= 5 &&
+        hipdnn::abi::isDepthwiseWindowSize(pr.k0) &&
+        deviceHasDepthwiseWindowKernel()) {
+      launchDepthwiseWindowForSize<T>(stream, x, w, bias, y, pr,
+                                      hipdnn::abi::DepthwiseWindowSizes{});
+      return true;
+    }
+  }
+  return false;
+}
+
 // True depthwise: one input channel and one output channel per group. The
 // channel-multiplier case (MPerGroup > 1) still has a real contraction per
 // output row and is left to the ladder.
@@ -1875,10 +2017,6 @@ static void launchDepthwiseForShape(hipStream_t stream, const void *x,
 // ---------------------------------------------------------------------------
 // Launch
 // ---------------------------------------------------------------------------
-
-// Per-device host caches below hold this many device ordinals; a higher one is
-// queried on every call.
-constexpr int kMaxCachedDevices = 16;
 
 // Compute units the driver reports. On RDNA this counts WGPs rather than CUs (a
 // 40-CU 8060S reports 20), so it is only ever usable as a relative "how wide is
@@ -2759,8 +2897,12 @@ static int launch(hipStream_t stream, const void *x, const void *w,
   // contraction is shared by the whole block, which neither tiled kernel can
   // exploit and conv_direct pays for on every tap.
   if (isDepthwise(pr)) {
-    logPick("depthwise", pr);
-    launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
+    if (tryLaunchDepthwiseWindow<T>(stream, x, w, bias, y, pr)) {
+      logPick("depthwise_window", pr);
+    } else {
+      logPick("depthwise", pr);
+      launchDepthwiseForShape<T>(stream, x, w, bias, y, pr);
+    }
     hipError_t derr = hipGetLastError();
     if (derr != hipSuccess) {
       fprintf(stderr, "[custom_kernels] hip_conv depthwise launch failed: %s\n",

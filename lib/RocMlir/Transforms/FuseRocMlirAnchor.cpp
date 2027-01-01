@@ -12,8 +12,10 @@
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/FunctionRoles.h"
+#include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 #include "hip/RocMlir/Transforms/Passes.h"
 #include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
+#include "hip/depthwise_window_abi.h"
 
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVectorExtras.h>
@@ -57,6 +59,38 @@ bool allEqual(ArrayAttr values, int64_t expected) {
   return llvm::all_of(values, [&](Attribute a) {
     return cast<IntegerAttr>(a).getInt() == expected;
   });
+}
+
+// Whether the runtime's depthwise window kernel (tryLaunchDepthwiseWindow in
+// conv_kernel.hip) computes `conv` faster than a rocMLIR kernel of the conv
+// alone, which has one GEMM row per channel and reads the input again for each
+// tap. The limits are per arch (ConvLayoutParams.h).
+bool prefersDepthwiseWindowKernel(ConvOp conv,
+                                  const DepthwiseWindowParams &params) {
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  auto weights = cast<RankedTensorType>(conv.getWeights().getType());
+  auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+  Type element = input.getElementType();
+  int64_t group = static_cast<int64_t>(conv.getGroup());
+  if (input.getRank() != 4 || weights.getElementType() != element ||
+      !(element.isF16() || element.isF32()) || group <= 1 ||
+      input.getDimSize(1) != group || weights.getDimSize(0) != group ||
+      weights.getDimSize(1) != 1 || !allEqual(conv.getStrides(), 1) ||
+      !allEqual(conv.getDilations(), 1))
+    return false;
+  int64_t filter = weights.getDimSize(2);
+  if (weights.getDimSize(3) != filter ||
+      !hipdnn::abi::isDepthwiseWindowSize(filter))
+    return false;
+  int64_t height = output.getDimSize(2), width = output.getDimSize(3);
+  if (std::min(height, width) < params.minOutputSide)
+    return false;
+  if (element.isF32())
+    return filter >= params.minFilterF32;
+  constexpr int64_t kTile = hipdnn::abi::kDepthwiseWindowTile;
+  bool partTiles = 3 * height * width < 2 * llvm::alignTo(height, kTile) *
+                                            llvm::alignTo(width, kTile);
+  return !partTiles || filter >= params.minFilterPartTilesF16;
 }
 
 // The weights operand that an anchor's kernel can read as packed int4: the
@@ -835,14 +869,34 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
 
 class AnchorPlanner {
 public:
-  AnchorPlanner(Block &block, bool int4Weights, bool attention)
-      : block(block), int4Weights(int4Weights), attention(attention) {}
+  AnchorPlanner(Block &block, bool int4Weights, bool attention, StringRef arch)
+      : block(block), int4Weights(int4Weights), attention(attention),
+        params(findConvLayoutParams(arch)) {}
 
+  // A depthwise conv that the runtime has a faster kernel for stays a HIP op
+  // when its rocMLIR kernel would fuse no computation. Whether it would is
+  // known only once every anchor has its plan, so the rest is then planned
+  // again without these convs, and can take the views they leave.
   SmallVector<KernelPlan> plan() {
+    SmallVector<KernelPlan> plans = planAnchors({});
+    DenseSet<Operation *> left;
+    for (const KernelPlan &plan : plans)
+      if (runsOnDepthwiseWindowKernel(plan))
+        left.insert(plan.anchor);
+    return left.empty() ? plans : planAnchors(left);
+  }
+
+  const DenseSet<Operation *> &getTaken() const { return taken; }
+
+private:
+  SmallVector<KernelPlan> planAnchors(const DenseSet<Operation *> &left) {
+    taken.clear();
+    inputViews.clear();
     SmallVector<KernelPlan> plans;
     for (Operation &op : block)
       if (std::optional<Decomposition> kind =
-              getAnchorKind(&op, int4Weights, attention))
+              getAnchorKind(&op, int4Weights, attention);
+          kind && !left.contains(&op))
         plans.push_back({&op, *kind, {}, {}});
     for (KernelPlan &plan : plans)
       claimInputViews(plan);
@@ -853,9 +907,51 @@ public:
     return plans;
   }
 
-  const DenseSet<Operation *> &getTaken() const { return taken; }
+  // Fusion saves the other op's kernel and a pass over memory, so a conv that
+  // fuses an elementwise op, on its result or its input, stays with rocMLIR.
+  // KernelRegion also takes a lone pointwise producer that is in no module, and
+  // a nearest upsample. A view other than a reshape becomes a launch of its own
+  // when the conv is left out, so the conv then needs enough taps to earn that
+  // back.
+  bool runsOnDepthwiseWindowKernel(const KernelPlan &plan) const {
+    auto conv = dyn_cast<ConvOp>(plan.anchor);
+    if (!conv || !params.depthwiseWindow || plan.kind != Decomposition::None ||
+        !prefersDepthwiseWindowKernel(conv, *params.depthwiseWindow) ||
+        !plan.prologue.empty() ||
+        !llvm::all_of(plan.epilogue, allowsForwardView))
+      return false;
+    auto launches = [](Operation *view) {
+      return getFusableViewKind(view) != ViewKind::Reshape;
+    };
+    bool addsLaunch = llvm::any_of(plan.epilogue, launches);
+    // What the kernel reads behind the views it claims.
+    auto skipViews = [&](Value value) {
+      for (Operation *view = value.getDefiningOp();
+           view && inputViews.contains(view); view = value.getDefiningOp()) {
+        addsLaunch |= launches(view);
+        value = getDataInputs(view, conv.getCtx())->front();
+      }
+      return value;
+    };
+    Value input = skipViews(conv.getInput());
+    skipViews(conv.getWeights());
+    if (Value bias = conv.getBias())
+      skipViews(bias);
+    auto weights = cast<RankedTensorType>(conv.getWeights().getType());
+    auto output = cast<RankedTensorType>(conv->getResult(0).getType());
+    if (addsLaunch && output.getNumElements() * weights.getDimSize(2) *
+                              weights.getDimSize(3) <
+                          params.depthwiseWindow->minTapsWithView)
+      return false;
+    Operation *producer = input.getDefiningOp();
+    if (!producer || !input.hasOneUse() || taken.contains(producer) ||
+        allowsInputView(producer))
+      return true;
+    auto resize = dyn_cast<ResizeOp>(producer);
+    return resize ? !isNearestRepeatResize(resize)
+                  : !isFusablePrologue(producer);
+  }
 
-private:
   // Whether `module` can run in the epilogue of the kernel that `kernel`
   // holds. Every value it computes from a kernel value keeps that value's
   // shape, since rocMLIR cannot invert a broadcast of an epilogue value. Only
@@ -1169,6 +1265,7 @@ private:
   Block &block;
   bool int4Weights;
   bool attention;
+  const ConvLayoutParams &params;
   DenseSet<Operation *> taken;
   // The views that an anchor reads as its input, which no epilogue takes. They
   // are not in `taken`: the outline absorbs them like any input view.
@@ -1374,7 +1471,7 @@ public:
         rewriter.setInsertionPoint(region);
         inlineRocMlirAttention(region, rewriter);
       }
-    AnchorPlanner planner(block, int4Weights, attention);
+    AnchorPlanner planner(block, int4Weights, attention, arch);
     SmallVector<KernelPlan> plans = planner.plan();
     claimed = &planner.getTaken();
     rankOneShape = Value();

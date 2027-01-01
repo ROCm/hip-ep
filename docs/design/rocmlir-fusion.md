@@ -366,6 +366,28 @@ kind. The pass makes a plan for every anchor
 first, and then outlines the plans. Every anchor goes through the same
 planning steps below.
 
+### Depthwise convolutions left to the runtime
+
+rocMLIR lowers a depthwise convolution to one GEMM row per channel, which reads
+the input again for each filter tap. The runtime has a kernel that stages the
+input window of an output tile in LDS (`conv_depthwise_window_kernel` in
+`conv_kernel.hip`). A convolution that this kernel covers (one input and one
+output channel per group, a square 3, 5, 7, 9 or 11 filter, unit stride and
+dilation, f16 or f32) stays a `hip.conv` when its plan fuses no computation: no
+elementwise module or crop in the epilogue, and no pointwise op or upsample on
+its input. A reshape does not count. A transpose or another view, on either
+side, would become a launch of its own, so the convolution then also needs
+enough filter taps (output elements times filter size). A convolution that
+fuses computation stays an anchor, because fusion saves the kernel of the other
+op. The other anchors are planned again without the convolutions left out, so
+they can take the views those would have taken.
+
+rocMLIR stays the faster one for outputs smaller than 6x6, for small filters in
+f32, and in f16 when the output leaves much of the 8x8 tiles empty, a 9x9 map
+for example. These limits are measured per GPU (`DepthwiseWindowParams` in
+`ConvLayoutParams.h`). A GPU without them, today every one but gfx1151,
+compiles all of its depthwise convolutions with rocMLIR.
+
 ### Input views
 
 Before any epilogue, each anchor claims the views that only it reads, back from

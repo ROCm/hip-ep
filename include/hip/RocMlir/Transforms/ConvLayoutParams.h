@@ -53,12 +53,29 @@ enum WinogradForm : unsigned {
   kWinogradFormOddClass = 1u << 4,
 };
 
+/// Where the runtime's depthwise window kernel (depthwise_window_abi.h) is
+/// faster than a rocMLIR kernel that fuses no computation.
+struct DepthwiseWindowParams {
+  /// The smallest output height and width. The kernel computes whole tiles, so
+  /// a small output wastes most of its one tile.
+  int64_t minOutputSide = 0;
+  /// The smallest filter side in f32.
+  int64_t minFilterF32 = 0;
+  /// The smallest filter side in f16 when the output fills less than two
+  /// thirds of the kernel's tiles. With fuller tiles every filter runs there.
+  int64_t minFilterPartTilesF16 = 0;
+  /// The filter taps (output elements times filter size) that earn back the
+  /// launch of a transpose, or of another view that the rocMLIR kernel would
+  /// take.
+  int64_t minTapsWithView = 0;
+};
+
 struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
   std::string key;
-  /// Which fit the values come from. Part of the artifact target, so it
-  /// changes with every change of a value below.
+  /// Which fit the values come from. Part of the artifact target while
+  /// Winograd is on, so it changes with every change of a value below.
   std::string fit;
   /// Winograd is on when HIPDNN_EP_WINOGRAD is unset.
   bool winogradDefaultOn = false;
@@ -88,6 +105,11 @@ struct ConvLayoutParams {
 
   /// N * C * K from which the 8-wave instance runs a Winograd conv.
   int64_t eightWaveWork = 0;
+
+  /// Absent: rocMLIR compiles every depthwise conv. The runtime launches the
+  /// window kernel on the same arches only (deviceHasDepthwiseWindowKernel in
+  /// conv_kernel.hip).
+  std::optional<DepthwiseWindowParams> depthwiseWindow;
 };
 
 /// The parameter sets of the arches that have a fit.

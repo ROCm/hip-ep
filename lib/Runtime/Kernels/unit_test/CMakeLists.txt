@@ -77,6 +77,10 @@ function(add_kernel_package_ut arch executable_name source_file)
       ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/sparse_paged_attention)
   endif()
 
+  if(source_file MATCHES "^conv/")
+    list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/include)
+  endif()
+
   if(source_file MATCHES "^qmoe/")
     list(APPEND ut_includes ${CMAKE_SOURCE_DIR}/lib/Runtime/real ${CMAKE_SOURCE_DIR}/include
       ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/autotune/matmul_nbits)
