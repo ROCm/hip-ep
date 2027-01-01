@@ -7,6 +7,7 @@
 #define HIP_COMPILER_COMPILER_DRIVER_H
 
 #include "compilation_options_generated.h"
+#include "hip/Compiler/OpReport.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringRef.h"
 #include <memory>
@@ -51,6 +52,10 @@ public:
   /// When set, onnx.Constant data is written to "constants.bin" via fs
   /// instead of being embedded in the DLL. Must be called before compile().
   void setFileSystem(morphizen::FileSystem *fs) { fileSystem_ = fs; }
+
+  /// The op report of the next compile. A frontend that converts its ops before
+  /// it calls the driver attaches this to its own pass manager.
+  OpReport &opReport() { return opReport_; }
 
   /// Compile MLIR string to output file.
   bool compile(llvm::StringRef input_mlir, const std::string &output_path,
@@ -133,6 +138,7 @@ private:
   void cleanupIntermediates(const std::string &basePath);
 
   morphizen::FileSystem *fileSystem_ = nullptr;
+  OpReport opReport_;
 };
 
 } // namespace hip::compiler

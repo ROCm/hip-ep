@@ -104,7 +104,11 @@ for the options both share:
 hip-torch-runner -m model.pt2 --verify                     # GPU vs PyTorch eager: PASS / VERIFY FAIL
 hip-torch-runner -m model.pt2 --warmup 10 --iterations 100 # timing
 hip-torch-runner -m my_model.py --verify                   # defines model, example_inputs
+hip-torch-runner -m model.pt2 --no-run                     # compile only
 ```
+
+With `HIPDNN_EP_DEBUG=1` it prints which HIP ops each op became; see
+[op-report.md](design/op-report.md).
 
 | `-m` | Model and inputs |
 | --- | --- |

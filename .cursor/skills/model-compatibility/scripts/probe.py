@@ -20,10 +20,9 @@ ways and the distinction drives different work:
           externalization needs an injected FileSystem that hip-mlir-opt does
           not have.
 
-Support is read from the IR diff rather than from the
-"[convert-onnx-to-hip] N unconverted ..." line, so a change to that
-diagnostic's wording cannot silently break the verdict. The line is still
-captured as a cross-check.
+Support is read from the IR diff rather than from the UNSUPPORTED lines of the
+compiler's op report, so a change to that report's wording cannot silently break
+the verdict. The lines are still captured as a cross-check.
 
 Usage:
   python probe.py <ep_input.mlir> <ep_input_ops.json> <out_dir> --package <pkg>
@@ -87,7 +86,7 @@ _LOC_DEF = re.compile(r'^#(loc\d+)\s*=\s*loc\(".*":(\d+):\d+\)')
 _LOC_USE = re.compile(r"loc\(#(loc\d+)\)")
 _QUOTED_OP = re.compile(r'"([a-z][a-z0-9_]*\.[A-Za-z0-9_]+)"\s*\(')
 _BARE_OP = re.compile(r"=\s*([a-z][a-z0-9_]*\.[a-z0-9_.]+)")
-_UNCONVERTED_LINE = re.compile(r"^\s{2}(onnx\.\S+)\s+x(\d+)\s*$")
+_UNSUPPORTED_LINE = re.compile(r"^\s+(\d+)  (\S+)")
 _WRAP_SYM = re.compile(r"\bwrap_\w+")
 
 
@@ -213,21 +212,20 @@ def read_conversion_result(after_path: Path) -> dict[int, dict]:
 
 
 def parse_unconverted_diagnostic(log: str) -> dict[str, int]:
-    """Parse the compiler's own unconverted-operator summary, for cross-check."""
+    """Parse the UNSUPPORTED section of the compiler's op report, for cross-check."""
     found: dict[str, int] = {}
-    seen_header = False
+    in_section = False
     for line in log.splitlines():
-        if "unconverted onnx op type(s) still live" in line:
-            seen_header = True
+        if line.startswith("  UNSUPPORTED: "):
+            in_section = True
             continue
-        if not seen_header:
+        if not in_section:
             continue
-        m = _UNCONVERTED_LINE.match(line.rstrip())
+        m = _UNSUPPORTED_LINE.match(line)
         if not m:
-            if line.strip():
-                seen_header = False
+            in_section = False
             continue
-        found[m.group(1)] = int(m.group(2))
+        found[m.group(2)] = int(m.group(1))
     return found
 
 

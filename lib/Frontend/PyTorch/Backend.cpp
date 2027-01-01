@@ -565,7 +565,8 @@ void recordDynamicShapes(const mlir::hip::pytorch::SymbolicSignature &signature,
 
 void prepareEntryPoint(mlir::ModuleOp module,
                        hipep_pytorch_executable &executable,
-                       std::string &diagnostics) {
+                       std::string &diagnostics,
+                       hip::compiler::OpReport &opReport) {
   mlir::hip::pytorch::SymbolicSignature signature;
   auto entry = module.lookupSymbol<mlir::func::FuncOp>("main");
   if (entry && module.lookupSymbol("main_graph"))
@@ -577,6 +578,7 @@ void prepareEntryPoint(mlir::ModuleOp module,
       throw UnsupportedGraph("could not add the HIP context argument");
     signature = mlir::hip::pytorch::collectSymbolicSignature(entry, 1);
     mlir::PassManager lower(module.getContext());
+    opReport.attach(lower);
     lower.addPass(mlir::hip::pytorch::createConvertTorchToHipPass());
     if (mlir::failed(lower.run(module)))
       throw UnsupportedGraph(
@@ -985,9 +987,9 @@ void compileToBitcode(llvm::StringRef text,
     throw std::invalid_argument(
         diagnostics.empty() ? "could not parse the MLIR module" : diagnostics);
 
-  prepareEntryPoint(*source, executable, diagnostics);
-  llvm::raw_svector_ostream bitcodeOutput(bitcode);
   hip::compiler::CompilerDriver compiler;
+  prepareEntryPoint(*source, executable, diagnostics, compiler.opReport());
+  llvm::raw_svector_ostream bitcodeOutput(bitcode);
   compiler.setFileSystem(&executable.files);
   std::string error;
   if (!compiler.compileHipModuleToBitcode(*source, bitcodeOutput, options,

@@ -806,9 +806,12 @@ RocMlirOp outline(const KernelParts &parts, bool elementwise,
     inits.push_back(tensor::EmptyOp::create(rewriter, loc, type.getShape(),
                                             type.getElementType()));
   }
-  auto dispatch =
-      RocMlirOp::create(rewriter, loc, resultTypes, SymbolRefAttr::get(kernel),
-                        context, dispatchOperands, inits);
+  // The dispatch stands for every op it runs (the op report reads this).
+  Location dispatchLoc = rewriter.getFusedLoc(llvm::map_to_vector(
+      ops, [](Operation *op) -> Location { return op->getLoc(); }));
+  auto dispatch = RocMlirOp::create(rewriter, dispatchLoc, resultTypes,
+                                    SymbolRefAttr::get(kernel), context,
+                                    dispatchOperands, inits);
   for (auto [value, replacement] : llvm::zip(results, dispatch.getResults()))
     rewriter.replaceUsesWithIf(value, replacement, [&](OpOperand &use) {
       return !ops.contains(use.getOwner());

@@ -587,6 +587,7 @@ with every split run by compiled code.
 | Environment | |
 |---|---|
 | `HIPEP_BACKEND_LOG=1` | each split (compiled or ggml-hip, and why), each compile, and a summary |
+| `HIPDNN_EP_DEBUG=1` | hip-ep's debug log, with the HIP ops each operation of a compiled split became ([op-report.md](op-report.md)) |
 | `GGML_HIP_HIPEP=0` | ggml-hip runs every split alone |
 | `HIPEP_BACKEND_WAIT=1` | compiles on the calling thread (ggml-hip) |
 | `HIPEP_BACKEND_OPS=MUL_MAT,ADD` | only these operations (bisecting) |

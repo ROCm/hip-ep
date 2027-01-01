@@ -22,6 +22,7 @@
 // module containing ONLY the `rock.kernel` funcs (main_graph and its hip.* ops
 // are dropped from the clone we compile).
 
+#include "hip/Compiler/OpReport.h"
 #include "hip/Compiler/RocMlir/RocMlirAutotune.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 #include "hip/Compiler/RocMlir/RocMlirProblemCache.h"
@@ -477,7 +478,9 @@ int main(int argc, char **argv) {
   // in this hip form: it is the artifact we mutate at the end.
   llvm::errs() << "[hip-rocmlir-compiler] input dialect: "
                << (isOnnxInput ? "onnx" : "hip") << "\n";
+  hip::compiler::OpReport opReport;
   mlir::PassManager pm(module->getContext());
+  opReport.attach(pm);
   if (isOnnxInput) {
     mlir::hip::SimplifyOnnxPassOptions simplifyOpts;
     simplifyOpts.demoteF64 = demoteF64;
@@ -700,6 +703,7 @@ int main(int argc, char **argv) {
         mlir::hip::kDefaultExternalizeMinNumElements;
     tailOpts.skipConstantData = true;
     mlir::PassManager tailPm(module->getContext());
+    opReport.attach(tailPm);
     mlir::hip::buildOnnxToHipPipelineTail(tailPm, tailOpts, &fs);
     if (mlir::failed(tailPm.run(*module))) {
       llvm::errs() << "error: ONNX-to-HIP tail passes failed\n";
@@ -722,6 +726,7 @@ int main(int argc, char **argv) {
   {
     mlir::hip::HipToLLVMPipelineOptions llvmOpts;
     mlir::PassManager llvmPm(module->getContext());
+    opReport.attach(llvmPm);
     mlir::hip::buildHipToLLVMPipeline(llvmPm, llvmOpts);
     if (mlir::failed(llvmPm.run(*module))) {
       compilePhaseTimes.hipToLlvmMs += millisecondsSince(hipToLlvmStart);
