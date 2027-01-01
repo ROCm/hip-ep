@@ -312,6 +312,32 @@ module {
 
 // -----
 
+// H * W = 2^27, the first size past the limit.
+module {
+  func.func @winograd_f32_image(%ctx: !hip.context, %x: memref<1x8x8192x16384xf32, 1>,
+                    %w: memref<8x8x3x3xf32, 1>, %y: memref<1x8x8192x16384xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x8x8192x16384xf32, 1>, memref<8x8x3x3xf32, 1>)
+        outs(%y : memref<1x8x8192x16384xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+// H * W = 2^64 does not fit in int64.
+module {
+  func.func @winograd_f32_image_overflow(%ctx: !hip.context, %x: memref<1x8x4294967296x4294967296xf32, 1>,
+                    %w: memref<8x8x3x3xf32, 1>, %y: memref<1x8x4294967296x4294967296xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x8x4294967296x4294967296xf32, 1>, memref<8x8x3x3xf32, 1>)
+        outs(%y : memref<1x8x4294967296x4294967296xf32, 1>)
+    return
+  }
+}
+
+// -----
+
 module {
   func.func @winograd_f32_waves(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
                     %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
