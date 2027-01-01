@@ -33,10 +33,11 @@ namespace mlir::hip {
 void inlineRocMlirElementwise(RocMlirElementwiseOp op, RewriterBase &rewriter) {
   Block &body = op.getBody().front();
   auto yield = cast<YieldOp>(body.getTerminator());
-  SmallVector<Value> results(yield.getValues());
   SmallVector<Value> arguments = {op.getCtx()};
   llvm::append_range(arguments, op.getInputs());
   rewriter.inlineBlockBefore(&body, op, arguments);
+  // Read after the inline, which replaces the block arguments.
+  SmallVector<Value> results(yield.getValues());
   rewriter.eraseOp(yield);
   rewriter.replaceOp(op, results);
 }
