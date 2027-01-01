@@ -12,6 +12,7 @@
 
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
+#include "mlir/IR/MLIRContext.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
 #include <optional>
@@ -70,6 +71,19 @@ void testSelectNumCU() {
         "no device leaves rock.num_cu unset");
   check(selectRocMlirNumCU("gfx1151", RocMlirDevice{"gfx1151", 0}) == 0,
         "a device without a count leaves rock.num_cu unset");
+}
+
+// The widest f32 head whose attention kernel pays is a value of the arch, and
+// no limit where f32 has matrix instructions.
+void testMaxF32HeadDim() {
+  mlir::MLIRContext context;
+  using mlir::hip::getRocMlirMaxF32HeadDim;
+  check(getRocMlirMaxF32HeadDim(context, "gfx1151") == 128,
+        "gfx1151 takes f32 attention kernels with heads up to 128");
+  check(getRocMlirMaxF32HeadDim(context, "gfx1201") == 64,
+        "gfx1201 takes f32 attention kernels with heads up to 64");
+  check(getRocMlirMaxF32HeadDim(context, "gfx942") == 0,
+        "no limit on an arch with f32 matrix instructions");
 }
 
 void testResolveNumCU() {
@@ -372,6 +386,7 @@ void testGfx117xTarget() {
 
 int main() {
   testSelectNumCU();
+  testMaxF32HeadDim();
   testResolveNumCU();
   testArtifactTarget();
   testArtifactTargetFromOptions();

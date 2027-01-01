@@ -357,6 +357,7 @@ llvm::json::Object describeChoice(const AttentionDesc &desc,
       {"score_bytes", choice.profit.scoreBytes},
       {"compute_units", target.computeUnits},
       {"cache_bytes", target.lastLevelCacheBytes},
+      {"max_f32_head", target.maxF32HeadDim},
   };
 }
 
@@ -371,7 +372,7 @@ struct FuseRocMlirAttentionPass
     Block &block = funcOp.getBody().front();
     SmallVector<MiopenSoftmaxOp> softmaxes(block.getOps<MiopenSoftmaxOp>());
     IRRewriter rewriter(&getContext());
-    const AttentionTarget target{numCU, cacheBytes};
+    const AttentionTarget target{numCU, cacheBytes, maxF32HeadDim};
     std::vector<llvm::json::Object> records;
     // Whether the kernel is chosen for an attention that a kernel can take.
     auto choose = [&](const AttentionDesc &desc) {

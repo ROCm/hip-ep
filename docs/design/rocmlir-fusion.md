@@ -738,12 +738,12 @@ runs plays no part in the choice.
 For an attention in pieces, whether the kernel is the faster way is a second,
 separate rule: `chooseAttentionKernel`
 (`include/hip/RocMlir/Transforms/RocMlirAttentionProfit.h`), a function of
-the `AttentionDesc` and of two facts of the target. `hip-fuse-rocmlir-attention`
+the `AttentionDesc` and of three facts of the target. `hip-fuse-rocmlir-attention`
 asks it once for each attention a kernel can take; for a
 `hip.multi_head_attention` it answers "taken" with the reason `supported`,
 and for an attention in pieces it applies the rule below.
 
-A kernel pays when both conditions hold (`attentionKernelProfit`):
+A kernel pays when all three conditions hold (`attentionKernelProfit`):
 
 1. **Its workgroups fill the device.** An attention kernel runs one workgroup
    for each tile of 32 queries of each group (`G` = batch entries times
@@ -759,13 +759,29 @@ A kernel pays when both conditions hold (`attentionKernelProfit`):
    kernel pays when `G * S * T * 4 bytes > last-level cache`; f32 scores that
    stay in the cache cost the alternative little, and its f32 products are
    the faster ones. f16 and bf16 always pass this condition.
+3. **Its elements are half precision, or its heads are narrow.** Both ways
+   multiply `G * S * T * d` elements twice (`d` is the head dimension). The
+   kernel does it with a tile of 32 queries and 32 keys, because one
+   workgroup holds the scores of its tile, the running softmax and a part of
+   the output row in registers. Without matrix instructions, every element
+   of Q, K and V is then loaded once for each 32 products, where the two
+   products use tiles of 64 to 256. This loss is per product, so it grows with
+   `d`. The scores the kernel saves do not grow with `d`, and they cost less
+   on a GPU with more memory bandwidth for its compute. On an arch without
+   matrix instructions for f32, an f32 kernel pays when `d <= 128`, and when
+   `d <= 64` on gfx12.
+   A wider head still gets the kernel when its scores are larger than 1 GiB
+   (`kMaxStoredScoreBytes`): the alternative holds the scores twice, before
+   and after the softmax, and a device with little memory must not fail for
+   speed.
 
 The target facts are the compute units of the device (the count stamped as
-`rock.num_cu`) and the last-level cache of the arch (rocMLIR's chip table,
-`getRocMlirLastLevelCacheBytes`). A fact that is not known is 0, and its
+`rock.num_cu`), the last-level cache of the arch (rocMLIR's chip table,
+`getRocMlirLastLevelCacheBytes`) and the widest f32 head of the arch
+(`getRocMlirMaxF32HeadDim`). A fact that is not known is 0, and its
 condition then declines nothing: with no device, or a compile for another
-chip than the device, the compute units are unknown and only the cache
-condition applies. The rule declines a kernel only on evidence that the
+chip than the device, the compute units are unknown and only the two
+conditions on f32 apply. The rule declines a kernel only on evidence that the
 alternative is faster on this target.
 
 **Profitability only chooses between two alternatives that both work.**
@@ -787,7 +803,8 @@ before the `main_graph` record of the compile:
 {"kind":"attention","op":"hip.rocmlir_attention","decision":"declined",
  "reason":"its 8 workgroups do not fill 20 compute units",
  "groups":8,"queries":1,"keys":1500,"head":64,"type":"f32",
- "workgroups":8,"score_bytes":48000,"compute_units":20,"cache_bytes":33554432}
+ "workgroups":8,"score_bytes":48000,"compute_units":20,"cache_bytes":33554432,
+ "max_f32_head":128}
 ```
 
 #### Measurements behind the rule
@@ -827,6 +844,63 @@ attention kernels (the slowest are 0.987, 0.993 and 0.996), and the geometric
 mean of the ratio over 19 models is 1.093, against 1.070 with every attention
 forced.
 
+The limit on the f32 head comes from models of one attention, whose inputs are
+the model inputs: the latency with the kernel, and as two products and a
+softmax. The ratio is as above. Every form has quick tuning, except that `*`
+marks a separate form with full tuning, which made it up to a third faster at
+the edge. Exhaustive tuning of the kernel was tried for `4, 4096, 4096, 96`,
+`1, 4096, 4096, 64` and `1, 16384, 16384, 512` on gfx1151 and gained nothing.
+gfx1201 has 32 compute units (`rock.num_cu`), one of them masked off.
+
+| G, S, T, d | Scores | gfx1151 (ms) | Ratio | gfx1201 (ms) | Ratio |
+|---|---|---|---|---|---|
+| 6144, 64, 64, 30 | 96 MiB | - | - | 0.46, 1.08 | 2.35 |
+| 16, 1024, 1024, 32 | 64 MiB | 0.65, 2.55 | 3.94 | - | - |
+| 8, 4096, 4096, 32 | 512 MiB | 4.84, 14.6 | 3.02 | 2.45, 4.71 | 1.92 |
+| 8, 4096, 4096, 40 | 512 MiB | 6.58, 12.8 | 1.95 | 3.54, 4.68* | 1.32 |
+| 4, 1024, 1024, 64 | 16 MiB | 0.28, 0.29 | 1.05 | - | - |
+| 300, 196, 196, 64 | 44 MiB | - | - | 0.47, 0.51 | 1.07 |
+| 1, 4096, 4096, 64 | 64 MiB | 1.03, 2.59* | 2.52 | 0.68, 0.74 | 1.10 |
+| 16, 1024, 1024, 64 | 64 MiB | 1.00, 3.03 | 3.02 | 0.58, 0.72 | 1.25 |
+| 8, 2048, 2048, 64 | 128 MiB | 1.96, 4.29 | 2.19 | - | - |
+| 8, 1024, 4096, 64 | 128 MiB | 2.01, 4.83 | 2.41 | - | - |
+| 8, 4096, 1024, 64 | 128 MiB | 1.90, 4.47 | 2.36 | - | - |
+| 20, 1500, 1500, 64 | 172 MiB | 2.64, 3.71 | 1.40 | 1.33, 1.48* | 1.11 |
+| 2, 8192, 8192, 64 | 512 MiB | 7.60, 14.1 | 1.85 | - | - |
+| 8, 4096, 4096, 64 | 512 MiB | 7.48, 13.5 | 1.80 | 4.07, 4.79 | 1.18 |
+| 12, 4096, 4096, 64 | 768 MiB | 11.0, 19.4 | 1.77 | 5.98, 6.78* | 1.13 |
+| 1, 16384, 16384, 64 | 1024 MiB | 15.0, 29.6 | 1.97 | 8.44, 11.1 | 1.32 |
+| 8, 2048, 2048, 96 | 128 MiB | - | - | 2.17, 1.69 | 0.78 |
+| 4, 4096, 4096, 96 | 256 MiB | 6.87, 8.17* | 1.19 | 3.10, 2.83* | 0.91 |
+| 2, 2048, 2048, 128 | 32 MiB | 1.15, 2.74 | 2.38 | - | - |
+| 1, 4096, 4096, 128 | 64 MiB | 2.28, 2.85* | 1.25 | 1.43, 0.94 | 0.66 |
+| 8, 2048, 2048, 128 | 128 MiB | 4.09, 4.68* | 1.15 | 2.57, 1.71 | 0.66 |
+| 4, 4096, 4096, 128 | 256 MiB | 8.30, 9.54 | 1.15 | - | - |
+| 16, 2048, 2048, 128 | 256 MiB | 8.69, 10.3 | 1.18 | 4.84, 3.01 | 0.62 |
+| 1, 16384, 16384, 128 | 1024 MiB | 33.0, 33.8* | 1.02 | 20.1, 13.5 | 0.67 |
+| 8, 4096, 4096, 160 | 512 MiB | 25.9, 21.1 | 0.81 | - | - |
+| 1, 4096, 4096, 192 | 64 MiB | 4.14, 3.85 | 0.93 | 2.44, 1.27 | 0.52 |
+| 8, 2048, 2048, 192 | 128 MiB | 7.06, 5.43* | 0.77 | 4.06, 1.97 | 0.49 |
+| 1, 4096, 4096, 256 | 64 MiB | 4.20, 3.68 | 0.88 | 2.65, 1.36 | 0.51 |
+| 16, 1024, 1024, 256 | 64 MiB | 3.90, 3.72 | 0.95 | - | - |
+| 1, 4096, 16384, 256 | 256 MiB | 16.8, 15.2 | 0.91 | - | - |
+| 1, 8192, 8192, 256 | 256 MiB | 16.0, 10.9* | 0.68 | 10.2, 4.65 | 0.46 |
+| 2, 8192, 8192, 256 | 512 MiB | 30.7, 24.6 | 0.80 | 19.2, 9.09 | 0.47 |
+| 8, 4096, 4096, 256 | 512 MiB | 30.2, 22.9 | 0.76 | 18.6, 8.50 | 0.46 |
+| 1, 4096, 4096, 512 | 64 MiB | 9.88, 5.19 | 0.53 | 5.15, 1.72 | 0.33 |
+| 8, 2048, 2048, 512 | 128 MiB | 16.4, 9.04 | 0.55 | 9.59, 3.31 | 0.34 |
+| 1, 8192, 8192, 512 | 256 MiB | 34.7, 18.2 | 0.52 | - | - |
+| 4, 2048, 8192, 512 | 256 MiB | 34.8, 19.1 | 0.55 | - | - |
+| 1, 16384, 16384, 512 | 1024 MiB | 130.7, 69.8 | 0.53 | 73.9, 29.8 | 0.40 |
+
+On gfx1151 the kernel wins in every row with `d <= 128` and loses in every row
+with a wider head. On gfx1201 the same holds with the limit at 64. `S`, `T`
+and `G` do not move the limit, because both the cost of the small tile and the
+cost of the scores are proportional to `G * S * T`. With scores of 1 GiB the
+separate form had 2 GiB more memory in use. So had an image encoder with such an
+attention; in the matching decoder the peak did not grow, because its
+convolutions need as much.
+
 What is measured and what is not:
 
 - Measured: every model whose kernels have 12 workgroups or fewer lost and
@@ -841,7 +915,11 @@ What is measured and what is not:
   size lies between 16 MB and 180 MB); that the workgroup boundary scales
   with the compute units and the score boundary with the cache of another
   device; that bf16 behaves as f16; the query tile of 32, which tuning can
-  change. No other device was measured.
+  change. These two boundaries were measured on no other device.
+- The f32 head limit was measured on gfx1151 and gfx1201 only. The other gfx12
+  chips take the value of gfx1201 and all others the value of gfx1151, which
+  declines fewer kernels. An arch with matrix instructions for f32 has no
+  limit, because nothing was measured there.
 - The key count `T` is not in condition 1. The measured losers hold an
   attention over 577 keys or more; a kernel with few workgroups over few keys
   alone was not measured.
@@ -853,10 +931,9 @@ What is measured and what is not:
   where the f16 ones hold it. The f32 detection model with a small head is
   declined although its kernels win, and the f16 attention with a very wide
   head is taken although it loses. A change of that tuning moves both.
-- The rule has no condition on the head dimension. With f32 the kernel holds
-  the Q tile in registers only when the head dimension equals the tuned
-  `kPerBlock`; lifting that limit is a request to rocMLIR, not a condition
-  of this rule.
+- With f32 the kernel holds the Q tile in registers only when the head
+  dimension equals the tuned `kPerBlock`. A rocMLIR that lifts this limit, or
+  that tiles the queries wider, moves the limit on the head.
 
 ### Attention in pieces
 
@@ -1314,8 +1391,8 @@ failure fails the module instead.
 
 `arch` and `gemm-gemm-accel-types` describe the target.
 `standalone-elementwise`, `int4-weights`, `attention` and `force-attention`
-are the fusion switches. `num-cu` and `cache-bytes` are target facts that the
-choice of the attention kernels reads.
+are the fusion switches. `num-cu`, `cache-bytes` and `max-f32-head-dim` are
+target facts that the choice of the attention kernels reads.
 
 | Option | EP value | Effect |
 |---|---|---|
@@ -1327,6 +1404,7 @@ choice of the attention kernels reads.
 | `force-attention=<bool>` | `false`; `true` with `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1` | Takes every attention in pieces a kernel can take, also where the kernel does not pay, to measure the choice. No effect on a `hip.multi_head_attention`, or with `attention=false`. |
 | `num-cu=<n>` | detected; 0 when the device is not the target | The compute units, for the choice of the attention kernels in pieces. |
 | `cache-bytes=<n>` | from the arch | The last-level cache, for the choice of the attention kernels in pieces. |
+| `max-f32-head-dim=<n>` | from the arch; 0 where f32 has matrix instructions | The widest head for which an f32 attention kernel in pieces is taken; 0 is no limit. |
 
 ## Tests and tools
 

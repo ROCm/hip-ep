@@ -122,6 +122,11 @@ struct RocMlirFusionPipelineOptions
       llvm::cl::desc("Bytes of the last-level cache of the target GPU, for "
                      "the choice of the attention kernels; 0 when not known"),
       llvm::cl::init(0)};
+  Option<int64_t> maxF32HeadDim{
+      *this, "max-f32-head-dim",
+      llvm::cl::desc("Widest head of an f32 attention in pieces whose kernel "
+                     "pays on the target GPU; 0 is no limit"),
+      llvm::cl::init(0)};
   Option<std::string> report{
       *this, "report",
       llvm::cl::desc("Append the fusion report records to this file"),

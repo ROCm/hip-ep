@@ -291,6 +291,9 @@ def FuseRocMlirAttentionPass
            "The bytes of the last-level cache of the target GPU. 0: not "
            "known, and no f32 attention in pieces is declined for its score "
            "size.">,
+    Option<"maxF32HeadDim", "max-f32-head-dim", "int64_t", /*default=*/"0",
+           "The widest head of an f32 attention in pieces whose kernel pays "
+           "on the target GPU. 0: no limit.">,
     Option<"report", "report", "std::string", /*default=*/"\"\"",
            "File the decision records are appended to; '-' writes to "
            "stderr, empty writes none.">

@@ -474,6 +474,17 @@ int64_t getRocMlirLastLevelCacheBytes(StringRef arch) {
   return rock::getLastLevelCacheSize(arch);
 }
 
+int64_t getRocMlirMaxF32HeadDim(MLIRContext &context, StringRef arch) {
+  Type f32 = Float32Type::get(&context);
+  if (rock::getMatrixAccelKind(arch, f32, f32) != rock::MatrixAccelKind::None)
+    return 0;
+  // Measured on gfx1201 (64) and gfx1151 (128). A GPU with more memory
+  // bandwidth for its compute gains less from the scores the kernel never
+  // stores. The other gfx12 chips take the value of gfx1201, all others the
+  // larger one, which declines fewer kernels.
+  return arch.starts_with("gfx12") ? 64 : 128;
+}
+
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
                                                   StringRef arch) {
   Builder b(&context);

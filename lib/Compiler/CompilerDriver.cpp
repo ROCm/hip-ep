@@ -138,7 +138,8 @@ void dumpPreFusionIR(
      << " attention=" << (fuseOpts.attention ? "true" : "false")
      << " force-attention=" << (attentionOpts.force ? "true" : "false")
      << " num-cu=" << attentionOpts.numCU
-     << " cache-bytes=" << attentionOpts.cacheBytes << "\n";
+     << " cache-bytes=" << attentionOpts.cacheBytes
+     << " max-f32-head-dim=" << attentionOpts.maxF32HeadDim << "\n";
   module->print(os);
 }
 
@@ -796,7 +797,8 @@ bool CompilerDriver::runMLIRPasses(
       fuseOpts.attention = !hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION");
       // Every hip.multi_head_attention a kernel supports becomes one. Which
       // attentions in pieces become kernels is a choice by the target: the
-      // compute units of the device and the last-level cache of the arch.
+      // compute units of the device, and the last-level cache and the widest
+      // f32 head of the arch.
       // HIPDNN_EP_ROCMLIR_FORCE_ATTENTION=1 takes every attention in pieces
       // a kernel can take, to measure the choice.
       mlir::hip::FuseRocMlirAttentionPassOptions attentionOpts;
@@ -804,6 +806,8 @@ bool CompilerDriver::runMLIRPasses(
       attentionOpts.numCU = mlir::hip::resolveRocMlirNumCU();
       attentionOpts.cacheBytes =
           mlir::hip::getRocMlirLastLevelCacheBytes(fuseOpts.arch);
+      attentionOpts.maxF32HeadDim = mlir::hip::getRocMlirMaxF32HeadDim(
+          *module.getContext(), fuseOpts.arch);
       // Autotuning skips the perfConfigs under which rocMLIR cannot pack an
       // i4 filter; the default perfConfig is one of them for f32.
       mlir::hip::AutotuneSpace int4Space;

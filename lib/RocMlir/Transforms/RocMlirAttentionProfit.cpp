@@ -7,6 +7,7 @@
 
 #include "llvm/Support/MathExtras.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <limits>
 
@@ -36,6 +37,7 @@ AttentionKernelProfit attentionKernelProfit(const AttentionDesc &desc,
        static_cast<int64_t>(llvm::divideCeil(desc.seqQ, kAttentionQueryTile))});
   profit.scoreBytes =
       saturatingProduct({groups, desc.seqQ, desc.seqKV(), int64_t(4)});
+  profit.headDim = std::max(desc.headDimQK, desc.headDimV);
 
   if (target.computeUnits > 0 && profit.workgroups < target.computeUnits) {
     profit.reason = "its " + std::to_string(profit.workgroups) +
@@ -48,6 +50,13 @@ AttentionKernelProfit attentionKernelProfit(const AttentionDesc &desc,
     profit.reason = "its f32 scores (" + std::to_string(profit.scoreBytes) +
                     " bytes) fit the last-level cache (" +
                     std::to_string(target.lastLevelCacheBytes) + " bytes)";
+    return profit;
+  }
+  if (desc.elementType.isF32() && target.maxF32HeadDim > 0 &&
+      profit.headDim > target.maxF32HeadDim &&
+      profit.scoreBytes <= kMaxStoredScoreBytes) {
+    profit.reason = "its f32 head (" + std::to_string(profit.headDim) +
+                    ") is wider than " + std::to_string(target.maxF32HeadDim);
     return profit;
   }
   return profit;

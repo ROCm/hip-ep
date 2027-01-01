@@ -136,6 +136,7 @@ void mlir::hip::buildRocMlirFusionPipeline(
   attentionOptions.force = options.forceAttention;
   attentionOptions.numCU = options.numCU;
   attentionOptions.cacheBytes = options.cacheBytes;
+  attentionOptions.maxF32HeadDim = options.maxF32HeadDim;
   RocMlirChannelsLastPassOptions channelsLast;
   channelsLast.minSpatial = options.channelsLastMinSpatial;
   channelsLast.kyxc = options.channelsLastKyxc;
