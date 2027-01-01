@@ -1,0 +1,87 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+// Licensed under the MIT License.
+
+// RUN: hip-mlir-opt --onnx-check-unsigned-integers --split-input-file --verify-diagnostics %s | FileCheck %s
+
+// The runtime has no uint32 or uint64, so only the bitwise ops and the ops that
+// move whole elements take them.
+
+// CHECK-LABEL: func.func @bitwise
+// CHECK: onnx.BitwiseAnd
+// CHECK: onnx.BitwiseNot
+func.func @bitwise(%a: tensor<4xui32>) -> tensor<4xui32> {
+  %c = "onnx.Constant"() {value = dense<4294967295> : tensor<4xui32>} : () -> tensor<4xui32>
+  %0 = "onnx.BitwiseAnd"(%a, %c) : (tensor<4xui32>, tensor<4xui32>) -> tensor<4xui32>
+  %1 = "onnx.BitwiseNot"(%0) : (tensor<4xui32>) -> tensor<4xui32>
+  return %1 : tensor<4xui32>
+}
+
+// -----
+
+// A move copies the bits. The second operand of CastLike only names a type.
+// CHECK-LABEL: func.func @moves
+// CHECK: onnx.Transpose
+// CHECK: onnx.ScatterND
+// CHECK: onnx.CastLike
+func.func @moves(%a: tensor<2x4xui64>, %i: tensor<1x1xi64>,
+                 %u: tensor<1x2xui64>, %f: tensor<2xf32>)
+    -> (tensor<4x2xui64>, tensor<2xui8>) {
+  %0 = "onnx.Transpose"(%a) {perm = [1, 0]} : (tensor<2x4xui64>) -> tensor<4x2xui64>
+  %1 = "onnx.ScatterND"(%0, %i, %u) {reduction = "none"} : (tensor<4x2xui64>, tensor<1x1xi64>, tensor<1x2xui64>) -> tensor<4x2xui64>
+  %2 = "onnx.Constant"() {value = dense<1> : tensor<2xui8>} : () -> tensor<2xui8>
+  %3 = "onnx.CastLike"(%2, %1) : (tensor<2xui8>, tensor<4x2xui64>) -> tensor<2xui8>
+  return %1, %3 : tensor<4x2xui64>, tensor<2xui8>
+}
+
+// -----
+
+// With a reduction a scatter computes.
+func.func @scatter_add(%a: tensor<4x2xui32>, %i: tensor<1x1xi64>,
+                       %u: tensor<1x2xui32>) -> tensor<4x2xui32> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.ScatterND' on element type 'ui32'}}
+  %1 = "onnx.ScatterND"(%a, %i, %u) {reduction = "add"} : (tensor<4x2xui32>, tensor<1x1xi64>, tensor<1x2xui32>) -> tensor<4x2xui32>
+  return %1 : tensor<4x2xui32>
+}
+
+// -----
+
+// The narrow unsigned types and the signed ones are not touched.
+// CHECK-LABEL: func.func @other_types
+func.func @other_types(%a: tensor<4xui8>, %b: tensor<4xui16>, %c: tensor<4xi64>)
+    -> (tensor<4xf32>, tensor<4xf32>, tensor<4xi64>) {
+  %0 = "onnx.Cast"(%a) {to = f32} : (tensor<4xui8>) -> tensor<4xf32>
+  %1 = "onnx.Cast"(%b) {to = f32} : (tensor<4xui16>) -> tensor<4xf32>
+  %2 = "onnx.Add"(%c, %c) : (tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+  return %0, %1, %2 : tensor<4xf32>, tensor<4xf32>, tensor<4xi64>
+}
+
+// -----
+
+func.func @operand(%a: tensor<4xui64>, %b: tensor<4xui64>) -> tensor<4xui8> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.Less' on element type 'ui64'}}
+  %0 = "onnx.Less"(%a, %b) : (tensor<4xui64>, tensor<4xui64>) -> tensor<4xui8>
+  return %0 : tensor<4xui8>
+}
+
+// -----
+
+func.func @result(%a: tensor<*xf32>) -> tensor<*xui32> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.Cast' on element type 'ui32'}}
+  %0 = "onnx.Cast"(%a) {to = ui32} : (tensor<*xf32>) -> tensor<*xui32>
+  return %0 : tensor<*xui32>
+}
+
+// -----
+
+// An op in the body of an If is refused too.
+func.func @region(%c: tensor<ui8>, %a: tensor<4xi64>) -> tensor<4xi64> {
+  %r = "onnx.If"(%c) ({
+    // expected-error @+1 {{no GPU kernel for 'onnx.Cast' on element type 'ui64'}}
+    %0 = "onnx.Cast"(%a) {to = ui64} : (tensor<4xi64>) -> tensor<4xui64>
+    %1 = "onnx.Cast"(%0) {to = i64} : (tensor<4xui64>) -> tensor<4xi64>
+    "onnx.Yield"(%1) : (tensor<4xi64>) -> ()
+  }, {
+    "onnx.Yield"(%a) : (tensor<4xi64>) -> ()
+  }) : (tensor<ui8>) -> tensor<4xi64>
+  return %r : tensor<4xi64>
+}

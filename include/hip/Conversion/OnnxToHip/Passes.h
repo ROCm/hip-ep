@@ -33,6 +33,12 @@ std::unique_ptr<Pass> createOnnxScanOutlinePass();
 /// --convert-onnx-to-hip (same pipeline slot as onnx-loop-outline).
 std::unique_ptr<Pass> createOnnxIfOutlinePass();
 
+/// Creates a pass that fails on an op with a uint32 or uint64 tensor, unless
+/// the op gives the exact result for it: the bitwise ops and the ops that only
+/// move or select elements. The compiler runs it on the ONNX module before the
+/// pipeline.
+std::unique_ptr<Pass> createOnnxCheckUnsignedIntegersPass();
+
 } // namespace hip
 } // namespace mlir
 

@@ -10,6 +10,7 @@
 add_library(OnnxToHip STATIC
   OnnxToHip.cpp
   SimplifyOnnx.cpp
+  CheckUnsignedIntegers.cpp
   MatMulConversion.cpp
   EinsumConversion.cpp
   TransposeConversion.cpp

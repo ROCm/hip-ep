@@ -6,7 +6,9 @@ Licensed under the MIT License.
 
 This reference summarizes ONNX operations handled by the built-in ONNX-to-HIP pipeline. Support may be provided by a vendor library, a custom HIP kernel, decomposition into other operations, or standard MLIR tensor transformations.
 
-The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. Individual operations may have data-type, rank, attribute, or dynamic-shape restrictions that are documented in their conversion and test files.
+The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. uint32 and uint64 tensors are taken only by the operations that copy elements (Transpose, Reshape, Slice, Concat, Gather, Scatter without a reduction, Where, Pad, nearest Resize and so on), and by the bitwise operations, Equal and NonZero, which do not depend on the sign. A model with any other operation on such a tensor does not compile (`onnx-check-unsigned-integers`) and runs on another execution provider.
+
+Individual operations may have data-type, rank, attribute, or dynamic-shape restrictions that are documented in their conversion and test files.
 
 ## Runtime-backed operations
 
@@ -159,7 +161,7 @@ The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the
 | LeakyRelu | Custom HIP kernel |
 | PRelu | Custom HIP kernel. Slope broadcasts onto X |
 | LRN | Custom HIP kernel. Channel window, rank >= 2 |
-| Trilu | Custom HIP kernel. Keeps the upper or lower triangle of the last two dimensions; `k` must be a constant scalar |
+| Trilu | Custom HIP kernel. Keeps the upper or lower triangle of the last two dimensions; `k` must be a constant scalar. Float types, uint32 and uint64 |
 | Clip | Decomposed to Max + Min |
 | HardSigmoid | Decomposed to Mul + Add + Clip (`alpha` defaults to 0.2, `beta` to 0.5). Other element types are left to another EP, since the emitted elementwise ops have no runtime path for them |
 | HardSwish | Decomposed to `x * HardSigmoid(x, alpha=1/6, beta=0.5)`, so Mul plus the HardSigmoid decomposition. same gate as HardSigmoid |

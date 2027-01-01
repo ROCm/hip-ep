@@ -85,7 +85,10 @@ struct ResizeOpLowering : public ConvertOpToLLVMPattern<ResizeOp> {
           op, "expected a copied prefix of at most 2 axes and a trailing "
               "window of 1..3 axes");
 
-    int64_t dataType = getHipdnnDataType(inputType.getElementType());
+    // Nearest (mode 0) only copies.
+    int64_t dataType = op.getMode() == 0
+                           ? getCopiedDataType(inputType.getElementType())
+                           : getHipdnnDataType(inputType.getElementType());
     bool floatType = dataType == HIPDNN_EP_DATATYPE_FLOAT ||
                      dataType == HIPDNN_EP_DATATYPE_HALF ||
                      dataType == HIPDNN_EP_DATATYPE_BFLOAT16 ||

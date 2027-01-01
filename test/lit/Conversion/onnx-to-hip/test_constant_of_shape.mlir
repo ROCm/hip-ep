@@ -163,4 +163,16 @@ module {
 
     return %o : tensor<?x?xi64>
   }
-}
+
+  // A uint32 or uint64 fill has no arith.constant, so hip.expand broadcasts a
+  // rank-0 hip.constant.
+  // CHECK-LABEL: func.func @unsigned_fill
+  // CHECK-NOT: arith.constant dense
+  // CHECK: %[[F:.*]] = hip.constant {value = dense<18446744073709551615> : tensor<ui64>} : tensor<ui64>
+  // CHECK: hip.expand({{.*}}) ins(%[[F]], {{.*}} : tensor<2x3xui64>
+  func.func @unsigned_fill() -> tensor<2x3xui64> {
+    %s = "onnx.Constant"() {value = dense<[2, 3]> : tensor<2xi64>} : () -> tensor<2xi64>
+    %c = "onnx.ConstantOfShape"(%s) {value = dense<18446744073709551615> : tensor<1xui64>}
+      : (tensor<2xi64>) -> tensor<2x3xui64>
+    return %c : tensor<2x3xui64>
+  }}

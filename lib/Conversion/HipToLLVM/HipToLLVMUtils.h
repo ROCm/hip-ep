@@ -378,6 +378,16 @@ inline int64_t getHipdnnDataType(Type elemType) {
   return HIPDNN_EP_DATATYPE_UNSUPPORTED;
 }
 
+// The data type for a kernel that only copies its elements and has float types
+// alone: a uint32 or uint64 is copied as the float type of the same size.
+inline int64_t getCopiedDataType(Type elemType) {
+  if (elemType.isUnsignedInteger(32))
+    return HIPDNN_EP_DATATYPE_FLOAT;
+  if (elemType.isUnsignedInteger(64))
+    return HIPDNN_EP_DATATYPE_DOUBLE;
+  return getHipdnnDataType(elemType);
+}
+
 /// The trailing arguments every runtime entry with quantized I/O takes
 /// (`<entry>_qdq`): input scale (f32), input zero point (i64), output scale
 /// (f32), output zero point (i64). Appends their types and values for `io`,

@@ -209,6 +209,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
+| `onnx-check-unsigned-integers` | module | Fails on a uint32 or uint64 op that has no exact kernel. The driver runs it on each ONNX module before the pipeline, also before one from `HIPDNN_EP_PIPELINE`. |
 | `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |

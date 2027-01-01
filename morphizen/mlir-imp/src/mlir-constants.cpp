@@ -39,6 +39,10 @@ mlir::Type onnxElementTypeToMlirElementType(int element_type,
     return builder.getF16Type();
   case 11: // TensorProto_DataType_DOUBLE
     return builder.getF64Type();
+  case 12: // TensorProto_DataType_UINT32
+    return builder.getIntegerType(32, false);
+  case 13: // TensorProto_DataType_UINT64
+    return builder.getIntegerType(64, false);
   case 17: // TensorProto_DataType_FLOAT8E4M3FN
     return builder.getType<mlir::Float8E4M3FNType>();
   case 21: // TensorProto_DataType_UINT4
@@ -48,8 +52,6 @@ mlir::Type onnxElementTypeToMlirElementType(int element_type,
   default:
     // TensorProto_DataType_UNDEFINED = 0,
     // TensorProto_DataType_STRING = 8,
-    // TensorProto_DataType_UINT32 = 12,
-    // TensorProto_DataType_UINT64 = 13,
     // TensorProto_DataType_COMPLEX64 = 14,
     // TensorProto_DataType_COMPLEX128 = 15,
     // TensorProto_DataType_BFLOAT16 = 16,

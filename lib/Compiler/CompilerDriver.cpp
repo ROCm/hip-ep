@@ -660,6 +660,17 @@ bool CompilerDriver::runMLIRPasses(
     COMPILER_DEBUG_LOG("Running ONNX->HIP->LLVM->Interface passes\n");
   }
 
+  // Before any pipeline, also one of HIPDNN_EP_PIPELINE: a uint32 or uint64 op
+  // without an exact kernel would give wrong values.
+  if (!hipInput) {
+    mlir::PassManager checkPm(module.getContext());
+    checkPm.addPass(mlir::hip::createOnnxCheckUnsignedIntegersPass());
+    if (mlir::failed(checkPm.run(module))) {
+      error_message = "the model has a uint32 or uint64 op with no GPU kernel";
+      return false;
+    }
+  }
+
   // Pipeline composition override: a downstream may replace the built-in
   // ONNX->HIP->LLVM order via the HIPDNN_EP_PIPELINE env var. The value is
   // either a registered pipeline name or a textual `builtin.module(...)`
