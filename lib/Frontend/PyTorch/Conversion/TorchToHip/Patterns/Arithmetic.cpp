@@ -841,10 +841,24 @@ class DivFloorLowering
   }
 };
 
+// The number a converted FP32 tensor holds in every element, if it is constant.
+// A literal, full, scalar_tensor, ones, new_full and a clone of one of them all
+// convert to one hip.constant, so the op that created the tensor does not
+// matter.
+std::optional<double> getConstantSplat(Value converted) {
+  auto constant = converted.getDefiningOp<hip::ConstantOp>();
+  auto values =
+      constant ? dyn_cast_or_null<DenseFPElementsAttr>(constant.getValueAttr())
+               : DenseFPElementsAttr();
+  if (!values || !values.isSplat() || !values.getElementType().isF32())
+    return std::nullopt;
+  return values.getSplatValue<APFloat>().convertToDouble();
+}
+
 // A constant base raised to a tensor of exponents. The base is a Python scalar
-// (aten.pow.Scalar) or a rank-0 literal (aten.pow.Tensor_Tensor, as the
+// (aten.pow.Scalar) or a constant tensor (aten.pow.Tensor_Tensor, as the
 // position slopes of an ALiBi attention are built). An integer exponent tensor
-// is converted to FP32 first, which is exact for the small values it holds.
+// is converted to FP32 first, as PyTorch does.
 template <typename TorchOp>
 class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -860,9 +874,9 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    const bool integerExponent = tensorBase && type &&
-                                 (type.getElementType().isSignlessInteger(32) ||
-                                  type.getElementType().isSignlessInteger(64));
+    const bool integerExponent =
+        type && (type.getElementType().isSignlessInteger(32) ||
+                 type.getElementType().isSignlessInteger(64));
     if (integerExponent)
       type = RankedTensorType::get(type.getShape(), rewriter.getF32Type());
     if (!type || type != resultType || !type.hasStaticShape() ||
@@ -872,15 +886,12 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
 
     double base;
     if constexpr (tensorBase) {
-      auto literal =
-          op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>();
-      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
-                            : DenseFPElementsAttr();
-      if (!values || !values.isSplat() || values.getType().getRank() != 0 ||
-          !values.getElementType().isF32())
+      // The result has the shape of the exponents, so the base broadcasts.
+      std::optional<double> splat = getConstantSplat(adaptor.getSelf());
+      if (!splat)
         return rewriter.notifyMatchFailure(
-            op, "requires a rank-0 FP32 literal base");
-      base = values.template getSplatValue<APFloat>().convertToDouble();
+            op, "requires a constant FP32 base that holds one number");
+      base = *splat;
     } else {
       int64_t integer;
       if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
@@ -990,21 +1001,17 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
                              Torch::m_TorchConstantFloat(&exponent)))
         return rewriter.notifyMatchFailure(op, "requires a constant exponent");
     } else {
-      auto literal = op.getExponent()
-                         .template getDefiningOp<Torch::ValueTensorLiteralOp>();
-      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
-                            : DenseFPElementsAttr();
+      std::optional<double> splat = getConstantSplat(adaptor.getExponent());
       auto exponentType =
           dyn_cast<RankedTensorType>(adaptor.getExponent().getType());
       FailureOr<SmallVector<int64_t>> broadcast = failure();
-      if (!values || !values.isSplat() || !exponentType ||
-          !exponentType.getElementType().isF32() ||
+      if (!splat || !exponentType ||
           failed(broadcast = hip::pytorch::inferBroadcast(
                      op.getLoc(), type.getShape(), exponentType.getShape())) ||
           *broadcast != type.getShape())
         return rewriter.notifyMatchFailure(
             op, "requires a constant splat FP32 exponent");
-      exponent = values.template getSplatValue<APFloat>().convertToDouble();
+      exponent = *splat;
     }
     if (!std::isfinite(static_cast<float>(exponent)))
       return rewriter.notifyMatchFailure(op, "requires a finite FP32 exponent");
