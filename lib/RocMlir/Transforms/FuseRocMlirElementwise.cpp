@@ -497,6 +497,30 @@ bool formsElementwiseKernel(ArrayRef<Operation *> ops, ValueRange results) {
   return results.size() == 1 || llvm::none_of(results, movesArgument);
 }
 
+// The fusion views a ui8 argument that is a Where condition as i8 for every
+// reader in the kernel. A reader that does not depend on the sign may share
+// it. Any other, such as a less or a cast by value, would read 200 as -56: the
+// importer types UINT8 like BOOL and the canonicalizer drops a cast between
+// the two, so a condition can hold any byte.
+static bool readsConditionBySign(const Module &module) {
+  auto isOutsideByte = [&](Value value) {
+    return getElementTypeOrSelf(value.getType()).isUnsignedInteger(8) &&
+           !module.ops.contains(value.getDefiningOp());
+  };
+  DenseSet<Value> conditions;
+  for (Operation *op : module.ops)
+    if (auto where = dyn_cast<WhereOp>(op))
+      if (isOutsideByte(where.getCondition()))
+        conditions.insert(where.getCondition());
+  return llvm::any_of(module.ops, [&](Operation *op) {
+    bool neutral =
+        isa<WhereOp>(op) || (isTosaLowerableByteBool(op) && !isa<LessOp>(op));
+    return !neutral && llvm::any_of(getDataOperands(op), [&](Value operand) {
+      return conditions.contains(operand);
+    });
+  });
+}
+
 // A group with a BOOL result that forms a kernel. rocMLIR takes no tensor
 // without elements.
 static bool makesByteBoolKernel(const Module &module) {
@@ -512,7 +536,8 @@ static bool makesByteBoolKernel(const Module &module) {
       results.push_back(op->getResult(0));
   }
   return llvm::any_of(module.ops, isTosaLowerableByteBool) &&
-         formsElementwiseKernel(module.ops.getArrayRef(), results);
+         formsElementwiseKernel(module.ops.getArrayRef(), results) &&
+         !readsConditionBySign(module);
 }
 
 // Whether each of `groups` can become one op: no two or more of them feed each

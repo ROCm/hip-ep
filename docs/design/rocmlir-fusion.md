@@ -565,7 +565,10 @@ ops above it. `convert-hip-to-tosa` computes the `i1`
 predicate and widens it to the byte. The new group holds no 64-bit
 integer, meets the conditions above, and takes each module that is left whole or
 not at all. It is not made when a group and a module would feed each other, so
-no module loses its kernel to it.
+no module loses its kernel to it. The kernel views a `ui8` argument that is a
+Where condition as `i8`. A UINT8 tensor has the type of a BOOL and can be such a
+condition, so a group in which a less or a cast by value reads one too is not
+made either.
 
 rocMLIR tiles an elementwise kernel over its flattened output, so a transpose
 that moves the innermost dimension makes one side of the kernel access memory

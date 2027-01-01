@@ -12,6 +12,7 @@ read back that the ops are in one kernel and that the kernel compiled.
 import numpy as np
 import pytest
 from onnx import helper
+from onnxruntime.capi.onnxruntime_pybind11_state import Fail
 
 from framework.onnx_utils import make_model_from_nodes
 
@@ -32,15 +33,19 @@ def _model(nodes, feeds, outputs):
     )
 
 
-def _check(model_runner, fusion, nodes, feeds, outputs, left=0):
-    """Exact results, and `left` HIP ops outside the kernels."""
+def _check(model_runner, fusion, nodes, feeds, outputs, left=0, kernels=1):
+    """Exact results, `kernels` kernels, and `left` HIP ops outside them."""
+    if not fusion.active:
+        pytest.skip("tests the kernels of the rocMLIR path")
     fusion.start()
     actual, expected = model_runner.run_sample(
         _model(nodes, feeds, outputs), list(feeds.values())
     )
     for a, e in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(a, e, strict=True)
-    for compiled in fusion.compiles():
+    compiles = fusion.compiles()
+    assert len(compiles) == 1
+    for compiled in compiles:
         assert not compiled.fallbacks
         hip_ops = {
             op: count
@@ -48,7 +53,7 @@ def _check(model_runner, fusion, nodes, feeds, outputs, left=0):
             if op.startswith("hip.") and op not in ("hip.constant", "hip.rocmlir")
         }
         assert sum(hip_ops.values()) == left, hip_ops
-        assert len(compiled.kernels) == 1
+        assert len(compiled.kernels) == kernels
 
 
 @pytest.mark.parametrize("shape", [(1,), (35,), (5, 7), (2, 3, 4, 5)], ids=str)
@@ -216,3 +221,41 @@ def test_broadcast(model_runner, rocmlir_fusion, a_shape, b_shape, m_shape):
         {"a": a, "b": b, "m": m, "c": c},
         {"z": np.float32},
     )
+
+
+@pytest.mark.parametrize("conditions", ["x", "y", "xy"])
+@pytest.mark.parametrize("op", ["Equal", "Less", "Greater"])
+def test_uint8_compare_also_condition(model_runner, rocmlir_fusion, op, conditions):
+    """Real uint8 data that a compare and a Where condition read.
+
+    A cast of a uint8 to BOOL is dropped as a cast to the same type, so the
+    Where reads the uint8 itself. In a kernel the condition is i8, where 200 is
+    -56. An Equal widens both sides without a sign. A Less stays a HIP op, which
+    has no uint8 kernel: the run fails, but it must not give wrong values."""
+    values = np.array([0, 1, 127, 128, 200, 255], np.uint8)
+    x, y = np.repeat(values, len(values)), np.tile(values, len(values))
+    c = np.arange(1, len(x) + 1, dtype=np.float32)
+    bool_ = helper.np_dtype_to_tensor_dtype(np.dtype(np.bool_))
+    nodes = [helper.make_node(op, ["x", "y"], ["p"])]
+    last = "c"
+    for name in conditions:
+        nodes += [
+            helper.make_node("Cast", [name], [f"m{name}"], to=bool_),
+            helper.make_node("Where", [f"m{name}", last, "d"], [f"w{name}"]),
+        ]
+        last = f"w{name}"
+    nodes.append(helper.make_node("Where", ["p", last, "d"], ["z"]))
+    arguments = (
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"x": x, "y": y, "c": c, "d": -c},
+        {"p": np.bool_, "z": np.float32},
+    )
+    if op == "Equal":
+        _check(*arguments)
+        return
+    try:
+        _check(*arguments, left=1)
+    except Fail:
+        pytest.xfail("hip.less has no uint8 kernel")

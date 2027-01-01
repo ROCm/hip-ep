@@ -1295,9 +1295,11 @@ static bool isTosaExpressibleByteBool(Operation *op) {
   auto isCompare = [&](Value lhs, Value rhs) {
     Type left = getElementTypeOrSelf(lhs.getType());
     Type right = getElementTypeOrSelf(rhs.getType());
-    // The fusion views a BOOL kernel argument that is also a Where condition
-    // as i8, so one side can be i8 and the other ui8. Both hold 0 or 1.
-    bool sameType = left == right || (left.isInteger(8) && right.isInteger(8));
+    // The fusion views a ui8 kernel argument that is also a Where condition as
+    // i8, so an equal can have one i8 and one ui8 side. Next to a ui8, an i8
+    // is such a view. A less has an order, so it takes no such pair.
+    bool sameType = left == right || (isa<EqualOp>(op) && left.isInteger(8) &&
+                                      right.isInteger(8));
     return sameType && isValue(left) &&
            isBroadcastableOperandOf(lhs, left, resultType) &&
            isBroadcastableOperandOf(rhs, right, resultType);
@@ -2288,11 +2290,21 @@ struct ByteBoolConverter final : public OpConversionPattern<HipOpTy> {
         mask = tosa::BitwiseOrOp::create(rewriter, loc, maskType, isTrue(lhs),
                                          isTrue(rhs));
       } else {
-        // As in ComparisonConverter, an unsigned value compares in i32.
+        // As in ComparisonConverter, an unsigned value compares in i32. The
+        // i8 view of a ui8 widens without a sign too, which emitTosaCast
+        // would not do.
         if (getElementTypeOrSelf(lhs.getType()).isUnsignedInteger() ||
             getElementTypeOrSelf(rhs.getType()).isUnsignedInteger()) {
-          lhs = emitTosaCast(rewriter, loc, lhs, rewriter.getI32Type());
-          rhs = emitTosaCast(rewriter, loc, rhs, rewriter.getI32Type());
+          auto widen = [&](Value value) -> Value {
+            Type type = cast<RankedTensorType>(value.getType())
+                            .clone(rewriter.getI32Type());
+            return tosa::CustomOp::create(rewriter, loc, type,
+                                          kRockUnsignedCast,
+                                          kRockCustomOpDomain, "", value)
+                .getResult(0);
+          };
+          lhs = widen(lhs);
+          rhs = widen(rhs);
         }
         if constexpr (std::is_same_v<HipOpTy, LessOp>)
           mask = tosa::GreaterOp::create(rewriter, loc, maskType, rhs, lhs);

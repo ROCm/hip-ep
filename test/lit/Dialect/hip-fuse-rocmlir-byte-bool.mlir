@@ -186,6 +186,34 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4xf32>,
 
 // -----
 
+// The kernel would view the condition %x as i8, where a less reads 200 as -56.
+// The importer types UINT8 like BOOL, so %x can hold 200.
+
+// The module of the two where ops keeps its kernel, as without the less.
+
+// CHECK-LABEL: func.func @mlir_where_where_0
+// CHECK-SAME: rock.nongemm
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[P:.*]] = hip.less
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_where_where_0 ins(%[[P]],
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4xui8>, %y: tensor<4xui8>,
+                      %c: tensor<4xf32>, %f: tensor<4xf32>) -> tensor<4xf32> {
+  %be = tensor.empty() : tensor<4xui8>
+  %e = tensor.empty() : tensor<4xf32>
+  %p = hip.less(%ctx) ins(%x, %y : tensor<4xui8>, tensor<4xui8>)
+      outs(%be : tensor<4xui8>) : tensor<4xui8>
+  %w = hip.where(%ctx) ins(%p, %c, %f : tensor<4xui8>, tensor<4xf32>,
+                                        tensor<4xf32>)
+      outs(%e : tensor<4xf32>) : tensor<4xf32>
+  %z = hip.where(%ctx) ins(%x, %w, %f : tensor<4xui8>, tensor<4xf32>,
+                                        tensor<4xf32>)
+      outs(%e : tensor<4xf32>) : tensor<4xf32>
+  return %z : tensor<4xf32>
+}
+
+// -----
+
 // A group of the add, %n, the less and the not would feed the module {%g, %h,
 // %k} through %h, and read it through the slice of %k. Both cannot be kernels,
 // so the two modules keep theirs.

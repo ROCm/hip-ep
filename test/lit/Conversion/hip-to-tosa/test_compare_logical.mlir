@@ -298,10 +298,10 @@ func.func @cast_to_bool(%ctx: !hip.context, %x: tensor<8xf32>,
   return %r : tensor<8xui8>
 }
 
-// The fusion views a BOOL argument that is also a Where condition as i8, so
-// the two sides can differ in sign.
+// The fusion views a ui8 argument that is also a Where condition as i8. Both
+// sides widen without a sign, or 200 would read as -56 on one of them.
 // CHECK-LABEL: func.func @equal_bool_views
-// CHECK: tosa.cast %arg1 {{.*}} -> tensor<8xi32>
+// CHECK: tosa.custom %arg1 operator_name("unsigned_cast"){{.*}} -> tensor<8xi32>
 // CHECK: tosa.custom %arg2 operator_name("unsigned_cast"){{.*}} -> tensor<8xi32>
 // CHECK: tosa.equal {{.*}} : (tensor<8xi32>, tensor<8xi32>) -> tensor<8xi1>
 func.func @equal_bool_views(%ctx: !hip.context, %x: tensor<8xi8>,
@@ -309,6 +309,18 @@ func.func @equal_bool_views(%ctx: !hip.context, %x: tensor<8xi8>,
     -> tensor<8xui8> attributes {rock.kernel} {
   %r = hip.equal(%ctx) ins(%x, %y : tensor<8xi8>, tensor<8xui8>)
                        outs(%init : tensor<8xui8>) : tensor<8xui8>
+  return %r : tensor<8xui8>
+}
+
+// A less has an order, so it takes no such pair.
+// CHECK-LABEL: func.func @less_bool_views
+// CHECK: hip.less
+// CHECK-NOT: tosa.greater
+func.func @less_bool_views(%ctx: !hip.context, %x: tensor<8xi8>,
+                           %y: tensor<8xui8>, %init: tensor<8xui8>)
+    -> tensor<8xui8> attributes {rock.kernel} {
+  %r = hip.less(%ctx) ins(%x, %y : tensor<8xi8>, tensor<8xui8>)
+                      outs(%init : tensor<8xui8>) : tensor<8xui8>
   return %r : tensor<8xui8>
 }
 
