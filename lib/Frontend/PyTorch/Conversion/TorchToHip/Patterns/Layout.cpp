@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <type_traits>
 
 using namespace mlir;
@@ -1649,6 +1650,104 @@ class UnbindLowering : public OpConversionPattern<Torch::AtenUnbindIntOp> {
   }
 };
 
+struct Meshgrid {
+  /// The axis of the grid along which each input varies.
+  SmallVector<int64_t> axes;
+  RankedTensorType type;
+};
+
+/// Input i of meshgrid varies along axis i of every grid; "xy" swaps the first
+/// two axes. A scalar counts as a vector of one element.
+template <typename MeshgridOp>
+FailureOr<Meshgrid> getMeshgrid(MeshgridOp op, TypeRange inputs) {
+  constexpr int64_t kMaxExpandRank = 8;
+  std::string indexing = "ij";
+  if constexpr (std::is_same_v<MeshgridOp, Torch::AtenMeshgridIndexingOp>)
+    if (!matchPattern(op.getIndexing(), Torch::m_TorchConstantStr(indexing)))
+      return failure();
+  int64_t rank = inputs.size();
+  if (rank == 0 || rank > kMaxExpandRank ||
+      (indexing != "ij" && indexing != "xy"))
+    return failure();
+
+  Meshgrid grid;
+  grid.axes = llvm::to_vector(llvm::seq<int64_t>(0, rank));
+  if (indexing == "xy" && rank > 1)
+    std::swap(grid.axes[0], grid.axes[1]);
+  SmallVector<int64_t> shape(rank);
+  Type element;
+  for (auto [input, axis] : llvm::zip_equal(inputs, grid.axes)) {
+    auto type = dyn_cast<RankedTensorType>(input);
+    if (!type || type.getRank() > 1 ||
+        (element && type.getElementType() != element))
+      return failure();
+    element = type.getElementType();
+    shape[axis] = type.getRank() == 0 ? 1 : type.getDimSize(0);
+  }
+  grid.type = RankedTensorType::get(shape, element);
+  return grid;
+}
+
+template <typename MeshgridOp>
+class MeshgridLowering : public OpConversionPattern<MeshgridOp> {
+  using Base = OpConversionPattern<MeshgridOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(MeshgridOp op, typename Base::OneToNOpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    ValueRange inputs = adaptor.getTensors();
+    FailureOr<Meshgrid> grid = getMeshgrid(op, inputs.getTypes());
+    if (failed(grid))
+      return rewriter.notifyMatchFailure(
+          op, "requires 1 to 8 scalars or vectors of one dtype and \"ij\" or "
+              "\"xy\" indexing");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+
+    Location loc = op.getLoc();
+    int64_t rank = inputs.size();
+    OpFoldResult one = rewriter.getIndexAttr(1);
+    SmallVector<OpFoldResult> sizes(rank, one);
+    for (auto [input, axis] : llvm::zip_equal(inputs, grid->axes))
+      if (cast<RankedTensorType>(input.getType()).getRank() == 1)
+        sizes[axis] = tensor::getMixedSize(rewriter, loc, input, 0);
+
+    SmallVector<Value> grids;
+    for (auto [input, axis] : llvm::zip_equal(inputs, grid->axes)) {
+      SmallVector<int64_t> shape(rank, 1);
+      shape[axis] = grid->type.getDimSize(axis);
+      auto liftedType =
+          RankedTensorType::get(shape, grid->type.getElementType());
+      Value lifted = input;
+      if (liftedType != input.getType()) {
+        SmallVector<OpFoldResult> liftedSizes(rank, one);
+        liftedSizes[axis] = sizes[axis];
+        SmallVector<ReassociationIndices> groups;
+        if (cast<RankedTensorType>(input.getType()).getRank() == 1)
+          groups.push_back(llvm::to_vector<2>(llvm::seq<int64_t>(0, rank)));
+        lifted = tensor::ExpandShapeOp::create(rewriter, loc, liftedType, input,
+                                               groups, liftedSizes);
+      }
+      if (liftedType == grid->type) {
+        grids.push_back(lifted);
+        continue;
+      }
+      FailureOr<Value> init =
+          hip::pytorch::createEmpty(rewriter, op, grid->type, sizes);
+      if (failed(init))
+        return failure();
+      grids.push_back(
+          hip::ExpandOp::create(rewriter, loc, *ctxOrFailure, lifted,
+                                hip::pytorch::shapeTensor(rewriter, loc, sizes),
+                                *init)
+              ->getResult(0));
+    }
+    rewriter.replaceOpWithMultiple(op, {ValueRange(grids)});
+    return success();
+  }
+};
+
 class StaticListUnpack : public OpConversionPattern<Torch::PrimListUnpackOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -1722,6 +1821,20 @@ void hip::pytorch::addStaticLayoutTypeConversions(TypeConverter &converter) {
       llvm::append_range(types, *pieces);
       return success();
     }
+    auto convertGrid = [&](auto meshgrid) -> std::optional<LogicalResult> {
+      SmallVector<Type> inputs;
+      if (failed(converter.convertType(meshgrid.getTensors(), inputs)))
+        return failure();
+      auto grid = getMeshgrid(meshgrid, inputs);
+      if (failed(grid))
+        return failure();
+      types.append(inputs.size(), grid->type);
+      return success();
+    };
+    if (auto meshgrid = value.getDefiningOp<Torch::AtenMeshgridIndexingOp>())
+      return convertGrid(meshgrid);
+    if (auto meshgrid = value.getDefiningOp<Torch::AtenMeshgridOp>())
+      return convertGrid(meshgrid);
     return std::nullopt;
   });
 }
@@ -1780,6 +1893,8 @@ void hip::pytorch::populateLayoutPatterns(RewritePatternSet &patterns,
       PrimsShapeLowering<Torch::PrimsSplitDimOp>, PixelShuffleLowering,
       SplitLowering<Torch::AtenSplitWithSizesOp>,
       SplitLowering<Torch::AtenSplitTensorOp>, UnbindLowering, StaticListUnpack,
+      MeshgridLowering<Torch::AtenMeshgridOp>,
+      MeshgridLowering<Torch::AtenMeshgridIndexingOp>,
       UniqueConsecutiveLowering, EmptyLowering>(converter,
                                                 patterns.getContext());
 }
