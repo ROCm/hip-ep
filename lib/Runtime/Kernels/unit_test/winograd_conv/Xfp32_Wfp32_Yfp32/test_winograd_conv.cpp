@@ -12,7 +12,7 @@
  * run.
  * The input is surrounded by NaN: the kernel must read nothing outside it.
  * Further cases compare the output bits over the block shapes, and cover
- * non-finite values, signed zero and the launcher's argument contract.
+ * non-finite values and the launcher's argument contract.
  *
  * Every case that passes and is large enough is timed with the shared UT timer
  * on rotated copies of its inputs. --c --h --w --k (with the optional epilogue
@@ -706,8 +706,8 @@ bool run_bit_identity(hipStream_t stream) {
   return ok;
 }
 
-// Non-finite values and signed zero, on a zero input and filter where the
-// result is the epilogue's alone, and one non-finite input value.
+// Non-finite values on a zero input and filter, where the result is the
+// epilogue's alone, and one non-finite input value.
 bool run_special(hipStream_t stream) {
   const Shape s = {8, 12, 20, 40, 1};
   Problem p = make_problem(s, 31);
@@ -747,11 +747,15 @@ bool run_special(hipStream_t stream) {
       ok = report("leaky relu of -inf, inf, NaN" + tag, pass) && ok;
     }
     // An infinite input makes only outputs of tiles that read it non-finite.
-    {
+    // At the corners and next to the edges, tiles that do not read the value
+    // still load it: a tile at the edge loads a row or a column of the image
+    // in place of each one outside, and has to drop it, not multiply it by 0.
+    const int64_t places[][2] = {
+        {5, 9}, {0, 0}, {s.h - 1, s.w - 1}, {0, 3}, {s.h - 1, s.w - 4}};
+    for (const auto &[row, column] : places) {
       Problem q = p;
       q.x = x;
       q.w = w;
-      const int64_t row = 5, column = 9;
       q.x[3 * hw + row * s.w + column] = kInf;
       DeviceProblem d(q, rows, stream);
       const Epilogue plain = {false, Act::kNone, 0.f, false,
@@ -769,7 +773,10 @@ bool run_special(hipStream_t stream) {
         if (h == row && c == column)
           hit = hit && !std::isfinite(y[i]);
       }
-      ok = report("one infinite input" + tag, pass && hit) && ok;
+      ok = report("one infinite input at " + std::to_string(row) + "," +
+                      std::to_string(column) + tag,
+                  pass && hit) &&
+           ok;
     }
   }
   return ok;

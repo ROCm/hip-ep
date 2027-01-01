@@ -442,8 +442,8 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
     endif()
     # The fp32 instances have no WMMA and no operand format, so every slice builds
     # them for its own arch, gfx11-generic too: on a gfx1151 that code is not
-    # slower than one compiled for gfx1151. The compiler emits fp32 Winograd for
-    # these archs only (winogradF32KernelSupportsArch).
+    # slower than one compiled for gfx1151. The other archs have no instances, so
+    # the compiler must not emit fp32 Winograd for them.
     if(_arch MATCHES "^gfx115[0-3]$|^gfx11-generic$|^gfx117[0-2]$|^gfx11-7-generic$|^gfx12-generic$|^gfx120[01]$")
         list(APPEND _arch_kernel_sources ${_winograd_f32_instance_sources})
     else()
