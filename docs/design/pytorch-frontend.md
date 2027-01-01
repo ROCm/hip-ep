@@ -74,6 +74,10 @@ module.
   That op repeats only a right operand, so one right matrix for several left ones
   folds the batches into rows without a copy. One left matrix for several right
   ones is expanded or multiplied as `B^T @ A^T`, whichever writes less memory.
+  `pow` needs a constant base or a constant exponent. A constant tensor is read
+  from the `hip.constant` it converts to, whichever op created it, and is rounded
+  to the type of the result first, as PyTorch does. `x ** 2` is a product, and a
+  Python exponent of 0.5 or -0.5 is `sqrt` or its reciprocal.
   Broadcast and reduction shapes are validated through the HIP dialect's
   `inferBroadcastShape` and `inferReductionShape` in `HipShapeUtils`; see
   [hip-shape-inference.md](hip-shape-inference.md).

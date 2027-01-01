@@ -14,8 +14,10 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
@@ -841,10 +843,119 @@ class DivFloorLowering
   }
 };
 
+// The number a converted tensor holds in every element, if it is constant. A
+// literal, full, scalar_tensor, ones, new_full and a clone of one of them all
+// convert to one hip.constant, so the op that created the tensor does not
+// matter.
+DenseElementsAttr getConstantSplat(Value converted) {
+  auto constant = converted.getDefiningOp<hip::ConstantOp>();
+  auto values =
+      constant ? dyn_cast_or_null<DenseElementsAttr>(constant.getValueAttr())
+               : DenseElementsAttr();
+  return values && values.isSplat() ? values : DenseElementsAttr();
+}
+
+APSInt getSplatInteger(DenseElementsAttr splat) {
+  Type type = splat.getElementType();
+  return APSInt(splat.getSplatValue<APInt>(),
+                type.isUnsignedInteger() || type.isInteger(1));
+}
+
+// A base or exponent, a Torch scalar or a constant tensor, as `type`. PyTorch
+// rounds it to the type of the result before it computes the power.
+std::optional<APFloat> getPowNumber(Value torchValue, Value converted,
+                                    FloatType type) {
+  const llvm::fltSemantics &semantics = type.getFloatSemantics();
+  APFloat number(semantics);
+  bool wasFinite = true;
+  auto round = [&](const APSInt &integer) {
+    number.convertFromAPInt(integer, integer.isSigned(),
+                            APFloat::rmNearestTiesToEven);
+  };
+  auto convert = [&](APFloat value) {
+    wasFinite = value.isFinite();
+    bool losesInfo;
+    value.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+    number = value;
+  };
+  int64_t integer;
+  double floating;
+  if (matchPattern(torchValue, Torch::m_TorchConstantInt(&integer)))
+    round(APSInt::get(integer));
+  else if (matchPattern(torchValue, Torch::m_TorchConstantFloat(&floating)))
+    convert(APFloat(floating));
+  else if (DenseElementsAttr splat =
+               converted ? getConstantSplat(converted) : DenseElementsAttr()) {
+    if (isa<FloatType>(splat.getElementType()))
+      convert(splat.getSplatValue<APFloat>());
+    else if (splat.getElementType().isIntOrIndex())
+      round(getSplatInteger(splat));
+    else
+      return std::nullopt;
+  } else {
+    return std::nullopt;
+  }
+  // PyTorch refuses a number that overflows FP16 or BF16.
+  if (wasFinite && !number.isFinite() && type.getWidth() == 16)
+    return std::nullopt;
+  return number;
+}
+
+// The constant exponent of an integer power, a Torch integer or a constant
+// integer tensor.
+std::optional<int64_t> getIntegerExponent(Value torchValue, Value converted) {
+  int64_t integer;
+  if (matchPattern(torchValue, Torch::m_TorchConstantInt(&integer)))
+    return integer;
+  DenseElementsAttr splat =
+      converted ? getConstantSplat(converted) : DenseElementsAttr();
+  if (!splat || !splat.getElementType().isIntOrIndex())
+    return std::nullopt;
+  return getSplatInteger(splat).getExtValue();
+}
+
+// Whether a computed operand of a power can take the type of the result.
+bool isPowOperand(Type from, Type to) {
+  if (from == to)
+    return to.isF16() || to.isBF16() || to.isF32() || to.isF64() ||
+           to.isSignlessInteger(32) || to.isSignlessInteger(64);
+  if (to.isSignlessInteger(64))
+    return from.isSignlessInteger(1);
+  // The cast kernel reaches FP64 from FP32 only.
+  return to.isF64() ? from.isF32()
+                    : to.isF32() && hip::pytorch::getCastCode(from).has_value();
+}
+
+// Whether a constant operand leaves the shape of the computed one alone.
+bool keepsShape(Location loc, RankedTensorType type, Type constant) {
+  auto constantType = dyn_cast<RankedTensorType>(constant);
+  if (!constantType || !constantType.hasStaticShape() ||
+      constantType.getRank() > type.getRank())
+    return false;
+  if (constantType.getNumElements() == 1)
+    return true;
+  if (!type.hasStaticShape())
+    return false;
+  FailureOr<SmallVector<int64_t>> broadcast = hip::pytorch::inferBroadcast(
+      loc, type.getShape(), constantType.getShape());
+  return succeeded(broadcast) && *broadcast == type.getShape();
+}
+
+Value castTo(OpBuilder &builder, Location loc, Value context, Value value,
+             Type element) {
+  if (getElementTypeOrSelf(value) == element)
+    return value;
+  return hip::CastOp::create(
+             builder, loc, context, value,
+             hip::pytorch::emptyLike(builder, loc, value, element),
+             builder.getI64IntegerAttr(*hip::pytorch::getCastCode(element)))
+      ->getResult(0);
+}
+
 // A constant base raised to a tensor of exponents. The base is a Python scalar
-// (aten.pow.Scalar) or a rank-0 literal (aten.pow.Tensor_Tensor, as the
-// position slopes of an ALiBi attention are built). An integer exponent tensor
-// is converted to FP32 first, which is exact for the small values it holds.
+// (aten.pow.Scalar) or a constant tensor (aten.pow.Tensor_Tensor, as the
+// position slopes of an ALiBi attention are built). FP16, BF16 and integer
+// exponents are computed in FP32.
 template <typename TorchOp>
 class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -860,38 +971,32 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     auto resultType =
         this->getTypeConverter()->template convertType<RankedTensorType>(
             op.getResult());
-    const bool integerExponent = tensorBase && type &&
-                                 (type.getElementType().isSignlessInteger(32) ||
-                                  type.getElementType().isSignlessInteger(64));
-    if (integerExponent)
-      type = RankedTensorType::get(type.getShape(), rewriter.getF32Type());
-    if (!type || type != resultType || !type.hasStaticShape() ||
-        type.getRank() > 4 || !type.getElementType().isF32())
+    auto element = resultType ? dyn_cast<FloatType>(resultType.getElementType())
+                              : FloatType();
+    if (!type || !element || type.getShape() != resultType.getShape() ||
+        !isPowOperand(type.getElementType(), element) ||
+        (!type.hasStaticShape() && type.getRank() > 4))
       return rewriter.notifyMatchFailure(
-          op, "requires a static FP32 exponent tensor");
-
-    double base;
-    if constexpr (tensorBase) {
-      auto literal =
-          op.getSelf().template getDefiningOp<Torch::ValueTensorLiteralOp>();
-      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
-                            : DenseFPElementsAttr();
-      if (!values || !values.isSplat() || values.getType().getRank() != 0 ||
-          !values.getElementType().isF32())
+          op, "requires a floating-point result of the shape of the exponents, "
+              "static or of rank 4 or less");
+    if constexpr (tensorBase)
+      if (!keepsShape(op.getLoc(), type, adaptor.getSelf().getType()))
         return rewriter.notifyMatchFailure(
-            op, "requires a rank-0 FP32 literal base");
-      base = values.template getSplatValue<APFloat>().convertToDouble();
-    } else {
-      int64_t integer;
-      if (matchPattern(op.getSelf(), Torch::m_TorchConstantInt(&integer)))
-        base = static_cast<double>(integer);
-      else if (!matchPattern(op.getSelf(), Torch::m_TorchConstantFloat(&base)))
-        return rewriter.notifyMatchFailure(op,
-                                           "requires a constant scalar base");
-    }
-    const float floatBase = static_cast<float>(base);
-    if (!std::isfinite(floatBase) || floatBase <= 0.0f)
-      return rewriter.notifyMatchFailure(op, "requires a positive finite base");
+            op, "requires a base no larger than the exponents");
+    std::optional<APFloat> number =
+        getPowNumber(op.getSelf(), adaptor.getSelf(), element);
+    if (!number || !number->isFinite() || number->isZero() ||
+        number->isNegative())
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant base that holds one positive finite number");
+    const double base = number->convertToDouble();
+    auto packing = type.hasStaticShape()
+                       ? packBroadcast(type.getShape(), {type})
+                       : FailureOr<BroadcastPacking>(BroadcastPacking{
+                             SmallVector<int64_t>(type.getShape()), {}});
+    if (failed(packing))
+      return rewriter.notifyMatchFailure(
+          op, "exceeds the elementwise kernel limits");
 
     // hip.pow only takes an attribute exponent, so a tensor exponent is
     // lowered as exp(x * log(b)). For a power-of-two base that is exact in the
@@ -905,11 +1010,14 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
     // ones instead because pow(1, NaN) is 1 in PyTorch while
     // exp(NaN * log(1)) is NaN; the fold is exact for every exponent.
     int baseExponent;
-    const bool powerOfTwo = std::frexp(floatBase, &baseExponent) == 0.5f;
-    if (floatBase == 1.0f) {
+    const bool powerOfTwo = std::frexp(base, &baseExponent) == 0.5;
+    // No FP16 result comes near the FP32 overflow threshold.
+    const bool squares = !powerOfTwo && !element.isF16();
+    if (base == 1.0 && resultType.hasStaticShape()) {
       rewriter.replaceOpWithNewOp<hip::ConstantOp>(
-          op, type,
-          DenseElementsAttr::get(type, rewriter.getF32FloatAttr(1.0f)));
+          op, resultType,
+          DenseElementsAttr::get(resultType,
+                                 rewriter.getFloatAttr(element, 1.0)));
       return success();
     }
 
@@ -918,42 +1026,45 @@ class ScalarBasePowLowering : public OpConversionPattern<TorchOp> {
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    auto f32 = type.getElementType();
-    if (integerExponent)
-      exponent = hip::CastOp::create(
-                     rewriter, loc, context, exponent,
-                     hip::pytorch::emptyLike(rewriter, loc, exponent, f32),
-                     rewriter.getI64IntegerAttr(hip::pytorch::kCastFloat32))
-                     ->getResult(0);
-    auto scalarType = RankedTensorType::get({}, f32);
-    const float logOfBase =
-        powerOfTwo ? std::log(floatBase)
-                   : static_cast<float>(std::log(double{floatBase}) / 2);
-    auto logarithm =
-        DenseElementsAttr::get(scalarType, rewriter.getF32FloatAttr(logOfBase));
-    Value logged = hip::ConstantOp::create(rewriter, loc, scalarType, logarithm)
-                       ->getResult(0);
-    Value productInit =
-        tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
-    auto product = hip::MulOp::create(rewriter, loc, context, exponent, logged,
-                                      productInit);
-    Value output = tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
-    auto result = hip::ExpOp::create(rewriter, loc, type, context,
-                                     product->getResult(0), output);
-    if (powerOfTwo) {
-      rewriter.replaceOp(op, result->getResult(0));
-      return success();
+    Type compute = element.isF64() ? Type(element) : rewriter.getF32Type();
+    Value value = castTo(rewriter, loc, context,
+                         packing->pack(rewriter, loc, exponent), compute);
+    auto empty = [&]() {
+      return hip::pytorch::emptyLike(rewriter, loc, value, compute);
+    };
+    if (base == 1.0) {
+      // x ** 0 is one for every x, NaN included.
+      value =
+          hip::PowOp::create(rewriter, loc, TypeRange{value.getType()}, context,
+                             value, empty(), rewriter.getF64FloatAttr(0.0))
+              ->getResult(0);
+    } else {
+      auto scalarType = RankedTensorType::get({}, compute);
+      const double logarithm = squares ? std::log(base) / 2 : std::log(base);
+      Value logged =
+          hip::ConstantOp::create(
+              rewriter, loc, scalarType,
+              DenseElementsAttr::get(scalarType,
+                                     rewriter.getFloatAttr(compute, logarithm)))
+              ->getResult(0);
+      value = hip::MulOp::create(rewriter, loc, context, value, logged, empty())
+                  ->getResult(0);
+      value = hip::ExpOp::create(rewriter, loc, value.getType(), context, value,
+                                 empty())
+                  ->getResult(0);
+      if (squares)
+        value =
+            hip::MulOp::create(rewriter, loc, context, value, value, empty())
+                ->getResult(0);
     }
-    Value squareInit =
-        tensor::EmptyOp::create(rewriter, loc, type.getShape(), f32);
-    auto square =
-        hip::MulOp::create(rewriter, loc, context, result->getResult(0),
-                           result->getResult(0), squareInit);
-    rewriter.replaceOp(op, square->getResult(0));
+    value = castTo(rewriter, loc, context, value, element);
+    rewriter.replaceOp(op, packing->restore(rewriter, loc, value, resultType));
     return success();
   }
 };
 
+// A tensor raised to one constant exponent, a Torch scalar or a constant
+// tensor.
 template <typename TorchOp>
 class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -962,82 +1073,127 @@ class TensorBasePowLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value input = adaptor.getSelf();
-    auto type = dyn_cast<RankedTensorType>(input.getType());
-    auto result =
-        this->getTypeConverter()->template convertType<RankedTensorType>(
-            op.getResult());
-    // A scalar exponent leaves the base's shape alone, so a dynamic dim passes
-    // through; a tensor exponent is broadcast against static shapes only.
     constexpr bool scalarExponent =
         std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>;
-    if (!type || type != result ||
-        (!scalarExponent && !type.hasStaticShape()) ||
-        !(type.getElementType().isF32() ||
-          (scalarExponent && type.getElementType().isF16())) ||
-        llvm::any_of(type.getShape(), [](int64_t extent) {
-          return !ShapedType::isDynamic(extent) && extent <= 0;
-        }))
+    Value input = adaptor.getSelf();
+    auto type = dyn_cast<RankedTensorType>(input.getType());
+    auto resultType =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (!type || !resultType || type.getShape() != resultType.getShape() ||
+        llvm::is_contained(type.getShape(), 0) ||
+        !isPowOperand(type.getElementType(), resultType.getElementType()))
       return rewriter.notifyMatchFailure(
-          op, "requires a positive FP32 base and result");
-
-    double exponent;
-    if constexpr (std::is_same_v<TorchOp, Torch::AtenPowTensorScalarOp>) {
-      int64_t integer;
-      if (matchPattern(op.getExponent(), Torch::m_TorchConstantInt(&integer)))
-        exponent = static_cast<double>(integer);
-      else if (!matchPattern(op.getExponent(),
-                             Torch::m_TorchConstantFloat(&exponent)))
-        return rewriter.notifyMatchFailure(op, "requires a constant exponent");
-    } else {
-      auto literal = op.getExponent()
-                         .template getDefiningOp<Torch::ValueTensorLiteralOp>();
-      auto values = literal ? dyn_cast<DenseFPElementsAttr>(literal.getValue())
-                            : DenseFPElementsAttr();
-      auto exponentType =
-          dyn_cast<RankedTensorType>(adaptor.getExponent().getType());
-      FailureOr<SmallVector<int64_t>> broadcast = failure();
-      if (!values || !values.isSplat() || !exponentType ||
-          !exponentType.getElementType().isF32() ||
-          failed(broadcast = hip::pytorch::inferBroadcast(
-                     op.getLoc(), type.getShape(), exponentType.getShape())) ||
-          *broadcast != type.getShape())
+          op, "requires a nonempty base of the shape of the result and a "
+              "supported element type");
+    Value torchExponent = op.getExponent();
+    Value exponent;
+    if constexpr (!scalarExponent) {
+      exponent = adaptor.getExponent();
+      if (!keepsShape(op.getLoc(), type, exponent.getType()))
         return rewriter.notifyMatchFailure(
-            op, "requires a constant splat FP32 exponent");
-      exponent = values.template getSplatValue<APFloat>().convertToDouble();
+            op, "requires an exponent no larger than the base");
     }
-    if (!std::isfinite(static_cast<float>(exponent)))
-      return rewriter.notifyMatchFailure(op, "requires a finite FP32 exponent");
+    // The products below take four dynamic axes, or a static shape as one axis.
+    const bool isStatic = type.hasStaticShape();
+    const bool canMultiply = isStatic || type.getRank() <= 4;
+    BroadcastPacking packing;
+    if (isStatic)
+      packing = *packBroadcast(type.getShape(), {type});
+
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
       return failure();
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    // An FP16 base is raised in FP32 and rounded once, as the cube in the
-    // tanh approximation of GELU is.
-    const bool half = type.getElementType().isF16();
-    auto cast = [&](Value value, Type element, int64_t code) -> Value {
-      return hip::CastOp::create(
-                 rewriter, loc, context, value,
-                 hip::pytorch::emptyLike(rewriter, loc, value, element),
-                 rewriter.getI64IntegerAttr(code))
+    Type element = resultType.getElementType();
+    auto empty = [&](Value like) {
+      return hip::pytorch::emptyLike(rewriter, loc, like,
+                                     getElementTypeOrSelf(like));
+    };
+    auto multiply = [&](Value lhs, Value rhs) -> Value {
+      return hip::MulOp::create(rewriter, loc, context, lhs, rhs, empty(lhs))
           ->getResult(0);
     };
-    if (half)
-      input = cast(input, rewriter.getF32Type(), hip::pytorch::kCastFloat32);
-    auto computeType =
-        half ? RankedTensorType::get(type.getShape(), rewriter.getF32Type())
-             : type;
-    Value output = hip::pytorch::emptyLike(rewriter, loc, input,
-                                           computeType.getElementType());
-    auto lowered =
-        hip::PowOp::create(rewriter, loc, TypeRange{computeType}, context,
-                           input, output, rewriter.getF64FloatAttr(exponent));
-    Value powered = lowered->getResult(0);
-    if (half)
-      powered =
-          cast(powered, rewriter.getF16Type(), hip::pytorch::kCastFloat16);
-    rewriter.replaceOp(op, powered);
+
+    if (isa<IntegerType>(element)) {
+      std::optional<int64_t> power =
+          getIntegerExponent(torchExponent, exponent);
+      if (!power || *power < 0 || !canMultiply || (*power == 0 && !isStatic))
+        return rewriter.notifyMatchFailure(
+            op, "an integer power requires a constant exponent of at least 0");
+      auto ones = [&](RankedTensorType onesType) -> Value {
+        return hip::ConstantOp::create(
+                   rewriter, loc, onesType,
+                   DenseElementsAttr::get(onesType,
+                                          rewriter.getIntegerAttr(element, 1)))
+            ->getResult(0);
+      };
+      if (*power == 0) {
+        rewriter.replaceOp(op, ones(resultType));
+        return success();
+      }
+      Value factor = castTo(rewriter, loc, context,
+                            packing.pack(rewriter, loc, input), element);
+      Value product;
+      // Square and multiply wraps around as PyTorch does.
+      for (uint64_t rest = *power; rest; rest >>= 1) {
+        if (rest & 1)
+          product = product ? multiply(product, factor) : factor;
+        if (rest > 1)
+          factor = multiply(factor, factor);
+      }
+      if (*power == 1)
+        product = multiply(product, ones(RankedTensorType::get({}, element)));
+      rewriter.replaceOp(op,
+                         packing.restore(rewriter, loc, product, resultType));
+      return success();
+    }
+
+    std::optional<APFloat> number =
+        getPowNumber(torchExponent, exponent, cast<FloatType>(element));
+    if (!number)
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant exponent that holds one number");
+    const double power = number->convertToDouble();
+    // PyTorch takes sqrt and rsqrt for a Python exponent of 0.5 and -0.5, which
+    // differ from pow for -inf and -0. A tensor exponent takes pow.
+    const bool usesSqrt = scalarExponent && std::abs(power) == 0.5;
+    if (usesSqrt && element.isF64())
+      return rewriter.notifyMatchFailure(op, "has no FP64 square root kernel");
+
+    Value result;
+    if (power == 2.0 && canMultiply) {
+      input = castTo(rewriter, loc, context, packing.pack(rewriter, loc, input),
+                     element);
+      result =
+          packing.restore(rewriter, loc, multiply(input, input), resultType);
+    } else if (usesSqrt) {
+      // The reciprocal of a square root rounds once, in FP32.
+      input = castTo(rewriter, loc, context, input,
+                     power < 0 ? rewriter.getF32Type() : element);
+      result = hip::SqrtOp::create(rewriter, loc, context, input, empty(input))
+                   ->getResult(0);
+      if (power < 0)
+        result = castTo(rewriter, loc, context,
+                        hip::ReciprocalOp::create(rewriter, loc, context,
+                                                  result, empty(result))
+                            ->getResult(0),
+                        element);
+    } else {
+      // The kernels compute FP16 and BF16 in FP32 and round once.
+      input = castTo(rewriter, loc, context, input, element);
+      if (power == -1.0)
+        result = hip::ReciprocalOp::create(rewriter, loc, context, input,
+                                           empty(input))
+                     ->getResult(0);
+      else
+        result = hip::PowOp::create(rewriter, loc, TypeRange{resultType},
+                                    context, input, empty(input),
+                                    rewriter.getF64FloatAttr(power))
+                     ->getResult(0);
+    }
+    rewriter.replaceOp(op, result);
     return success();
   }
 };

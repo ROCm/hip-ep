@@ -14,8 +14,8 @@
 // CHECK: hip.range([[CTX:%[a-z0-9_]+]]) ins({{.*}} : tensor<i64>, tensor<i64>, tensor<i64>) outs([[EMPTY]] : tensor<?xi64>)
 // CHECK: hip.gather([[CTX]]) ins({{.*}} : tensor<50x16xf32>, tensor<?xi64>) outs({{.*}} : tensor<?x16xf32>)
 // CHECK: hip.gather([[CTX]]) ins({{.*}} : tensor<50x16xf32>, tensor<?x?xi64>) outs({{.*}} : tensor<?x?x16xf32>)
-// CHECK: hip.add([[CTX]])
-// CHECK: hip.pow([[CTX]]) ins({{.*}} : tensor<?x?x16xf32>) outs({{.*}} : tensor<?x?x16xf32>)
+// CHECK: [[SUM:%.+]] = hip.add([[CTX]])
+// CHECK: hip.mul([[CTX]]) ins([[SUM]], [[SUM]] : tensor<?x?x16xf32>, tensor<?x?x16xf32>) outs({{.*}} : tensor<?x?x16xf32>)
 // CHECK-NOT: torch.
 module {
   func.func @main(%arg0: !torch.vtensor<[?,?],si64>) -> !torch.vtensor<[?,?,16],f32> {
