@@ -322,10 +322,24 @@ void testWinogradF32Target() {
   setEnv("ROCK_ARCH", "gfx1151");
   setEnv("HIPDNN_EP_WINOGRAD", nullptr);
   const std::string unset = rocMlirArtifactTargetFor(&noCU);
-  check(has(unset, "+winograd") && !has(unset, "+wf32="),
-        "gfx1151, unset: fp16 Winograd only");
-  for (const char *arch : {"gfx1151", "gfx1151:xnack-", "gfx1170", "gfx1172",
-                           "gfx1200", "gfx1201"}) {
+  check(has(unset, "+winograd") && has(unset, "+wf32="),
+        "gfx1151, unset: fp16 and fp32 Winograd");
+  // On by default: the target of 1, so an artifact of an EP version with fp32
+  // off (no +wf32=) is refused.
+  for (const char *arch : {"gfx1151", "gfx1151:xnack-", "gfx1200", "gfx1201"}) {
+    setEnv("ROCK_ARCH", arch);
+    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+    const std::string base = rocMlirArtifactTargetFor(&noCU);
+    setEnv("HIPDNN_EP_WINOGRAD", "1");
+    check(has(base, "+winograd") && has(base, "+wf32=") &&
+              rocMlirArtifactTargetFor(&noCU) == base,
+          std::string(arch) + ", unset: the target of 1");
+    setEnv("HIPDNN_EP_WINOGRAD", "0");
+    check(!has(rocMlirArtifactTargetFor(&noCU), "+w"),
+          std::string(arch) + ", 0: neither type");
+  }
+  // Opt-in.
+  for (const char *arch : {"gfx1170", "gfx1172"}) {
     setEnv("ROCK_ARCH", arch);
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
     const std::string base = rocMlirArtifactTargetFor(&noCU);
