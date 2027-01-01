@@ -371,14 +371,18 @@ void checkLookup() {
   // The product table: gfx1151 under its full name, the gfx120x family
   // (gfx1200 and gfx1201, fitted on gfx1201 and validated on both; gfx1200 is a
   // set of its own for the fp32 gate) and the
-  // layout-only set (gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 by
-  // alias).
-  expect(convLayoutParamsTable().size() == 4 &&
-             convLayoutParamsTable()[0].key == "gfx1151" &&
-             convLayoutParamsTable()[1].key == "gfx1200" &&
-             convLayoutParamsTable()[2].key == "gfx120x" &&
-             convLayoutParamsTable()[3].key == "layout-only",
-         "the table has exactly gfx1151, gfx1200, gfx120x and layout-only");
+  // layout-only set (gfx1150, gfx1153, gfx1171 and gfx1172 by alias; gfx1152
+  // and gfx1170 are sets of their own for the fp32 gate).
+  expect(
+      convLayoutParamsTable().size() == 6 &&
+          convLayoutParamsTable()[0].key == "gfx1151" &&
+          convLayoutParamsTable()[1].key == "gfx1200" &&
+          convLayoutParamsTable()[2].key == "gfx120x" &&
+          convLayoutParamsTable()[3].key == "gfx1152" &&
+          convLayoutParamsTable()[4].key == "gfx1170" &&
+          convLayoutParamsTable()[5].key == "layout-only",
+      "the table has exactly gfx1151, gfx1200, gfx120x, gfx1152, gfx1170 and "
+      "layout-only");
   expect(findConvLayoutParams("gfx1151").key == "gfx1151", "gfx1151");
   expect(findConvLayoutParams("gfx1151:xnack-").key == "gfx1151",
          "target features are ignored");
@@ -427,18 +431,26 @@ void checkLookup() {
              gfx1151.wLoad && gfx1151.loadBehindWinograd &&
              gfx1151.eightWaveWork == 1500000 && !gfx1151.fit.empty(),
          "the gfx1151 set");
-  // gfx1150, gfx1152, gfx1153 and gfx117x take the layout-only set by
-  // alias: "none" with the layout on by default.
+  // gfx1150, gfx1152, gfx1153 and gfx117x take the layout-only set, by alias or
+  // (gfx1152, gfx1170) as a set that differs in the fp32 gate alone: "none"
+  // with the layout on by default.
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153", "gfx1152:xnack-",
                            "gfx1170", "gfx1171", "gfx1172", "gfx1170:xnack-"}) {
     const ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "layout-only" && params.layoutDefaultOn &&
-               !params.winogradDefaultOn && params.winogradForms == 0 &&
-               !params.wLoad && !params.gateCL && !params.gateCFFit &&
-               params.gateTable.empty() && !params.loadBehindWinograd &&
-               params.eightWaveWork == none.eightWaveWork &&
-               !params.fit.empty(),
-           std::string("'") + arch + "' takes the layout-only set");
+    const ConvLayoutParams &family = findConvLayoutParams("gfx1150");
+    const std::string name = llvm::StringRef(arch).split(':').first.str();
+    const bool own = name == "gfx1152" || name == "gfx1170";
+    expect(
+        params.key == (own ? name : "layout-only") &&
+            params.artifactKey() == "layout-only" && params.fit == family.fit &&
+            (params.fitF32 != family.fitF32) == own &&
+            clauseText(params.gateCF) == clauseText(family.gateCF) &&
+            params.layoutDefaultOn && !params.winogradDefaultOn &&
+            params.winogradForms == 0 && !params.wLoad && !params.gateCL &&
+            !params.gateCFFit && params.gateTable.empty() &&
+            !params.loadBehindWinograd &&
+            params.eightWaveWork == none.eightWaveWork && !params.fit.empty(),
+        std::string("'") + arch + "' takes the layout-only set");
   }
   expect(gfx1201.key == "gfx120x" && gfx1201.winogradDefaultOn &&
              gfx1201.layoutDefaultOn &&
@@ -468,8 +480,8 @@ void checkLookup() {
   expect(keyOf("gfx1151") == "gfx1151", "exact gfx1151");
   expect(keyOf("gfx1150:xnack-") == "layout-only",
          "gfx1150: the alias before families");
-  expect(keyOf("gfx1170") == "layout-only",
-         "gfx1170: the alias before families");
+  expect(keyOf("gfx1171") == "layout-only",
+         "gfx1171: the alias before families");
   expect(keyOf("gfx1100") == "gfx11", "gfx1100 -> gfx11");
   expect(keyOf("gfx1173") == "gfx11", "gfx1173 has no alias");
   expect(keyOf("gfx1036") == "<null>", "no key");
@@ -717,6 +729,70 @@ void checkF32GridPoints() {
              std::to_string(admitted[1]) + ", " + std::to_string(admitted[2]));
 }
 
+// The fp32 gates of gfx1152 and gfx1170 on all measured shapes, 0 where it was
+// not measured: the session time with Winograd over that with the tuned direct
+// conv. No admitted shape is slower. Equal runs on gfx1170 differ by more than
+// 10%.
+void checkF32SmallGpuPoints() {
+  struct {
+    ConvShape shape;
+    double gfx1152, gfx1170;
+  } points[] = {
+      {{16, 64, 250, 260}, 0.91, 0.94},    {{32, 16, 128, 128}, 1.08, 1.19},
+      {{32, 32, 16, 16}, 1.06, 1.10},      {{32, 32, 28, 28}, 0.84, 0.96},
+      {{32, 32, 46, 50}, 0.90, 0.89},      {{32, 64, 24, 24}, 0.89, 0.89},
+      {{32, 64, 42, 34}, 0.92, 0.91},      {{32, 128, 106, 164}, 0.74, 0.97},
+      {{32, 512, 220, 158}, 1.30, 0.89},   {{48, 48, 40, 40}, 0.78, 0.87},
+      {{48, 48, 96, 96}, 0.79, 0.78},      {{48, 192, 84, 68}, 0.69, 0.85},
+      {{64, 32, 40, 40}, 0.78, 0.72},      {{64, 48, 150, 160}, 0.81, 0.97},
+      {{64, 64, 64, 68}, 0.73, 0.68},      {{64, 64, 380, 390}, 0.69, 0.83},
+      {{64, 1024, 182, 332}, 1.15, 0.00},  {{72, 32, 30, 26}, 0.80, 0.76},
+      {{72, 160, 90, 78}, 0.73, 0.87},     {{80, 80, 250, 260}, 0.71, 0.79},
+      {{96, 96, 12, 12}, 0.75, 0.86},      {{96, 96, 24, 24}, 0.51, 0.90},
+      {{96, 96, 500, 520}, 0.69, 0.73},    {{128, 100, 56, 56}, 0.69, 0.80},
+      {{128, 128, 12, 12}, 0.81, 0.83},    {{128, 128, 20, 20}, 0.71, 0.62},
+      {{128, 128, 70, 90}, 0.62, 0.85},    {{128, 320, 50, 46}, 0.74, 0.84},
+      {{160, 48, 146, 20}, 0.70, 0.78},    {{160, 160, 70, 90}, 0.70, 0.80},
+      {{160, 160, 296, 324}, 1.06, 0.97},  {{160, 192, 104, 202}, 0.94, 0.78},
+      {{160, 192, 140, 126}, 0.89, 0.78},  {{160, 384, 40, 28}, 0.76, 0.83},
+      {{192, 96, 12, 12}, 0.78, 0.74},     {{192, 96, 436, 54}, 0.60, 0.84},
+      {{192, 192, 62, 64}, 0.57, 0.81},    {{192, 192, 150, 160}, 0.93, 0.78},
+      {{192, 192, 380, 390}, 1.05, 0.00},  {{256, 32, 64, 64}, 0.64, 0.65},
+      {{256, 128, 46, 54}, 0.63, 0.76},    {{256, 256, 8, 8}, 0.75, 0.76},
+      {{256, 256, 12, 12}, 0.72, 0.66},    {{256, 320, 24, 40}, 0.62, 0.80},
+      {{256, 768, 14, 16}, 0.70, 0.70},    {{384, 384, 10, 10}, 0.59, 0.61},
+      {{384, 384, 14, 14}, 0.58, 0.78},    {{448, 48, 368, 314}, 0.89, 0.00},
+      {{512, 16, 64, 64}, 0.86, 1.05},     {{512, 64, 28, 28}, 0.53, 0.59},
+      {{512, 64, 120, 130}, 0.58, 0.73},   {{512, 96, 38, 38}, 0.68, 0.76},
+      {{512, 144, 10, 78}, 0.68, 0.81},    {{512, 256, 8, 8}, 0.67, 0.62},
+      {{512, 256, 24, 28}, 0.59, 0.80},    {{512, 512, 18, 18}, 0.69, 0.85},
+      {{512, 512, 36, 36}, 0.72, 0.73},    {{512, 512, 70, 90}, 0.83, 0.85},
+      {{512, 768, 60, 186}, 0.72, 0.00},   {{640, 80, 18, 14}, 0.60, 0.56},
+      {{640, 448, 16, 658}, 0.89, 0.00},   {{640, 640, 120, 130}, 0.89, 0.00},
+      {{640, 768, 28, 50}, 0.81, 0.73},    {{768, 80, 82, 64}, 0.50, 0.69},
+      {{768, 768, 6, 8}, 0.77, 0.89},      {{768, 768, 8, 8}, 0.70, 0.76},
+      {{1024, 128, 24, 42}, 0.48, 0.78},   {{1024, 512, 90, 80}, 0.62, 0.00},
+      {{1024, 1024, 96, 100}, 0.87, 0.00}, {{1536, 1536, 16, 18}, 0.71, 0.65},
+      {{1536, 1536, 34, 34}, 0.71, 0.00},
+  };
+  unsigned admitted[2] = {0, 0};
+  for (const auto &point : points)
+    for (int i = 0; i < 2; ++i) {
+      const char *arch = i ? "gfx1170" : "gfx1152";
+      const double ratio = i ? point.gfx1170 : point.gfx1152;
+      if (ratio == 0.0 ||
+          !winogradGateF32(findConvLayoutParams(arch), point.shape))
+        continue;
+      ++admitted[i];
+      expect(ratio < (i ? 0.98 : 0.97), std::string(arch) + " admits " +
+                                            text(point.shape) +
+                                            ", which did not win");
+    }
+  expect(admitted[0] == 61 && admitted[1] == 55,
+         "admitted points: " + std::to_string(admitted[0]) + ", " +
+             std::to_string(admitted[1]));
+}
+
 // The compiler's padded tiles are the kernel library's, and a clause can bound
 // them. No set does yet.
 void checkF32TilePadding() {
@@ -765,17 +841,26 @@ void checkF32Fit() {
   const std::string small =
       "2:..23 -> 1; 7:..19 -> 1; 7:..32 4:..131072 -> 1; 7:..64 4:..65535 -> "
       "1; 7:..144 4:..16383 -> 1; 7:..400 4:..4095 -> 1; 4:2359297.. -> 1; ";
+  const std::string smallGpu =
+      "2:..23 -> 1; 7:..11 -> 1; 7:..35 4:..65535 -> 1; 7:..144 4:..4095 -> 1; "
+      "7:6001.. 3:97.. -> 1; 4:2359297.. -> 1; ";
   struct {
     const char *arch, *fit, *last;
   } fits[] = {{"gfx1201", "20270101", "4:1048577.. 7:1576.. -> 1; -> 0"},
               {"gfx1200", "20270101s", "4:589825.. 7:290.. -> 1; -> 0"},
               {"gfx1151", "20270101",
                "4:1048577.. 7:73.. -> 1; 4:589825.. 7:577.. -> 1; -> 0"},
-              {"gfx1152", "20270101p",
-               "4:1048577.. 7:73.. -> 1; 4:589825.. 7:577.. -> 1; -> 0"}};
+              {"gfx1150", "20270101p",
+               "4:1048577.. 7:73.. -> 1; 4:589825.. 7:577.. -> 1; -> 0"},
+              {"gfx1152", "20270102", "4:1048577.. 7:290.. -> 1; -> 0"},
+              {"gfx1170", "20270102m",
+               "4:1048577.. 7:73.. -> 1; 4:262145.. 7:1576.. -> 1; -> 0"}};
   for (const auto &f : fits) {
     const ConvLayoutParams &set = findConvLayoutParams(f.arch);
-    expect(set.fitF32 == f.fit && clauseText(*set.gateF32) == small + f.last &&
+    const bool laptop = llvm::StringRef(f.fit).starts_with("20270102");
+    expect(set.fitF32 == f.fit &&
+               clauseText(*set.gateF32) ==
+                   (laptop ? smallGpu : small) + f.last &&
                set.f32MaxRowPadding.num == 4 && set.f32MaxRowPadding.den == 3,
            std::string("the fp32 fit of ") + f.arch + ": " + set.fitF32 + " " +
                clauseText(*set.gateF32));
@@ -811,6 +896,7 @@ int main() {
   checkGrid();
   checkF32Points();
   checkF32GridPoints();
+  checkF32SmallGpuPoints();
   checkF32Store();
   checkF32TilePadding();
   checkF32RowPadding();

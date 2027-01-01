@@ -224,7 +224,8 @@ the same bytes as before and adds no copy.
   up to 2^18 elements in both layouts, and channels-last on images from
   576x672 with 64 channels and more; the channels-last load up to 48
   channels or up to 28x28, behind a rocMLIR conv only). gfx1150, gfx1152,
-  gfx1153 and gfx117x (gfx1170-gfx1172) take `layout-only` by alias: `none`
+  gfx1153 and gfx117x (gfx1170-gfx1172) take `layout-only` (gfx1152 and gfx1170 as
+  sets that differ in the fp32 Winograd gate alone, the others by alias): `none`
   with the layout on by default and Winograd off by default (validated
   layout only, 22 models against the layout off: geomean 0.81 on gfx1152,
   none slower by more than 2%, and 0.815 on gfx1170). gfx1150, gfx1152 and

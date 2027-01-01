@@ -325,9 +325,10 @@ input, filter and output. They have no WMMA: the products are fp32
 multiply-adds. So the kernel exists for gfx1150-gfx1153, gfx1170-gfx1172, gfx1200
 and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153: there
 `HIPDNN_EP_WINOGRAD=1` turns on fp32 alone, and the artifact target gets
-`+wf32=<fit>` without `+winograd`). It is opt-in on all of them. On gfx115x other
-than gfx1151 and on gfx117x the gate is provisional, the list of gfx1151; nothing
-was measured there. These parts have 1024 VGPRs per SIMD, so a WGP runs two
+`+wf32=<fit>` without `+winograd`). It is opt-in on all of them. gfx1152 and
+gfx1170 have gates of their own. On gfx1150, gfx1153, gfx1171 and gfx1172 the
+gate is provisional, the list of gfx1151; nothing was measured there. All gfx115x
+but gfx1151 and all gfx117x have 1024 VGPRs per SIMD, so a WGP runs two
 groups of the kernel at a time, not three. Each slice has the kernel once, compiled
 for the target of the slice: a gfx1151 runs the gfx11-generic code, which is not
 slower there than code compiled for gfx1151. Eight waves share one block of K rows and output tiles, and each
@@ -389,7 +390,10 @@ follows `HIPDNN_EP_WINOGRAD`. An fp32 conv must meet the conditions of
   longer fits the last cache: above 768x768 on images above 48x48 on gfx1151 (above
   1024x1024 already on smaller ones) and above 34x34 on gfx1200. gfx1200 is a
   set of its own for this list alone, and its artifacts keep the family's key
-  (`+lp=gfx120x.<fit>`). A clause can
+  (`+lp=gfx120x.<fit>`). gfx1152 and gfx1170 are such sets too, next to
+  `layout-only` (71 and 62 shapes, by session time). Winograd wins on smaller
+  images there, and the direct conv keeps images above 6000 tiles with more than
+  96 channels. A clause can
   bound the tile padding (`F32TilePercent`: the tiles the kernel computes, in
   percent of the tiles of the image; 119 at 18x18 with 64 filters), which follows
   from the block. No set has such a clause yet.

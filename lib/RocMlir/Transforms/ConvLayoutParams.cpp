@@ -203,6 +203,55 @@ ClauseList gateF32Gfx1200() {
   return {clauses, V::Winograd};
 }
 
+// The fp32 clauses that gfx1152 and gfx1170 share (small GPUs on system
+// memory). The ratios are session times with the copies of the input and
+// output, which are the same with both kernels, so a kernel ratio is further
+// from 1. Few WGPs are full with few groups of tiles, so Winograd wins on
+// smaller images than on the larger GPUs (0.51 at 96x96@24x24, 0.75 at
+// 256x256@8x8 on gfx1152).
+std::vector<Clause> smallGpuF32() {
+  return {
+      // 1.08 and 1.19 at 32x16@128x128 (gfx1152, gfx1170); 0.91 and 0.94 at
+      // 16x64@250x260.
+      {{below(F::MinC, 24)}, V::Direct},
+      // Not measured.
+      {{below(F::Tiles, 12)}, V::Direct},
+      // Not measured: 0.75 at 256x256@8x8 and at 96x96@12x12 (36 tiles).
+      {{below(F::Tiles, 36), below(F::Filter, 1 << 16)}, V::Direct},
+      // 1.06 and 1.10 at 32x32@16x16; 0.89 at 32x64@24x24.
+      {{atMost(F::Tiles, 144), below(F::Filter, 1 << 12)}, V::Direct},
+      // gfx1152: 1.05 at 192x192@380x390, 0.93 at 192x192@150x160; 0.69 at
+      // 96x96@500x520. Held-out: 1.06 at 160x160@296x324, 1.30 at
+      // 32x512@220x158. Not measured on the grid of gfx1170.
+      {{above(F::Tiles, 6000), above(F::MaxC, 96)}, V::Direct},
+      // Not measured: larger filters.
+      {{above(F::Filter, 1536 * 1536)}, V::Direct},
+  };
+}
+
+// gfx1152, fp32. Every shape it admits won: 0.51 to 0.93 on 36 grid shapes.
+ClauseList gateF32Gfx1152() {
+  std::vector<Clause> clauses = smallGpuF32();
+  // Not measured: a filter above 1024x1024 on a larger image than 34x34 (0.71
+  // at 1536x1536@34x34, 0.87 at 1024x1024@96x100).
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 289)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
+// gfx1170, fp32. 0.59 to 0.97 on the 33 grid shapes it admits. Equal runs
+// differ by more than 10% there (a prototype), so a ratio near 1 says little.
+ClauseList gateF32Gfx1170() {
+  std::vector<Clause> clauses = smallGpuF32();
+  // Not measured: large filters on larger images than 1536x1536@16x18 (0.65)
+  // and 512x512@70x90 (0.85).
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 72)}, V::Direct});
+  clauses.push_back(
+      {{above(F::Filter, 1 << 18), above(F::Tiles, 1575)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
 // gfx1201, 66 shapes x 5 forms (two sweeps of the same grid family; the
 // second one added the points that place the bounds below). The gate of a
 // conv that stays channels-first when the layout is on, and, through the
@@ -375,25 +424,42 @@ std::vector<ConvLayoutParams> buildTable() {
   layoutOnly.fit = "20261221";
   layoutOnly.layoutDefaultOn = true;
   // PROVISIONAL and opt-in: the fp32 values of gfx1151. The fp32 kernel needs
-  // no WMMA and runs on all of these archs, where nothing was measured yet.
+  // no WMMA and runs on all of these archs. Only gfx1152 and gfx1170 were
+  // measured; they have the two sets below.
   layoutOnly.gateF32 = gateF32Gfx1151();
   layoutOnly.f32MaxRowPadding = {4, 3};
   layoutOnly.fitF32 = "20270101p";
+  // gfx1152 and gfx1170: the values of layout-only but for the fp32 gate. 48
+  // filters pad by a third: 0.79 and 0.79 at 48x48@96x96 (gfx1152, gfx1170),
+  // 0.81 and 0.97 at 64x48@150x160.
+  ConvLayoutParams gfx1152 = layoutOnly;
+  gfx1152.key = "gfx1152";
+  gfx1152.family = layoutOnly.key;
+  gfx1152.gateF32 = gateF32Gfx1152();
+  gfx1152.fitF32 = "20270102";
+  ConvLayoutParams gfx1170 = layoutOnly;
+  gfx1170.key = "gfx1170";
+  gfx1170.family = layoutOnly.key;
+  gfx1170.gateF32 = gateF32Gfx1170();
+  gfx1170.fitF32 = "20270102m";
+  table.push_back(std::move(gfx1152));
+  table.push_back(std::move(gfx1170));
   table.push_back(std::move(layoutOnly));
   return table;
 }
 
 // Archs that take the set of another key, tried after their full name:
-// gfx1150, gfx1152, gfx1153 (not gfx1151) and gfx117x (gfx1170-gfx1172; not
-// the other gfx11 parts) take the layout-only set.
+// gfx1150, gfx1153 (not gfx1151), gfx1171 and gfx1172 (not the other gfx11
+// parts) take the layout-only set. gfx1152 and gfx1170 have sets of their own,
+// with the same values but for the fp32 gate.
 struct SetAlias {
   llvm::StringLiteral arch;
   llvm::StringLiteral key;
 };
-constexpr SetAlias kSetAliases[] = {
-    {"gfx1150", "layout-only"}, {"gfx1152", "layout-only"},
-    {"gfx1153", "layout-only"}, {"gfx1170", "layout-only"},
-    {"gfx1171", "layout-only"}, {"gfx1172", "layout-only"}};
+constexpr SetAlias kSetAliases[] = {{"gfx1150", "layout-only"},
+                                    {"gfx1153", "layout-only"},
+                                    {"gfx1171", "layout-only"},
+                                    {"gfx1172", "layout-only"}};
 
 } // namespace
 

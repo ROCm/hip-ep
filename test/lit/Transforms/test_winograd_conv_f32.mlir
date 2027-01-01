@@ -34,6 +34,8 @@
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1151 f32=true verbose=true" 2>&1 >/dev/null | FileCheck %s --check-prefix=LOG
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1151 verbose=true" 2>&1 >/dev/null | FileCheck %s --check-prefix=QUIET --allow-empty
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=layout-only f16=false f32=true" | FileCheck %s --check-prefix=ONLY32
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1152 f16=false f32=true" | FileCheck %s --check-prefix=ONLY32
+// RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1170 f32=true" | FileCheck %s
 
 // QUIET-NOT: [winograd]
 
