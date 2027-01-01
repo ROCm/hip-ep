@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: Benchmark results for the HIP EP %VERSION% release.
+description: HIP EP performance on Ryzen AI Max, with latency and throughput by prompt length.
 ---
 
 {% assign snap = site.data.benchmarks.snapshot -%}
@@ -9,14 +9,8 @@ description: Benchmark results for the HIP EP %VERSION% release.
 
 {% if snap.placeholder %}
 <div class="note note--warn" markdown="1">
-**Numbers withheld — every value below is a zero placeholder.** The measurements
-exist and the run described here happened; the results are simply not cleared for
-publication yet. Zero means "not published", not "measured as zero", and nothing
-on this page should be cited or compared against anything.
-
-The page is here so the layout, units, rounding and per-model coverage can be
-reviewed ahead of that clearance. Publishing is a single edit to
-`site/_data/benchmarks.yml`: drop in the numbers and set `placeholder: false`.
+**Benchmark results are unavailable for this snapshot.** Numeric placeholders
+do not represent measured performance.
 </div>
 {% endif %}
 
@@ -47,7 +41,8 @@ The results use HIP EP {{ snap.release }} and selected earlier revisions.
 The table identifies the revision for each model. A dash indicates that the
 benchmark did not measure that prompt length.
 
-MiniCPM results cover 128- and 2,048-token text prompts.
+MiniCPM and Hy-Memory results cover 128- and 2,048-token text prompts.
+The Muse-Glimmer and Ornith results include image inputs.
 
 ## Metrics
 
@@ -96,8 +91,7 @@ For sparse MoE models, the parameter count is shown as total / active
 parameters. Decode performance is more closely related to the active parameter
 count than the total parameter count.
 
-For vision-language models, TTFT includes the vision encoder. This contributes
-to the higher TTFT often seen at short prompt lengths.
+For runs with an image input, TTFT also includes vision encoding.
 
 ## Scope
 
@@ -124,10 +118,11 @@ compared only under similar conditions.
 
 ## Reproducing the results
 
-The release package includes `model_benchmark` for Windows. It runs models
-through OGA and reports TTFT and TPS directly. See the
-[binary package]({{ '/docs/get-started/binary-package/' | relative_url }}) page
-for usage and benchmark options.
+The Windows binary package includes `model_benchmark.exe` for text prompts
+and `vlm_benchmark.py` for image inputs. See the
+[binary package guide]({{ '/docs/get-started/binary-package/' | relative_url }})
+for both commands. Use the HIP EP revision listed in the table when reproducing
+a result.
 
 <div class="note note--warn" markdown="1">
 Before comparing results, verify that the model is actually running on the GPU.
@@ -137,5 +132,6 @@ ONNX Runtime can fall back to CPU execution. Set:
 $env:HIPDNN_EP_STRICT=1
 ```
 
-to make unsupported GPU execution fail instead of silently falling back to CPU.
+to surface HIP EP compilation failures. ONNX Runtime can still assign graph
+operations outside HIP EP coverage to the CPU.
 </div>

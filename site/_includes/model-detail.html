@@ -60,7 +60,11 @@ page that outlives the snapshot should not still be saying "this release". It
 is spelled out as an absolute version here, the same way the showcase card
 does it.
 {%- endcomment -%}
+{% if m.status == 'Benchmarked' -%}
+- **Coverage:** Performance benchmark
+{%- else -%}
 - **Validation status:** {% if m.status == 'Validated' %}{{ m.status }}{% else %}New in {{ snap.release }}{% endif %}
+{%- endif %}
 {%- comment -%}
 Withheld rather than zeroed. On the copy of this site that carries placeholder
 numbers, printing "0.00 tokens/s" here would read as a measurement; the line

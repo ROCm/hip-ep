@@ -153,10 +153,7 @@ the first paragraph of /docs/models/, which every card now links into.
   <div class="section__inner">
     <p class="kicker">Model showcase</p>
     {%- comment -%}
-    The release tag is read from the benchmark data, not from
-    site.hip_ep_version, and the difference matters: what is being versioned
-    here is the numbers on the cards below, so the tag has to move when they do
-    and stay put when they do not. The two happen to agree today.
+    Use the benchmark snapshot release for the figures on the model cards.
     {%- endcomment -%}
     <h2 class="headline-md">Models validated with HIP EP
       <span class="headline-badge"><span class="visually-hidden">Benchmark baseline </span>{{ site.data.benchmarks.snapshot.release }}</span>

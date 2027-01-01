@@ -9,7 +9,7 @@
 # display name and the model's identity live. This file carries numbers only.
 #
 # Policy for this page (decided for v1): one snapshot only, and generative
-# language models with public exports. Earlier builds are identified per row.
+# language models. Earlier builds are identified per row.
 # No version history, no trend lines, no comparison against other runtimes.
 #
 # `run_date` is not rendered on the site, but it records when the snapshot was
@@ -34,6 +34,12 @@ snapshot:
   note: >-
     Single machine, runs executed serially. Numbers from a different GPU,
     driver or thermal envelope are not comparable to these.
+
+
+# Published speculative decode figure shown on the homepage.
+speculative_decode:
+  qwen4-35b-a3b:
+    tps: "155.00"
 
 # Prompt lengths, in tokens, used as the column groups of the LM table. These
 # are the NOMINAL lengths -- the name of each case, not what was fed to the
@@ -151,3 +157,66 @@ lm:
     ttft: ["0.02", "0.17", null]
     tps: ["92.22", "91.15", null]
     prompt_tokens: [129, 2064, null]
+  - id: deepseek-r1-distill-llama-70b
+    ttft: ["0.88", "9.65", "85.40"]
+    tps: ["6.35", "6.20", "5.44"]
+    prompt_tokens: [128, 2007, 16040]
+  - id: gemma-4-e4b-it
+    ttft: ["0.32", "1.05", "8.31"]
+    tps: ["59.48", "57.61", "50.79"]
+    prompt_tokens: [388, 2279, 16375]
+  - id: nemotron-3-super-120b-a12b
+    ttft: ["0.44", "3.21", "24.07"]
+    tps: ["24.23", "24.06", "23.51"]
+    prompt_tokens: [128, 2101, 16776]
+  - id: gpt-oss-20b
+    commit: "2250c708"
+    ttft: ["0.08", "0.55", "4.65"]
+    tps: ["93.44", "90.66", "78.98"]
+    prompt_tokens: [125, 1984, 15856]
+  - id: llama-3.1-8b
+    commit: "2250c708"
+    ttft: ["0.09", "1.09", "10.20"]
+    tps: ["53.04", "48.92", "34.99"]
+    prompt_tokens: [128, 2007, 16040]
+  - id: mistral-7b-v0.3
+    commit: "2250c708"
+    ttft: ["0.10", "1.19", "10.16"]
+    tps: ["57.94", "52.38", "36.80"]
+    prompt_tokens: [124, 2014, 16104]
+  - id: phi-4-14b
+    commit: "2250c708"
+    ttft: ["0.12", "1.97", "17.69"]
+    tps: ["27.74", "25.98", "19.59"]
+    prompt_tokens: [128, 2007, 16040]
+
+  - id: aion-1.0-instruct-2.3b
+    ttft: ["0.04", "0.41", "3.56"]
+    tps: ["122.74", "103.31", "86.61"]
+    prompt_tokens: [125, 1984, 15856]
+
+  - id: glm-4.7-flash
+    ttft: ["0.12", "0.98", "14.20"]
+    tps: ["53.03", "36.44", "10.74"]
+    prompt_tokens: [128, 2007, 16040]
+
+  - id: hy-memory-30b-a3b
+    ttft: ["0.11", "0.71", null]
+    tps: ["76.95", "68.04", null]
+    prompt_tokens: [124, 1953, null]
+
+  - id: nemotron-labs-dory1.0-4b
+    ttft: ["0.10", "1.49", "11.97"]
+    tps: ["47.67", "44.76", "38.10"]
+    prompt_tokens: [128, 2101, 16776]
+
+  - id: ornith-1.5-122b
+    ttft: ["2.68", "4.24", "17.31"]
+    tps: ["30.91", "30.64", "28.41"]
+    prompt_tokens: [1971, 3952, 18755]
+
+  - id: muse-glimmer-1.5-30b
+    commit: "6f39032c"
+    ttft: ["16.54", "19.75", "43.72"]
+    tps: ["13.17", "13.19", "12.78"]
+    prompt_tokens: [2630, 4454, 18060]
