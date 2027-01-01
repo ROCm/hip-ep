@@ -317,6 +317,34 @@ for a shape; the pass options (`layout-params`, `channels-last-gate`,
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix.
 
+## fp32 kernel
+
+`hip_winograd_f23_weight_transform_f32` and `hip_winograd_f23_conv_f32`
+(`hip/winograd/winograd_conv_f32*.hip`) are the same F(2x2, 3x3) for fp32
+input, filter and output. They have no WMMA: the products are fp32
+multiply-adds. So the kernel exists for gfx1150-gfx1153, gfx1170-gfx1172, gfx1200
+and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153). Each
+slice has it once, compiled for the target of the slice: a gfx1151 runs the
+gfx11-generic code, which is not slower there than code compiled for gfx1151.
+gfx115x other than gfx1151 and gfx117x have 1024 VGPRs per SIMD, so a WGP runs
+two groups of the kernel at a time there, not three.
+Eight waves share one block of K rows and output tiles, and each
+wave owns two of the 16 transformed positions. The transformed filter and input
+are staged in LDS. The kernel has the same bias, activation and residual tail,
+and reads nothing outside the input, so it needs no guard bytes.
+
+- It takes N = 1, C a multiple of 8, and even H and W with W >= 4; the launcher
+  returns -3 for other shapes.
+- A block is 64 K rows x 32 tiles, 80 x 24 or 32 x 64: the one with the least
+  time for the padded K rows (80 rows for 65 to 80 and 129 to 160 filters, 32
+  for up to 32 and 81 to 96, else 64). The choice does not change an output bit,
+  only the speed. The filter store depends on it, so both calls must use the
+  same value.
+- The tiles of the image are one list along the rows, and a block takes the next
+  ones of it, so only the last block pads tiles. The other order is several
+  times slower on power-of-two row lengths.
+- The store takes 16 fp32 values per filter of 9, on the padded K.
+
 ## Tests
 
 No switch forces an instance; the tests reach each one through the shape.
@@ -339,7 +367,8 @@ No switch forces an instance; the tests reach each one through the shape.
 
 ## Not covered
 
-- fp32 Winograd.
+- fp32 Winograd. The kernel exists (`hip_winograd_f23_conv_f32`, see
+  "fp32 kernel"), but the compiler does not select it yet.
 - Pointwise tails other than the residual form above (a broadcast add, a
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.

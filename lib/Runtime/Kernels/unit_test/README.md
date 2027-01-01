@@ -224,7 +224,7 @@ unit_test/
   rope/Xfp16_Wfp16_Yfp16/
   group_norm/X{fp16,bf16,fp32,fp64}_W<same>_Y<same>/
   conv/Xfp16_Wfp16_Yfp16/
-  winograd_conv/Xfp16_Wfp16_Yfp16/
+  winograd_conv/X{fp16,fp32}_W<same>_Y<same>/
 ```
 
 `unit_test/` holds one directory per op and nothing else besides the files
@@ -567,7 +567,9 @@ width, output channels); its `config` is
 `fixed:nw<waves>:fe1:ft0:<instance>:<inputs>:bias<0|1>:<act>[:res*<scale>:<post act>]`,
 the configuration and the instance (`general`, `class`, `class_c16`, `res`,
 `res_c16`) being those the launcher reports for the case's launch
-(`hip_winograd_f23_conv_f16_last_config`).
+(`hip_winograd_f23_conv_f16_last_config`). The fp32 leaf's `config` is
+`fixed:rows<32|64|80>:random:bias<0|1>:<act>[:res*<scale>:<post act>]`, with the K
+rows of a work group.
 
 `time_ms` is the **mean per-launch** time of that case's timed launches (the
 leaf's fixed count of launches between two HIP events), not a total, and it is

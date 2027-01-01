@@ -4734,5 +4734,16 @@
 "_Z12trilu_kernelI6__halfEvPKT_PS1_xxxxxb":[14,0,0,16,392,0,0],
 "_Z12trilu_kernelIdEvPKT_PS0_xxxxxb":[14,0,0,16,390,0,0],
 "_Z12trilu_kernelIfEvPKT_PS0_xxxxxb":[14,0,0,16,389,0,0]
+},
+"winograd_conv_f32":{
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi32ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[203,0,0,4,1568,88,896],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi32ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[203,0,0,4,1896,88,896],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi64ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[211,0,0,4,1998,144,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi64ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[211,0,0,4,2322,144,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi80ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[214,0,0,4,1938,112,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi80ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[214,0,0,4,2250,112,1280]
+},
+"winograd_conv_f32_kernel":{
+"_ZN12_GLOBAL__N_130winograd_f23_weight_f32_kernelEPKfPfllil":[50,0,0,16,624,0,0]
 }
 }}
