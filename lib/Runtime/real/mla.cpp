@@ -387,19 +387,42 @@ static int mla_attention(RuntimeState *state, int op_state_slot, void *query,
       return -1;
     char *q_lat = static_cast<char *>(state->mla_scratch);
     char *o_lat = q_lat + part;
-    // q_nope,h [B, dn] @ W_k,h [dn, L]: the transposed projection.
-    const WeightView &w = ms->wk;
-    if (gemm(state, ms, stream, B, L, dn, query, H * dq, dq, w.ptr, w.ld,
-             w.head_stride, /*trans_b=*/!w.rows_n, q_lat, H * dl, dl, H) != 0)
-      return -1;
-    if (hipMemcpy2DAsync(q_lat + 2 * L, 2 * dl,
-                         static_cast<const char *>(query) + 2 * dn, 2 * dq,
-                         2 * R, B * H, hipMemcpyDeviceToDevice,
-                         stream) != hipSuccess)
-      return -1;
+    // One query row reads the int4 projections directly; either kernel
+    // refusing the geometry leaves that projection to hipBLASLt over the
+    // fp16 copies.
+    const bool int4 =
+        block_size > 0 && B == 1 && hipdnn_ep_mla_int4_decode_enabled();
+    int rc = hipErrorInvalidValue;
+    if (int4) {
+      rc = hip_mla_absorb_q_int4(stream, query, dq, k_b, k_b_scales, nullptr,
+                                 q_lat, dl, H, dn, L, R, block_size);
+      if (rc != hipSuccess && rc != hipErrorInvalidValue)
+        return -1;
+    }
+    if (rc != hipSuccess) {
+      // q_nope,h [B, dn] @ W_k,h [dn, L]: the transposed projection.
+      const WeightView &w = ms->wk;
+      if (gemm(state, ms, stream, B, L, dn, query, H * dq, dq, w.ptr, w.ld,
+               w.head_stride, /*trans_b=*/!w.rows_n, q_lat, H * dl, dl, H) != 0)
+        return -1;
+      if (hipMemcpy2DAsync(q_lat + 2 * L, 2 * dl,
+                           static_cast<const char *>(query) + 2 * dn, 2 * dq,
+                           2 * R, B * H, hipMemcpyDeviceToDevice,
+                           stream) != hipSuccess)
+        return -1;
+    }
     if (gqa_attend_past(state, stream, q_lat, cache, cache, seqlens, o_lat, B,
                         1, T, H, 1, dl, scale, ms->attend_cache) != 0)
       return -1;
+    if (int4) {
+      rc = hip_matmul_nbits_m1_smallk_heads(stream, o_lat, dl, v_b, v_b_scales,
+                                            nullptr, output, H, dv, L,
+                                            block_size);
+      if (rc == hipSuccess)
+        return 0;
+      if (rc != hipErrorInvalidValue)
+        return -1;
+    }
     return project_out(state, ms, stream, ms->wv, B, dv, L, o_lat, H * dl, dl,
                        output, H * dv, dv, H);
   }
