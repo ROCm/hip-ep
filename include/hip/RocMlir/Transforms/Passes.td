@@ -409,7 +409,10 @@ def RocMlirChannelsLastPass
     `kyxc`: a reader whose convolution reads such a tensor as its input also
     takes its constant filter OHWI (permuted at compile time) and transposes
     it back with perm [0, 3, 1, 2], so rocMLIR loads an NHWC input with a
-    KYXC filter. `memory-sources`: also read memory-address carriers (the EP).
+    KYXC filter. So does a kernel whose convolution reads a channels-last
+    tensor of the model: the model's Transpose, perm [0, 3, 1, 2], of a kernel
+    argument, under the same conditions on the type and the kernel.
+    `memory-sources`: also read memory-address carriers (the EP).
   }];
   let options = [
     Option<"minSpatial", "min-spatial", "int64_t", /*default=*/"0",

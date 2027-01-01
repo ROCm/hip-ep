@@ -26,6 +26,11 @@
 //   %z = hip.rocmlir(%ctx) @mlir_conv_1 ins(%y, %w1, %b1) outs(%e1)
 // with @mlir_conv_0 ending in hip.transpose {perm = [0, 2, 3, 1]} and
 // @mlir_conv_1 starting with hip.transpose {perm = [0, 3, 1, 2]} of %arg0.
+//
+// A convolution that reads a channels-last tensor also takes its constant
+// filter channels-last (OHWI), so that the filter loads are vectors too. That
+// holds for a tensor this pass rewrote and for a tensor that the model stores
+// channels-last, whose Transpose the anchor fusion took into the kernel.
 
 #include "hip/RocMlir/Transforms/RocMlirChannelsLast.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
@@ -835,6 +840,28 @@ bool storeFilterOhwi(RocMlirOp reader, Value nchwView, bool memorySources,
   return true;
 }
 
+// The input of the convolution of `kernel` when it is the NCHW view of a
+// channels-last argument: hip.transpose {perm = [0, 3, 1, 2]} of a block
+// argument, of a type the pass stores channels-last. The anchor fusion builds
+// that form from a Transpose of the model in front of the convolution. Null
+// otherwise, and for a 1x1 filter, which is the same bytes in both orders.
+Value modelNchwView(func::FuncOp kernel, int64_t minSpatial,
+                    const RocMlirChannelsLastOptions &options) {
+  SoleConv conv = getSoleConv(kernel);
+  if (!conv)
+    return nullptr;
+  auto filter = dyn_cast<RankedTensorType>(conv.weights.getType());
+  if (!filter || filter.getRank() != 4 ||
+      (filter.getDimSize(2) == 1 && filter.getDimSize(3) == 1))
+    return nullptr;
+  auto view = conv.input.getDefiningOp<TransposeOp>();
+  if (!view || !isa<BlockArgument>(view.getInput()) ||
+      view.getPerm() != Builder(view.getContext()).getI64ArrayAttr(kToNchw) ||
+      !isChannelsLastType(conv.input.getType(), minSpatial, options))
+    return nullptr;
+  return conv.input;
+}
+
 class RocMlirChannelsLastPass
     : public impl::RocMlirChannelsLastPassBase<RocMlirChannelsLastPass> {
 public:
@@ -884,6 +911,21 @@ applyRocMlirChannelsLast(ModuleOp module, int64_t minSpatial,
     if (storeFilterOhwi(nhwc.reader, nhwc.nchwView, options.memorySources,
                         copies))
       kyxcKernels.push_back(std::move(name));
+  }
+
+  // The same for the convolutions that read a channels-last tensor of the
+  // model (a filter stored OHWI above is no block argument and is not taken
+  // again). The layout is off at min-spatial 0.
+  auto mainGraph = module.lookupSymbol<func::FuncOp>("main_graph");
+  if (minSpatial <= 0 || !mainGraph || mainGraph.getBody().empty())
+    return kyxcKernels;
+  KernelIndex kernels(module);
+  for (auto dispatch : mainGraph.getBody().front().getOps<RocMlirOp>()) {
+    if (!isConvKernelOf(dispatch, kernels))
+      continue;
+    Value view = modelNchwView(kernels.kernelOf(dispatch), minSpatial, options);
+    if (view && storeFilterOhwi(dispatch, view, options.memorySources, copies))
+      kyxcKernels.push_back(dispatch.getKernel().str());
   }
   return kyxcKernels;
 }
