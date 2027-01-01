@@ -345,6 +345,12 @@ HIPDNN_EP_RT_EXPORT void
 hipdnn_ep_qmoe_cache_register(void *owner, int device,
                               size_t (*release)(void *owner, size_t bytes));
 HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_unregister(void *owner);
+// Enter the busy guard and check whether a vision loan is outstanding
+// (-1), ready for recovery (1), or absent (0).
+HIPDNN_EP_RT_EXPORT int hipdnn_ep_qmoe_cache_begin(void *owner);
+HIPDNN_EP_RT_EXPORT int hipdnn_ep_qmoe_cache_vision_active(void);
+// Acknowledge successful recovery while the owner is still busy.
+HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_recovered(void *owner);
 // A busy owner's cache is not released.
 HIPDNN_EP_RT_EXPORT void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
 // Reclaims one pool on `device` from an idle cache, `preferred`'s first.

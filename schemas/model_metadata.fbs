@@ -47,6 +47,8 @@ table HipModelMetaInfo {
   output_count: int64;
   inputs: [TensorInfo];
   outputs: [TensorInfo];
+  // Full GPU allocation for offloaded QMoE tables only. Zero if unknown.
+  expert_resident_bytes: int64 = 0;
 }
 
 root_type HipModelMetaInfo;

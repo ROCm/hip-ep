@@ -54,6 +54,22 @@ set_target_properties(test-qmoe-lcnu PROPERTIES FOLDER "runtime-tests")
 
 # Native ledger and reclaim registry tests. Both compile without HIP.
 find_package(Threads REQUIRED)
+add_executable(test-vision-lifetime
+    test_vision_lifetime.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/op_state.cpp
+)
+target_compile_definitions(test-vision-lifetime PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_compile_features(test-vision-lifetime PRIVATE cxx_std_17)
+target_include_directories(test-vision-lifetime PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/backend-mlir-compiler/custom-op-mlir/src
+)
+target_link_libraries(test-vision-lifetime PRIVATE Threads::Threads)
+add_test(NAME VisionLifetimeUnitTest COMMAND test-vision-lifetime)
+set_target_properties(test-vision-lifetime PROPERTIES FOLDER "runtime-tests")
+
 add_executable(test-residency-budget
     test_residency_budget.cpp
     ${CMAKE_SOURCE_DIR}/lib/Runtime/residency_budget.cpp

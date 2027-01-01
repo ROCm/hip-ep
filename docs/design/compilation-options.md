@@ -64,6 +64,16 @@ Larger calls use llama.cpp's ClassLRU policy. Both policies share the same
 expert slots, and ClassLRU keeps its history current after the first larger
 call. Recompile cached artifacts to pick up the eviction policy.
 
+When a reclaimed pool cannot be rebuilt, the cache normally assigns its
+layers to the largest remaining pool. If this would give that pool more
+than its proportional share of layers rounded up, the cache can split the
+discarded range between its two live neighbors. The range must be contiguous
+and one neighbor must be the largest pool. The split accounts for both
+neighbors' existing layers and available slots. Adjacent pools waiting to
+rebuild count toward the gap between live neighbors, but only the failed
+pool's layers are reassigned. Other layers keep their cached experts.
+This operation allocates no additional device memory.
+
 The default `LLVM_IR` format produces a single OS-portable `.bc` consumed by
 `LlvmIrJit`. The opt-in `NATIVE` format is per-OS and is intended for
 internal benchmarking/dev (the signed-DLL policy keeps it out of production).
@@ -77,6 +87,67 @@ session creation.
 
 The EP provider option `artifact_format` (`"LLVM_IR"` | `"NATIVE"`) maps to
 this field; the `hip-compiler` CLI exposes it as `--mode {LLVM_IR,NATIVE}`.
+
+### Vision memory for partially resident experts
+
+On discrete AMD GPUs, a paired GenAI Qwen decoder and vision session can
+share memory with the QMoE slot cache. No change to the checkpoint, Python
+calls, image processor or KV precision is needed. The decoder must use
+expert offload. GenAI creates the decoder first and sets matching
+`hip_ep.decoder_id` and `hip_ep.vision_for` session entries for each model
+instance. These identifiers are runtime-only and are scoped to the device.
+
+HIP-EP defers vision GPU initialization when the offloaded expert tables
+alone exceed the explicit expert budget, or physical VRAM under automatic
+sizing. Otherwise vision starts loaded. Each decoder partition reports its
+own residency. A single partial partition allows the encoder to unload.
+When all eligible partitions are fully resident, vision stays loaded.
+Unpaired sessions and older artifacts without the residency hook also
+retain eager loading.
+
+Set the **vision session** AMDGPU provider option `vision_idle_seconds`
+to a nonnegative integer string. The default is `"60"`. The timer restarts
+after each successful vision invocation. A value of `"0"` releases GPU
+state after every invocation, including between differently sized images
+in one prompt. The compiled artifact and host-side GEMM and MatMul
+algorithm tables stay loaded, so reloading vision can reuse the same
+algorithm choices. The first image and each reload pay the cost of
+initializing the GPU state again. Independent sessions can still choose
+different floating-point kernels during tuning.
+
+When a required vision allocation runs out of space, HIP-EP first tries
+to release a pool in the paired decoder. On the JIT path it can also
+reclaim a pool from another model in the same process on the same GPU.
+This can slow an active text request between expert operations. An expert
+operation keeps its cache protected while it uses the weights.
+
+After vision unloads, fails to initialize or closes, each affected decoder
+can reclaim its former capacity at a safe expert operation. If a pool had
+to merge, the decoder allocates its replacement before moving layers back.
+Recovery respects the model cap, process budget and free VRAM. If memory
+is still tight, the merged layout stays usable. A later prompt or release
+can trigger another attempt. If vision cannot fit, the image request
+reports an error and the text session remains usable.
+
+### Expert pool placement on discrete GPUs
+
+When a partially resident expert cache shrinks, some pools can end up
+serving more layers per slot than others. After a multi-token step, the
+first single-token step can move layers between live pools to reduce that
+imbalance. This keeps the same GPU allocations and favors moving layers
+with fewer cached experts. Only moved layers lose their cached entries.
+The next multi-token step restores the prefill layout. Vision recovery
+and pending pool rebuilds take priority over decode placement.
+
+Set these environment variables before the expert cache is created.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `HIPDNN_EP_QMOE_BALANCE_DECODE` | On | Set to `0` to keep the prefill layout during decode. |
+| `HIPDNN_EP_QMOE_SIZE_REBUILDS` | Off | Set to `1` to try one intermediate allocation before the standard half-size retry when a pool runs out of memory. A larger pool can leave less room for later requests and trigger another reclaim as the context grows. |
+
+Fully resident caches and integrated GPUs skip both options. Neither
+option changes the expert eviction policies or the per-pool slot limit.
 
 ### rocMLIR selection
 

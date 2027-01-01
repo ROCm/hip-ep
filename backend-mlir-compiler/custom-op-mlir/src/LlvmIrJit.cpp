@@ -315,6 +315,9 @@ extern "C" void hipdnn_ep_qmoe_cache_register(void *owner, int device,
                                               size_t (*release)(void *,
                                                                 size_t));
 extern "C" void hipdnn_ep_qmoe_cache_unregister(void *owner);
+extern "C" int hipdnn_ep_qmoe_cache_begin(void *owner);
+extern "C" int hipdnn_ep_qmoe_cache_vision_active();
+extern "C" void hipdnn_ep_qmoe_cache_recovered(void *owner);
 extern "C" void hipdnn_ep_qmoe_cache_set_busy(void *owner, int busy);
 extern "C" size_t hipdnn_ep_qmoe_cache_release_one(int device, void *preferred,
                                                    size_t bytes);
@@ -349,6 +352,12 @@ llvm::Error installRuntimeNativeShims(llvm::orc::LLJIT &jit) {
       reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_register));
   add("hipdnn_ep_qmoe_cache_unregister",
       reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_unregister));
+  add("hipdnn_ep_qmoe_cache_begin",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_begin));
+  add("hipdnn_ep_qmoe_cache_vision_active",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_vision_active));
+  add("hipdnn_ep_qmoe_cache_recovered",
+      reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_recovered));
   add("hipdnn_ep_qmoe_cache_set_busy",
       reinterpret_cast<void *>(&hipdnn_ep_qmoe_cache_set_busy));
   add("hipdnn_ep_qmoe_cache_release_one",

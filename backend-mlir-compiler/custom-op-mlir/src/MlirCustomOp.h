@@ -12,6 +12,9 @@
 #include <optional>
 #include <vector>
 
+namespace hipdnn_ep {
+class VisionLoan;
+}
 namespace onnxruntime {
 class Model;
 }
@@ -25,6 +28,9 @@ struct HostOutputScratch {
   void *ptr = nullptr; // device buffer the DLL writes into (nullptr = unset)
   size_t capacity = 0; // bytes currently allocated at ptr
 };
+
+class DecoderPartition;
+class VisionLifetime;
 
 // Custom Op implementation for MLIR-compiled models
 // Loads artifacts from EPContext and executes inference
@@ -49,8 +55,14 @@ private:
   // host-output device->host copies.
   void compute_with_output_allocator(OrtKernelContext *context) const;
 
-  // Inference state owns the artifact (clear ownership via unique_ptr)
-  std::unique_ptr<customop::InferenceState> inference_state_;
+  // Reverse destruction order joins the timer, releases the GPU state,
+  // then retires loans. Also applies if eager construction throws.
+  std::unique_ptr<DecoderPartition> decoder_;
+  std::unique_ptr<hipdnn_ep::VisionLoan> loan_;
+  mutable std::unique_ptr<customop::InferenceState> inference_state_;
+  std::unique_ptr<VisionLifetime> vision_;
+  void run(OrtKernelContext *context) const;
+  void initialize(const std::vector<uint8_t> *artifact, bool defer) const;
 
   // Metadata from EPContext (contains output shapes)
   mlir_metadata::Metadata metadata_;

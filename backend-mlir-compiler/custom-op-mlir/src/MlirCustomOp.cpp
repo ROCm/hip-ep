@@ -18,11 +18,13 @@
 #include "../../../lib/Runtime/hipdnn_ep_errors.h"
 #include "HipDevice.h"
 #include "InferenceState.h"
+#include "VisionLifetime.h"
 #include "hip/Compiler/RocMlir/RocMlirArtifactTarget.h"
 #include "hip/env.h" // shared cross-platform env reader (single Win32 call)
 #include "hip/init_config_abi.h"
 #include "hip/native_artifacts.h"
 #include "pool_domain_policy.h"
+#include "qmoe_cache_registry.h"
 
 // HIPDNN_EP_PERF instrumentation dependencies
 #ifdef HIPDNN_EP_LINK_HIP_HOST
@@ -34,6 +36,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -688,6 +691,11 @@ void *output_allocate_cb(void *self, int64_t out_idx, const int64_t *shape,
 
 } // anonymous namespace
 
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+extern "C" void *hipdnn_ep_get_current_stream();
+extern "C" void hipdnn_ep_set_current_stream(void *);
+#endif
+
 MlirCustomOp::MlirCustomOp(
     std::shared_ptr<const morphizen::PassContext> context,
     const std::shared_ptr<morphizen::MetaDefProto> &meta_def,
@@ -709,6 +717,61 @@ MlirCustomOp::MlirCustomOp(
   // Precompute index mappings (compiler order -> ORT kernel context order)
   input_index_map_ = build_input_index_map(*meta_def);
   output_index_map_ = build_output_index_map(metadata_.outputs(), *meta_def);
+  auto artifact =
+      load_artifact_from_epcontext(context, metadata_.artifact_filename());
+  customop::useSelectedHipDevice();
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  int device = -1, integrated = 1;
+  if (hipGetDevice(&device) == hipSuccess &&
+      hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated,
+                            device) == hipSuccess &&
+      !integrated) {
+    auto group = ExpertGroup::lookup(
+        device, context->get_session_config("hip_ep.vision_for", ""), false);
+    if (group) {
+      loan_ = std::make_unique<hipdnn_ep::VisionLoan>();
+      const bool defer = group->mode == 1;
+      hipdnn_ep::CacheScope scope(group.get(), defer ? nullptr : loan_.get());
+      initialize(&artifact, defer);
+      vision_ = std::make_unique<VisionLifetime>(
+          group,
+          VisionLifetime::timeout(
+              context->get_provider_option("vision_idle_seconds", "")),
+          inference_state_->initialized(),
+          [this, device] {
+            inference_state_->releaseVision(device);
+            loan_->release();
+            MY_LOG(1) << "Released idle vision GPU state";
+          },
+          [device] {
+            if (hipSetDevice(device) == hipSuccess)
+              return true;
+            LOG(WARNING) << "Cannot select vision device for idle release";
+            return false;
+          });
+      return;
+    }
+    const auto id = context->get_session_config("hip_ep.decoder_id", "");
+    if (!id.empty()) {
+      initialize(&artifact, false);
+      int mode = inference_state_->expertCacheControl(false);
+      if (mode >= 0) {
+        decoder_ = std::make_unique<DecoderPartition>(
+            ExpertGroup::lookup(device, id, true), mode);
+        MY_LOG(1) << "QMoE decoder " << id << " on device " << device
+                  << (mode == 1 ? " requires partial residency"
+                                : " awaiting actual cache size");
+      }
+      return;
+    }
+  }
+#endif
+  initialize(&artifact, false);
+}
+
+void MlirCustomOp::initialize(const std::vector<uint8_t> *artifact,
+                              bool defer) const {
+  const auto &context = context_;
   // Get FileSystem from PassContext for constants file resolution.
   // const_cast follows the established morphizen pattern (custom_op_imp.hpp).
   auto fs =
@@ -734,15 +797,17 @@ MlirCustomOp::MlirCustomOp(
         *key = it->first.c_str();
         *value = it->second.c_str();
       }};
-  auto artifact_bytes =
-      load_artifact_from_epcontext(context, metadata_.artifact_filename());
-  auto kind = determine_artifact_kind(metadata_.artifact_format());
-  customop::useSelectedHipDevice();
-  inference_state_ =
-      customop::InferenceState::create(artifact_bytes, fs.get(), &config, kind);
+  if (artifact) {
+    auto kind = determine_artifact_kind(metadata_.artifact_format());
+    inference_state_ = customop::InferenceState::create(*artifact, fs.get(),
+                                                        &config, kind, defer);
+  } else {
+    inference_state_->initialize(fs.get(), &config);
+  }
 }
 
 MlirCustomOp::~MlirCustomOp() {
+  vision_.reset(); // join before freeing any GPU resources
 #ifdef HIPDNN_EP_LINK_HIP_HOST
   // Free the host-output GPU scratch (one buffer per host output index).
   // No-op when every output was GPU-aliased (the vector stays empty).
@@ -890,6 +955,45 @@ void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
   MY_LOG(2) << "MlirCustomOp::Compute() called";
   customop::useSelectedHipDevice();
 
+#ifdef HIPDNN_EP_LINK_HIP_HOST
+  if (vision_) {
+    vision_->run([&] {
+      hipdnn_ep::CacheScope scope(vision_->pair(), loan_.get());
+      // The worker cannot clear another thread's current stream. Restore
+      // this thread's previous binding before the stream can be destroyed.
+      struct RestoreStream {
+        void *previous = hipdnn_ep_get_current_stream();
+        ~RestoreStream() { hipdnn_ep_set_current_stream(previous); }
+      };
+      RestoreStream restore;
+      if (!inference_state_->initialized()) {
+        try {
+          initialize(nullptr, false);
+        } catch (const std::exception &e) {
+          throw std::runtime_error(
+              std::string("Cannot load vision on the GPU. Check available VRAM "
+                          "and the residency budget. ") +
+              e.what());
+        }
+      }
+      run(context);
+    });
+    return;
+  }
+#endif
+  if (decoder_) {
+    hipdnn_ep::CacheScope scope(decoder_->group.get());
+    if (decoder_->takeRelease())
+      inference_state_->expertCacheControl(true);
+    run(context);
+    if (decoder_->unknown())
+      decoder_->confirm(inference_state_->expertCacheControl(false));
+    return;
+  }
+  run(context);
+}
+
+void MlirCustomOp::run(OrtKernelContext *context) const {
   // Tell the runtime that a new forward pass is starting so per-Compute()
   // caches (currently the GQA seqlens_k cache) are invalidated. No-op if
   // the per-model bitcode predates the begin_compute export -- but in that

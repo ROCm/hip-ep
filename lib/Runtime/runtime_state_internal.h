@@ -492,6 +492,10 @@ struct RuntimeState {
   // because the QMoE pin thread reads it while the stream thread allocates
   // pools, and held by pointer to keep this struct copyable.
   std::atomic<size_t> *pending_pool_bytes;
+
+  // Keep older field offsets stable. Zero means no early residency decision.
+  int64_t expert_resident_bytes;
+  bool expert_growth_pending;
 };
 
 // Device bytes the graph's pools can still ask for in the current inference,

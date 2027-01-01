@@ -27,6 +27,9 @@ inline constexpr const char *kInferenceGetMetadataJson =
 
 // Optional runtime hooks (consumers probe for these; absent on older
 // artifacts).
+inline constexpr const char *kExpertCacheControl =
+    "hipdnn_ep_expert_cache_control";
+inline constexpr const char *kVisionTuning = "hipdnn_ep_vision_tuning";
 inline constexpr const char *kRuntimeBeginCompute =
     "hipdnn_ep_runtime_begin_compute";
 inline constexpr const char *kSetOutputAllocator =

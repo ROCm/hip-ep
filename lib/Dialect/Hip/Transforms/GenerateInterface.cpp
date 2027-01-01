@@ -103,6 +103,9 @@ buildMetadataNative(ModuleOp module, const std::string &constantsFile) {
 
   mlir::hip::HipModelMetaInfoT meta;
   meta.version = 1;
+  if (auto bytes =
+          module->getAttrOfType<IntegerAttr>("hipdnn.expert_resident_bytes"))
+    meta.expert_resident_bytes = bytes.getInt();
   meta.constants_filename = constantsFile;
 
   if (constantSizesAttr) {

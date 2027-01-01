@@ -13,9 +13,11 @@
  */
 #include "hipdnn_ep_runtime.h"
 #include "oom_retry.h"
+#include "qmoe_cache_registry.h"
 #include "residency_budget.h"
 
 #include <cstdio>
+#include <initializer_list>
 
 static int failures = 0;
 
@@ -158,7 +160,84 @@ static void testOversizedRequestPreservesCache() {
   hipdnn_ep_residency_budget_release(stats().reserved);
 }
 
+static void testVisionLoans() {
+  using hipdnn_ep::CacheScope;
+  using hipdnn_ep::VisionLoan;
+  int a = 0, b = 0, remote = 0, group = 0;
+  auto give = [](void *owner, size_t bytes) {
+    ++*static_cast<int *>(owner);
+    return bytes;
+  };
+  auto begin = [](void *owner, bool fits = true) {
+    int result = hipdnn_ep_qmoe_cache_begin(owner);
+    if (result > 0 && fits)
+      hipdnn_ep_qmoe_cache_recovered(owner);
+    hipdnn_ep_qmoe_cache_set_busy(owner, 0);
+    return result;
+  };
+  auto borrow = [&](VisionLoan &loan) {
+    CacheScope scope(&group, &loan);
+    CHECK(hipdnn_ep_qmoe_cache_vision_active(), "scope visible to the JIT");
+    return hipdnn_ep_qmoe_cache_release_one(0, nullptr, 512);
+  };
+  hipdnn_ep_qmoe_cache_register(&remote, 1, give);
+  hipdnn_ep_qmoe_cache_register(&a, 0, give);
+  {
+    CacheScope decoder(&group);
+    hipdnn_ep_qmoe_cache_register(&b, 0, give);
+  }
+  {
+    VisionLoan image, overlap;
+    CHECK(borrow(image) == 512 && b == 1 && a == 0, "paired decoder first");
+    CHECK(!hipdnn_ep_qmoe_cache_vision_active(), "scope ends on return");
+    hipdnn_ep_qmoe_cache_set_busy(&b, 1);
+    CHECK(borrow(image) == 512 && a == 1, "another cache can lend");
+    CHECK(borrow(overlap) == 512 && a == 2, "overlapping borrower");
+    hipdnn_ep_qmoe_cache_set_busy(&b, 0);
+    CHECK(begin(&a) < 0 && begin(&b) < 0, "loans still active");
+    image.release();
+    CHECK(begin(&a) < 0 && begin(&b) == 1 && begin(&b) == 0,
+          "only the second owner is ready, once");
+    overlap.release();
+    {
+      CacheScope reload(&group, &image);
+      CHECK(begin(&a) < 0, "reload before bind without reclaim");
+    }
+    image.release();
+    CHECK(begin(&a) == 1 && begin(&a) == 0, "actual lender recovers once");
+    CHECK(borrow(image) == 512, "loan before teardown");
+    image.release();
+    CHECK(begin(&b, false) == 1 && begin(&b) == 0,
+          "insufficient memory does not retry on each token");
+  }
+  CHECK(begin(&b) == 1 && begin(&b) == 0, "teardown retries a failed recovery");
+  CHECK(begin(&a) == 0, "acknowledged recovery is final");
+  {
+    VisionLoan image;
+    CHECK(borrow(image) == 512, "live loan at teardown");
+  }
+  CHECK(begin(&b) == 1, "teardown releases a live loan");
+  {
+    VisionLoan image;
+    CHECK(borrow(image) == 512, "loan before owner destruction");
+    hipdnn_ep_qmoe_cache_unregister(&b);
+    hipdnn_ep_qmoe_cache_register(&b, 0, give);
+    image.release();
+    CHECK(begin(&b) == 0, "reused address does not inherit loans");
+    hipdnn_ep_qmoe_cache_set_busy(&b, 1);
+    hipdnn_ep_qmoe_cache_set_busy(&a, 1);
+    CHECK(!borrow(image) && remote == 0, "exclude other GPUs and busy caches");
+    hipdnn_ep_qmoe_cache_set_busy(&b, 0);
+    hipdnn_ep_qmoe_cache_set_busy(&a, 0);
+  }
+  CHECK(hipdnn_ep_qmoe_cache_release_one(0, &b, 256) == 256 && begin(&b) == 0,
+        "non-vision reclaim preserves existing behavior");
+  for (void *owner : {&a, &b, &remote})
+    hipdnn_ep_qmoe_cache_unregister(owner);
+}
+
 int main() {
+  testVisionLoans();
   testUnlimitedAccounts();
   testReleaseUnderflowClamps();
   testBudgetRejects();

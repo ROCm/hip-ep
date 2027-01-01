@@ -249,6 +249,7 @@ macro(compile_to_bitcode SOURCE_FILE OUTPUT_BC)
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_expert_cache.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_lcnu.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_class_lru.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/real/qmoe_pool_balance.h
             ${CMAKE_SOURCE_DIR}/include/hip/token_major_gqa_abi.h
             ${CMAKE_CURRENT_SOURCE_DIR}/real/kquant_contract.h
             ${HIP_EP_RUNTIME_COMPONENT_DEPENDS}
