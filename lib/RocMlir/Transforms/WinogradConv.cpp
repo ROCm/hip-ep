@@ -575,7 +575,8 @@ bool isComputedByAnchor(Operation *op, Value operand,
 // epilogue that the Winograd kernel does not take: the op that alone reads the
 // result, directly or through single-reader ops that only move elements. Behind
 // a Winograd conv that op becomes a kernel of its own, which reads and writes
-// the whole output again. A result with more readers does not count, although
+// the whole output again. So does a transpose that no anchor reads, such as the
+// one of a DepthToSpace. A result with more readers does not count, although
 // the conv kernel could take one of them and store the result too: models whose
 // activation reads the result twice (a Mish or a SiLU written out) gain from
 // Winograd with that kernel included.
@@ -584,12 +585,15 @@ bool leavesFusableTail(ConvOp conv, bool fuseResidual) {
   const Value tail =
       e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
   bool forwardViews = true;
-  for (Value value = tail; value.hasOneUse();) {
+  // A transpose that the conv kernel would store through (planEpilogue).
+  bool storesThrough = false;
+  Value value = tail;
+  while (value.hasOneUse()) {
     Operation *user = *value.getUsers().begin();
     if (!getFusableViewKind(user) && isFusablePrologue(user)) {
       // An op that the conv leaves outside is no loss (a PRelu).
       if (!anchorTakesModule(conv, value, user))
-        return false;
+        return storesThrough;
       // hip-fuse-rocmlir-elementwise groups the op with the reshapes and
       // transposes in front of it, and the conv takes the group.
       if (forwardViews)
@@ -597,15 +601,19 @@ bool leavesFusableTail(ConvOp conv, bool fuseResidual) {
       // Behind any other move, hip-hoist-pointwise-over-views has to put the
       // op directly onto the conv.
       std::optional<PointwiseOverViews> match = matchPointwiseOverViews(user);
-      return match && match->root == conv->getResult(0) &&
-             anchorTakesHoisted(conv, user, match->data->get());
+      return storesThrough ||
+             (match && match->root == conv->getResult(0) &&
+              anchorTakesHoisted(conv, user, match->data->get()));
     }
     if (!isa<ElementMoveOpInterface>(user) || user->getNumResults() != 1)
-      return false;
+      break;
     forwardViews &= allowsForwardView(user);
+    storesThrough |= forwardViews && isa<TransposeOp>(user);
     value = user->getResult(0);
   }
-  return false;
+  // An anchor reads the transpose as an index remap of its input instead
+  // (claimInputViews), and the conv stores its natural layout.
+  return storesThrough && !llvm::all_of(value.getUsers(), isAnchorOp);
 }
 
 // Whether a rocMLIR conv would compute the pointwise op that produces the input

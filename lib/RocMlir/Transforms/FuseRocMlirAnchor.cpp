@@ -909,12 +909,6 @@ private:
         return false;
       if (!anchorTakesEpilogueOp(anchor, op, fromKernel))
         return false;
-      ArrayRef<int64_t> shape =
-          cast<ShapedType>(op.getResult(0).getType()).getShape();
-      if (llvm::any_of(derived, [&](Value v) {
-            return cast<ShapedType>(v.getType()).getShape() != shape;
-          }))
-        return false;
     }
     if (quantized)
       for (Value value : body.getTerminator()->getOperands())

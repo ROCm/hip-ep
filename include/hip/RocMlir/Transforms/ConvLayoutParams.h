@@ -110,7 +110,8 @@ struct ConvLayoutParams {
   /// Which fit the fp32 values come from, apart from `fit`, so that a change
   /// of them leaves the artifacts without fp32 Winograd valid. It changes with
   /// every change of gateF32 or f32MaxRowPadding, and of the fp32 rules of
-  /// hip-winograd-conv (WinogradGateUnit pins the values to it).
+  /// hip-winograd-conv. WinogradGateUnit pins the values to it, but not the
+  /// rules: change it by hand in every set when a rule changes.
   std::string fitF32;
   /// fp32 Winograd is on when HIPDNN_EP_WINOGRAD is unset.
   bool winogradF32DefaultOn = false;

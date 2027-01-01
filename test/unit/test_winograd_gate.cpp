@@ -594,6 +594,16 @@ void checkF32Points() {
        {ConvShape{512, 512, 8, 8}, ConvShape{1024, 1024, 96, 100},
         ConvShape{64, 33, 128, 128}, ConvShape{64, 40, 128, 128}})
     expect(!winogradGateF32(p, shape), "fp32 gate refuses " + text(shape));
+  // gfx1201 keeps the unmeasured sizes next to a losing point direct.
+  const ConvLayoutParams &big = findConvLayoutParams("gfx1201");
+  for (const ConvShape &shape :
+       {ConvShape{32, 32, 42, 42}, ConvShape{64, 32, 42, 42},
+        ConvShape{64, 64, 28, 28}, ConvShape{96, 96, 30, 30}})
+    expect(!winogradGateF32(big, shape) && winogradGateF32(p, shape),
+           "gfx1201 alone refuses " + text(shape));
+  for (const ConvShape &shape :
+       {ConvShape{32, 32, 46, 50}, ConvShape{64, 64, 34, 34}})
+    expect(winogradGateF32(big, shape), "gfx1201 admits " + text(shape));
   // The set none has no fp32 list, and fp32 is opt-in in every other set.
   expect(!winogradGateF32(convLayoutParamsNone(), {64, 64, 128, 128}),
          "no fp32 gate in the set none");
@@ -717,14 +727,15 @@ void checkF32GridPoints() {
     const double ratio[3] = {point.gfx1201, point.gfx1200, point.gfx1151};
     for (int i = 0; i < 3; ++i) {
       const char *arch = kArchs[i];
-      if (!winogradGateF32(findConvLayoutParams(arch), point.shape))
+      if (ratio[i] == 0.0 ||
+          !winogradGateF32(findConvLayoutParams(arch), point.shape))
         continue;
       ++admitted[i];
       expect(ratio[i] < 0.97, std::string(arch) + " admits " +
                                   text(point.shape) + ", which did not win");
     }
   }
-  expect(admitted[0] == 58 && admitted[1] == 53 && admitted[2] == 52,
+  expect(admitted[0] == 58 && admitted[1] == 42 && admitted[2] == 52,
          "admitted points: " + std::to_string(admitted[0]) + ", " +
              std::to_string(admitted[1]) + ", " + std::to_string(admitted[2]));
 }
@@ -835,7 +846,8 @@ void checkF32RowPadding() {
 }
 
 // The artifact key names the fp32 values by fitF32 alone. A change of a value
-// fails here: change fitF32 with it, then both strings.
+// fails here: change fitF32 with it, then both strings. A change of a rule of
+// hip-winograd-conv does not fail here and needs a new fitF32 too.
 void checkF32Fit() {
   const ConvLayoutParams &p = findConvLayoutParams("gfx1151");
   const std::string small =
@@ -846,21 +858,24 @@ void checkF32Fit() {
       "7:6001.. 3:97.. -> 1; 4:2359297.. -> 1; ";
   struct {
     const char *arch, *fit, *last;
-  } fits[] = {{"gfx1201", "20270101", "4:1048577.. 7:1576.. -> 1; -> 0"},
-              {"gfx1200", "20270101s", "4:589825.. 7:290.. -> 1; -> 0"},
-              {"gfx1151", "20270101",
+    bool smallGpuList = false;
+  } fits[] = {{"gfx1201", "20270102n",
+               "7:..574 4:..4095 -> 1; 7:..288 4:..16383 -> 1; "
+               "4:1048577.. 7:1576.. -> 1; -> 0"},
+              {"gfx1200", "20270102s", "4:589825.. 7:290.. -> 1; -> 0"},
+              {"gfx1151", "20270102",
                "4:1048577.. 7:73.. -> 1; 4:589825.. 7:577.. -> 1; -> 0"},
-              {"gfx1150", "20270101p",
+              {"gfx1150", "20270102p",
                "4:1048577.. 7:73.. -> 1; 4:589825.. 7:577.. -> 1; -> 0"},
-              {"gfx1152", "20270102", "4:1048577.. 7:290.. -> 1; -> 0"},
-              {"gfx1170", "20270102m",
-               "4:1048577.. 7:73.. -> 1; 4:262145.. 7:1576.. -> 1; -> 0"}};
+              {"gfx1152", "20270102k", "4:1048577.. 7:290.. -> 1; -> 0", true},
+              {"gfx1170", "20270102q",
+               "4:1048577.. 7:73.. -> 1; 4:262145.. 7:1576.. -> 1; -> 0",
+               true}};
   for (const auto &f : fits) {
     const ConvLayoutParams &set = findConvLayoutParams(f.arch);
-    const bool laptop = llvm::StringRef(f.fit).starts_with("20270102");
     expect(set.fitF32 == f.fit &&
                clauseText(*set.gateF32) ==
-                   (laptop ? smallGpu : small) + f.last &&
+                   (f.smallGpuList ? smallGpu : small) + f.last &&
                set.f32MaxRowPadding.num == 4 && set.f32MaxRowPadding.den == 3,
            std::string("the fp32 fit of ") + f.arch + ": " + set.fitF32 + " " +
                clauseText(*set.gateF32));

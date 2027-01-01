@@ -115,12 +115,20 @@ std::optional<PointwiseOverViews> matchPointwiseOverViews(Operation *op);
 // Whether the kernel of \p anchor can hold \p op, which reads values of
 // \p fromKernel, in its epilogue. An anchor that needs split-K takes only the
 // ops that split-K keeps, and a convolution that keepsPReluOutOfEpilogue takes
-// no PRelu.
+// no PRelu. No anchor takes an op that broadcasts a value of the kernel:
+// rocMLIR cannot invert that.
 inline bool anchorTakesEpilogueOp(Operation *anchor, Operation &op,
                                   const DenseSet<Value> &fromKernel) {
   if (reliesOnSplitK(anchor) && !isSplitKEpilogueOp(op, fromKernel))
     return false;
-  return !isa<PReluOp>(op) || !keepsPReluOutOfEpilogue(anchor);
+  if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
+    return false;
+  ArrayRef<int64_t> shape =
+      cast<ShapedType>(op.getResult(0).getType()).getShape();
+  return llvm::all_of(op.getOperands(), [&](Value v) {
+    return !fromKernel.contains(v) ||
+           cast<ShapedType>(v.getType()).getShape() == shape;
+  });
 }
 
 // Whether \p anchor, with \p op moved onto its result, takes it into its

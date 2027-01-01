@@ -314,6 +314,10 @@ arch before its numeric suites passed there. No variable overrides the gate
 for a shape; the pass options (`layout-params`, `channels-last-gate`,
 `view-read`) do that in LIT.
 
+There is no switch for one type alone: `HIPDNN_EP_WINOGRAD=0` turns off fp16 and
+fp32 together. The offline compiler (`hip-rocmlir-compiler`) selects no Winograd
+kernel of either type.
+
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
 target gets a `+winograd` suffix, and `+wf32=<fit>` after it when fp32 is on.
 
@@ -327,10 +331,11 @@ and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153: ther
 `HIPDNN_EP_WINOGRAD=1` turns on fp32 alone, and the artifact target gets
 `+wf32=<fit>` without `+winograd`). It is opt-in on all of them. gfx1152 and
 gfx1170 have gates of their own. On gfx1150, gfx1153, gfx1171 and gfx1172 the
-gate is provisional, the list of gfx1151; nothing was measured there. All gfx115x
-but gfx1151 and all gfx117x have 1024 VGPRs per SIMD, so a WGP runs two
-groups of the kernel at a time, not three. Each slice has the kernel once,
-compiled for the target of the slice: with the release slices a gfx1151 runs the
+gate is provisional, the list of gfx1151; nothing was measured there, and the
+list admits four shapes that lose on gfx1152 (1.05 to 1.30, large images with
+many channels). All gfx115x but gfx1151 and all gfx117x have 1024 VGPRs per
+SIMD, so a WGP runs two groups of the kernel at a time, not three. Each slice has
+the kernel once, compiled for the target of the slice: with the release slices a gfx1151 runs the
 gfx11-generic code, which is not slower there than code compiled for gfx1151 (a
 build with a gfx1151 slice has the latter).
 Eight waves share one block of K rows and output tiles, and each
@@ -409,11 +414,17 @@ follows `HIPDNN_EP_WINOGRAD`. An fp32 conv must meet the conditions of
     not. It also counts behind single-reader ops that only move elements:
     reshapes and transposes (a LeakyRelu behind a DepthToSpace), and a crop or
     an upsample when `hip-hoist-pointwise-over-views` would move the op onto the
-    conv. An op that no rocMLIR kernel holds (a float Mod) or that this conv
+    conv. A transpose on the way (a DepthToSpace, or NCHW to NHWC) counts too,
+    because the conv kernel stores its result through it, unless an anchor reads
+    the result: that anchor then loads through the transpose, and the conv stores
+    as usual. An op that no rocMLIR kernel holds (a float Mod) or that this conv
     leaves outside (a PRelu) does not count. Nor does a result with more
     readers: the direct conv could take one of them too, but models with such
     activations (a Mish or a SiLU written out) gain from Winograd with the extra
-    kernel included.
+    kernel included. In a chain of such convs the next conv then computes the
+    activation while it loads its input and stays direct (the producer rule), with
+    a tuning key of its own. With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the autotuner prints
+    for how many kernels it found no row and has to search.
   - Producer (`losesFusedProducer`): the input is not made by a pointwise op
     or a dequantize that the conv alone reads and that rocMLIR would compute
     while it loads the input. A pointwise op that the kernel in front takes does
@@ -427,7 +438,7 @@ the weights.
 
 These values and rules are part of the artifact, which `fitF32` names in the
 target (`+wf32=<fit>`). `WinogradGateUnit` pins the values to the fit, so a
-change of one needs a new fit. The fp16 values have their own fit (`+lp=`).
+change of one needs a new fit; a change of a rule needs one too, by hand. The fp16 values have their own fit (`+lp=`).
 
 With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the pass prints one line per function: how
 many fp32 3x3 convs it saw, how many it takes, and how many each check keeps on

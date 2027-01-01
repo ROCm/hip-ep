@@ -183,6 +183,14 @@ ClauseList gateF32Gfx1151() {
 // gfx1201, fp32. Every shape it admits won: 0.32 to 0.93 on 95 grid shapes.
 ClauseList gateF32Gfx1201() {
   std::vector<Clause> clauses = smallF32();
+  // The bounds of smallF32 lie on shapes that lose here (1.07 at 64x32@40x40;
+  // 1.02 at 64x64@24x24, 1.04 at 96x96@24x24). Nothing was measured up to the
+  // next points, which win: 0.92 at 32x32@46x50 (575 tiles) and 0.63 at
+  // 64x64@34x34 (289 tiles).
+  clauses.push_back(
+      {{below(F::Tiles, 575), below(F::Filter, 1 << 12)}, V::Direct});
+  clauses.push_back(
+      {{below(F::Tiles, 289), below(F::Filter, 1 << 14)}, V::Direct});
   // Not measured: a filter above 1024x1024 on a larger image than 70x90 (0.80
   // at 960x1536@70x90, 0.60 at 1024x1024@150x160).
   clauses.push_back(
@@ -362,7 +370,7 @@ std::vector<ConvLayoutParams> buildTable() {
   // 48 and 24 filters pad by a third and win (0.55 to 0.85 above the bound of
   // the small images).
   gfx1151.f32MaxRowPadding = {4, 3};
-  gfx1151.fitF32 = "20270101";
+  gfx1151.fitF32 = "20270102";
   gfx1151.winogradF32DefaultOn = false;
   table.push_back(std::move(gfx1151));
 
@@ -395,14 +403,14 @@ std::vector<ConvLayoutParams> buildTable() {
   // and win (0.52 to 0.78 above the bound of the small images).
   gfx120x.gateF32 = gateF32Gfx1201();
   gfx120x.f32MaxRowPadding = {4, 3};
-  gfx120x.fitF32 = "20270101";
+  gfx120x.fitF32 = "20270102n";
   gfx120x.winogradF32DefaultOn = false;
   // gfx1200: the values of the family but for the fp32 gate.
   ConvLayoutParams gfx1200 = gfx120x;
   gfx1200.key = "gfx1200";
   gfx1200.family = gfx120x.key;
   gfx1200.gateF32 = gateF32Gfx1200();
-  gfx1200.fitF32 = "20270101s";
+  gfx1200.fitF32 = "20270102s";
   table.push_back(std::move(gfx1200));
   table.push_back(std::move(gfx120x));
 
@@ -425,10 +433,11 @@ std::vector<ConvLayoutParams> buildTable() {
   layoutOnly.layoutDefaultOn = true;
   // PROVISIONAL and opt-in: the fp32 values of gfx1151. The fp32 kernel needs
   // no WMMA and runs on all of these archs. Only gfx1152 and gfx1170 were
-  // measured; they have the two sets below.
+  // measured; they have the two sets below. This list admits four shapes that
+  // lose on gfx1152: 1.05 to 1.30 on large images with many channels.
   layoutOnly.gateF32 = gateF32Gfx1151();
   layoutOnly.f32MaxRowPadding = {4, 3};
-  layoutOnly.fitF32 = "20270101p";
+  layoutOnly.fitF32 = "20270102p";
   // gfx1152 and gfx1170: the values of layout-only but for the fp32 gate. 48
   // filters pad by a third: 0.79 and 0.79 at 48x48@96x96 (gfx1152, gfx1170),
   // 0.81 and 0.97 at 64x48@150x160.
@@ -436,12 +445,12 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1152.key = "gfx1152";
   gfx1152.family = layoutOnly.key;
   gfx1152.gateF32 = gateF32Gfx1152();
-  gfx1152.fitF32 = "20270102";
+  gfx1152.fitF32 = "20270102k";
   ConvLayoutParams gfx1170 = layoutOnly;
   gfx1170.key = "gfx1170";
   gfx1170.family = layoutOnly.key;
   gfx1170.gateF32 = gateF32Gfx1170();
-  gfx1170.fitF32 = "20270102m";
+  gfx1170.fitF32 = "20270102q";
   table.push_back(std::move(gfx1152));
   table.push_back(std::move(gfx1170));
   table.push_back(std::move(layoutOnly));
