@@ -335,6 +335,14 @@ and reads nothing outside the input, so it needs no guard bytes.
 
 - It takes N = 1, C a multiple of 8, and even H and W with W >= 4; the launcher
   returns -3 for other shapes.
+- The transforms are not scaled, unlike the fp16 ones (see "Value range"): a
+  transformed input is up to 4 times the largest input and a transformed weight
+  up to 2.25 times the largest weight. So inputs must be below `2^126` (8.5e37)
+  and weights at most 1.51e38 in magnitude. Beyond that a transformed value can
+  be infinite, and the output infinite or NaN where the direct conv is finite,
+  also where the result is 0. Within both limits the sum of the conv is finite
+  while `64 * C * max|w| * max|x|` stays below the fp32 maximum (3.4e38); the
+  same worst case of the direct conv has 9 in place of 64.
 - A block is 64 K rows x 32 tiles, 80 x 24 or 32 x 64: the one with the least
   time for the padded K rows (80 rows for 65 to 80 and 129 to 160 filters, 32
   for up to 32 and 81 to 96, else 64). The choice does not change an output bit,
