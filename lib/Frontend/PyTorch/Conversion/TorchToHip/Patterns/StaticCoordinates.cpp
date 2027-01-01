@@ -122,7 +122,8 @@ DenseElementsAttr foldRange(RangeOp op, RankedTensorType type) {
        scalar<int64_t>(op.getLayout()) != 0))
     return {};
   if (!isa<Torch::NoneType>(op.getDevice().getType())) {
-    auto device = op.getDevice().getDefiningOp<Torch::ConstantDeviceOp>();
+    auto device =
+        op.getDevice().template getDefiningOp<Torch::ConstantDeviceOp>();
     if (!device || (device.getValue() != "cpu" && device.getValue() != "cuda" &&
                     !device.getValue().starts_with("cuda:")))
       return {};
