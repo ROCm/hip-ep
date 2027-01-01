@@ -45,6 +45,10 @@ LUT sweeps used to be built for, and the usual developer build) has 1536. A
 change can fix the product binary and still spill or slow down in a gfx1151
 build, or the other way round, so both files are checked.
 
+gfx12-generic has a baseline for the fp32 Winograd instances only. It is not in
+the default list: run it with
+`--archs gfx12-generic --sources winograd_conv_f32`.
+
 ## Reading the report
 
 | Line | Meaning | Action |

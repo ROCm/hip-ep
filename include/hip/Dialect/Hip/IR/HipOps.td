@@ -1188,8 +1188,9 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
 
     /// The shapes the fp32 kernel takes: N = 1, C a multiple of 8, an even H
     /// and W, W at least 4 and H * W below 2^27 (any K). The kernel checks the
-    /// same (hip_winograd_f23_conv_f32). The division keeps the size check from
-    /// overflowing.
+    /// same (hip_winograd_f23_conv_f32), and refuses C or K above 2^20 and a
+    /// launch of 2^32 work items or more, which no model comes near. The
+    /// division keeps the size check from overflowing.
     static bool isF32Class(int64_t n, int64_t c, int64_t h, int64_t w) {
       return n == 1 && c % 8 == 0 && h % 2 == 0 && w % 2 == 0 && w >= 4 &&
              h <= ((int64_t{1} << 27) - 1) / w;

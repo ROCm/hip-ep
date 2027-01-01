@@ -35,7 +35,7 @@ struct Capture {
   const void *x = nullptr, *store = nullptr, *bias = nullptr,
              *residual = nullptr;
   int64_t n = 0, c = 0, h = 0, w = 0, k = 0;
-  int act = -1, storeRows = -1, convRows = -1;
+  int act = -1, sizeRows = -1, storeRows = -1, convRows = -1;
   float alpha = 0, scale = 0, alpha2 = 0;
 };
 Capture cap;
@@ -112,8 +112,13 @@ hipError_t hipdnn_ep_state_device_free(RuntimeState *, void *p) {
   std::free(p);
   return hipSuccess;
 }
-extern "C" int64_t hip_winograd_f23_store_bytes_f32(int64_t K, int64_t C, int) {
-  return 64 * (K + 31) / 32 * 32 * C;
+// The size depends on the block rows, as in the kernel library, where a store
+// of other rows can be too small.
+extern "C" int64_t hip_winograd_f23_store_bytes_f32(int64_t K, int64_t C,
+                                                    int k_rows) {
+  cap.sizeRows = k_rows;
+  const int64_t rows = k_rows ? k_rows : 48;
+  return 64 * ((K + rows - 1) / rows * rows) * C;
 }
 extern "C" int hip_winograd_f23_weight_transform_f32(void *, const void *,
                                                      void *, int64_t, int64_t,
@@ -170,10 +175,10 @@ static void testArgumentsAndStoreOnce() {
   CHECK(cap.act == 1 && cap.alpha == 0.25f && cap.scale == 1.0f);
   // No activation after the residual is slope 1.
   CHECK(cap.alpha2 == 1.0f);
-  CHECK(cap.allocBytes ==
-        static_cast<size_t>(hip_winograd_f23_store_bytes_f32(33, 16, 0)));
-  // The store and the conv must use the same block shape.
-  CHECK(cap.storeRows == cap.convRows);
+  // The size, the store and the conv must use the same block shape.
+  CHECK(cap.sizeRows == cap.convRows && cap.storeRows == cap.convRows);
+  CHECK(cap.allocBytes == static_cast<size_t>(hip_winograd_f23_store_bytes_f32(
+                              33, 16, cap.convRows)));
   const void *store = cap.store;
 
   CHECK(run(nullptr, residual, 0, 0.0, 0.5, 1, 0.125) == 0);

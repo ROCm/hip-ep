@@ -365,6 +365,97 @@ module {
 // -----
 
 module {
+  func.func @winograd_f32_fold(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {fold_at_end = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_full(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {full_transform = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_class(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {shape_class = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_odd_class(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {odd_class = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_input_nhwc(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {input_nhwc = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_output_nhwc(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {output_nhwc = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_view(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {input_view = "up2"}
+    return
+  }
+}
+
+// -----
+
+module {
   func.func @winograd_mixed_types(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
                     %w: memref<32x16x3x3xf16, 1>, %y: memref<1x32x8x8xf32, 1>) {
     // expected-error @+1 {{requires input, weights and output of one element type, f16 or f32}}
