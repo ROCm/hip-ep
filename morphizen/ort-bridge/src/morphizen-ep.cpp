@@ -362,7 +362,9 @@ static bool is_bfloat16(Ort::ConstValueInfo value) {
 
 // A constant with BFLOAT16 data in `graph` or in the body of an If, a Loop or a
 // Scan: an initializer, or a tensor attribute such as the value of a
-// ConstantOfShape. Empty when there is none.
+// ConstantOfShape. Empty when there is none. ONNX Runtime has made an
+// initializer of every Constant node by now, so the attributes that are left,
+// which it copies for each call, are small.
 static std::string find_bfloat16_constant(const Ort::ConstGraph &graph) {
   for (Ort::ConstValueInfo value : graph.GetInitializers())
     if (is_bfloat16(value))
@@ -432,13 +434,25 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
                  "the body via LoopOutline.";
     return nullptr;
   }
-  if (std::string tensor =
-          find_bfloat16_data(Ort::ConstGraph{&graph_viewer.get()});
-      !tensor.empty()) {
-    // Nothing is claimed, so ONNX Runtime places the graph on another
-    // provider, or fails when the CPU fallback is off.
-    LOG(WARNING) << "The model is not run on the GPU: " << tensor
-                 << " has the type BFLOAT16, which is not supported.";
+  // Nothing is claimed for such a graph, so ONNX Runtime places it on another
+  // provider, or fails when the CPU fallback is off. The provider claims a
+  // graph whole or not at all (Level1MlirPass fuses the entire graph), so no
+  // value inside it can become an input or output of a smaller claim.
+  try {
+    if (std::string tensor =
+            find_bfloat16_data(Ort::ConstGraph{&graph_viewer.get()});
+        !tensor.empty()) {
+      LOG(WARNING) << "The model is not run on the GPU: " << tensor
+                   << " has the type BFLOAT16, which is not supported.";
+      return nullptr;
+    }
+  } catch (const std::exception &e) {
+    // ONNX Runtime can refuse to give out a tensor attribute. The converter
+    // makes the same calls on every node, so no such graph could run, and an
+    // exception must not leave this callback.
+    LOG(WARNING) << "The model is not run on the GPU: its tensors cannot be "
+                    "read: "
+                 << e.what();
     return nullptr;
   }
   // setup API environment

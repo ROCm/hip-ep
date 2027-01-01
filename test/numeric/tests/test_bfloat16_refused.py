@@ -38,9 +38,14 @@ def _cast_add(constant, out="y"):
     ]
 
 
-def _if_body(initializers):
+def _fill():
+    """A ConstantOfShape: the one constant that stays an attribute."""
+    return _node("ConstantOfShape", ["s"], ["k"], value=_constant("v", [1]))
+
+
+def _if_body(initializers, before=()):
     return helper.make_graph(
-        _cast_add("k", "b"),
+        [*before, *_cast_add("k", "b")],
         "body",
         [],
         [_info("b", F32, SHAPE)],
@@ -93,11 +98,14 @@ def _model(case):
     elif case == "constant_one_element":
         nodes, inits = _cast_add("k"), [_constant("k", [1])]
     elif case == "attribute":
-        fill = _node("ConstantOfShape", ["s"], ["k"], value=_constant("v", [1]))
-        nodes = [fill, *_cast_add("k")]
+        nodes = [_fill(), *_cast_add("k")]
         inits = [helper.make_tensor("s", TensorProto.INT64, [2], SHAPE)]
-    elif case == "if_body":
-        bodies = [_if_body([_constant("k", SHAPE)]) for _ in range(2)]
+    elif case in ("if_body", "if_body_attribute"):
+        if case == "if_body":
+            bodies = [_if_body([_constant("k", SHAPE)]) for _ in range(2)]
+        else:
+            bodies = [_if_body([], [_fill()]) for _ in range(2)]
+            inits = [helper.make_tensor("s", TensorProto.INT64, [2], SHAPE)]
         nodes = [
             _node("If", ["p"], ["y"], then_branch=bodies[0], else_branch=bodies[1])
         ]
@@ -116,45 +124,84 @@ CASES = [
     "constant_one_element",
     "attribute",
     "if_body",
+    "if_body_attribute",
     "loop_body",
     "scan_body",
 ]
 
 
-@pytest.mark.parametrize("case", CASES)
-def test_refused(model_runner, capfd, case):
+def _session(model_runner, model, fallback=False):
     backend = model_runner.backend
     if not hasattr(backend, "_ep_device"):
         pytest.skip("requires the ORT EP backend")
     options = ort.SessionOptions()
     # Constant folding on the CPU would remove the type from most of the cases.
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    if not fallback:
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.add_provider_for_devices(
         [backend._ep_device], dict(backend._provider_options)
     )
-    # The last text is from ONNX Runtime when no provider has a kernel.
-    with pytest.raises(Exception, match="fallback|NOT_IMPLEMENTED|is not set"):
-        ort.InferenceSession(_model(case).SerializeToString(), sess_options=options)
+    return ort.InferenceSession(model.SerializeToString(), sess_options=options)
+
+
+# The last text is from ONNX Runtime when no provider has a kernel.
+NO_PROVIDER = "fallback|NOT_IMPLEMENTED|is not set"
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_refused(model_runner, capfd, case):
+    with pytest.raises(Exception, match=NO_PROVIDER):
+        _session(model_runner, _model(case))
     assert "has the type BFLOAT16, which is not supported" in capfd.readouterr().err
 
 
 def test_between_ops_stays(model_runner):
     """Casts to and from BFLOAT16 inside the graph: computed in f32, on the GPU."""
-    nodes = [
-        _node("Cast", ["x"], ["b"], to=BF16),
-        _node("Add", ["b", "b"], ["s"]),
-        _node("Cast", ["s"], ["y"], to=F32),
-    ]
     model = make_model_from_nodes(
-        nodes, [_info("x", F32, SHAPE)], [_info("y", F32, SHAPE)], opset=18
-    )
-    reference = make_model_from_nodes(
-        [_node("Add", ["x", "x"], ["y"])],
+        [
+            _node("Cast", ["x"], ["b"], to=BF16),
+            _node("Add", ["b", "b"], ["s"]),
+            _node("Cast", ["s"], ["y"], to=F32),
+        ],
         [_info("x", F32, SHAPE)],
         [_info("y", F32, SHAPE)],
         opset=18,
     )
     x = np.random.default_rng(0).standard_normal(SHAPE).astype(np.float32)
-    actual, expected = model_runner.run_sample(model, [x], reference_model=reference)
-    np.testing.assert_allclose(actual[0], expected[0], rtol=2**-7)
+    # No CPU fallback, so every node is on the GPU.
+    (actual,) = _session(model_runner, model).run(None, {"x": x})
+    np.testing.assert_allclose(actual, x + x, rtol=2**-7)
+
+
+def test_no_partial_claim(model_runner):
+    """The If reads a BFLOAT16 value, and its bodies hold an op without a GPU
+    kernel. The provider takes a graph whole or not at all, so it leaves the
+    first Cast too, and no BFLOAT16 value crosses to another provider."""
+
+    def body(name):
+        nodes = [
+            _node("Cast", ["b"], ["f"], to=F32),
+            _node("ReverseSequence", ["f", "n"], [name], batch_axis=0, time_axis=1),
+        ]
+        return helper.make_graph(nodes, name, [], [_info(name, F32, SHAPE)])
+
+    model = make_model_from_nodes(
+        [
+            _node("Cast", ["x"], ["b"], to=BF16),
+            _node("If", ["p"], ["y"], then_branch=body("t"), else_branch=body("e")),
+        ],
+        [_info("x", F32, SHAPE), _info("p", TensorProto.BOOL, [])],
+        [_info("y", F32, SHAPE)],
+        initializers=[helper.make_tensor("n", TensorProto.INT64, [4], [6, 2, 1, 3])],
+        opset=18,
+    )
+    x = np.random.default_rng(0).standard_normal(SHAPE).astype(np.float32)
+    feeds = {"x": x, "p": np.array(True)}
+    with pytest.raises(Exception, match=NO_PROVIDER):
+        _session(model_runner, model)
+    (actual,) = _session(model_runner, model, fallback=True).run(None, feeds)
+    expected = ort.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, feeds)
+    np.testing.assert_array_equal(actual, expected[0])
