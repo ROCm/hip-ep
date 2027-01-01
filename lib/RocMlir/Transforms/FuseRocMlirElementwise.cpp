@@ -77,11 +77,18 @@ bool feedsPlannedDequantizedConv(Operation *op) {
 // dequantize of a scalar constant: the anchor pass recomputes it in the
 // kernel, and as a module of its own it would take its readers away from the
 // module of the anchor.
-std::optional<Role> getRole(Operation *op) {
+//
+// `byteBool`: the module will not reach an anchor, so it also takes the ops
+// with an ONNX BOOL result. It takes no op with a 64-bit integer, which
+// rocMLIR can neither load nor store, constants included.
+std::optional<Role> getRole(Operation *op, bool byteBool = false) {
   if (op->getNumResults() != 1 || op->getNumRegions() != 0)
     return std::nullopt;
   auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
   if (!resultType || resultType.getRank() == 0)
+    return std::nullopt;
+  if (byteBool && !(isStaticKernelIOValue(op->getResult(0)) &&
+                    llvm::all_of(getDataOperands(op), isStaticKernelIOValue)))
     return std::nullopt;
   if (auto dps = dyn_cast<DestinationStyleOpInterface>(op)) {
     bool emptyInits = llvm::all_of(dps.getDpsInits(), [](Value init) {
@@ -100,7 +107,7 @@ std::optional<Role> getRole(Operation *op) {
       return std::nullopt;
     return isa<DequantizeLinearOp>(op) ? Role::Dequantize : Role::Quantize;
   }
-  if (isTosaLowerableInKernel(op))
+  if (isTosaLowerableInKernel(op) || (byteBool && isTosaLowerableByteBool(op)))
     return Role::Compute;
   return std::nullopt;
 }
@@ -125,14 +132,17 @@ struct Module {
 
 class ModulePlanner {
 public:
-  explicit ModulePlanner(Block &block) : block(block) {}
+  // `byteBool`: see getRole. No anchor waits for an op any more, so such a
+  // module also takes every op above it that only the module reads.
+  explicit ModulePlanner(Block &block, bool byteBool = false)
+      : block(block), byteBool(byteBool) {}
 
   SmallVector<Module> plan() {
     SmallVector<Module> modules;
     for (Operation &op : block) {
       if (assigned.contains(&op))
         continue;
-      std::optional<Role> role = getRole(&op);
+      std::optional<Role> role = getRole(&op, byteBool);
       if (!role || !llvm::all_of(getDataOperands(&op), isStaticKernelIOValue))
         continue;
       Module module;
@@ -161,7 +171,8 @@ private:
         for (Value operand : getDataOperands(op))
           if (Operation *def = operand.getDefiningOp();
               def && def->getBlock() == &block && !module.ops.contains(def) &&
-              !assigned.contains(def) && isa<DequantizeLinearOp>(def))
+              !assigned.contains(def) &&
+              (byteBool || isa<DequantizeLinearOp>(def)))
             candidates.push_back(def);
       }
       llvm::sort(candidates, [](Operation *a, Operation *b) {
@@ -179,7 +190,7 @@ private:
   }
 
   bool canJoin(Operation *op, const Module &module) const {
-    std::optional<Role> role = getRole(op);
+    std::optional<Role> role = getRole(op, byteBool);
     // R5: a dequantize only starts a module.
     if (!role || *role == Role::Dequantize)
       return false;
@@ -210,9 +221,20 @@ private:
   // R5: a dequantize that only the module reads joins it from above, as the
   // other side of a residual add does, so the kernel loads its 8-bit input.
   bool canPull(Operation *op, const Module &module) const {
-    if (getRole(op) != Role::Dequantize ||
+    std::optional<Role> role = getRole(op, byteBool);
+    if (!role || *role == Role::Quantize ||
+        (*role != Role::Dequantize && !byteBool) ||
         !llvm::all_of(op->getUsers(), [&](Operation *user) {
           return module.ops.contains(user);
+        }))
+      return false;
+    // R3 holds for a pulled op as for one that joins.
+    ArrayRef<int64_t> shape =
+        cast<ShapedType>(op->getResult(0).getType()).getShape();
+    if (byteBool && llvm::any_of(op->getUsers(), [&](Operation *user) {
+          return getRole(user, byteBool) == Role::Compute &&
+                 cast<ShapedType>(user->getResult(0).getType()).getShape() !=
+                     shape;
         }))
       return false;
     return llvm::all_of(getDataOperands(op), [&](Value operand) {
@@ -256,11 +278,13 @@ private:
 
   // R7: a module of views alone saves no kernel.
   bool hasComputation(const Module &module) const {
-    return llvm::any_of(
-        module.ops, [&](Operation *op) { return getRole(op) != Role::View; });
+    return llvm::any_of(module.ops, [&](Operation *op) {
+      return getRole(op, byteBool) != Role::View;
+    });
   }
 
   Block &block;
+  bool byteBool;
   DenseSet<Operation *> assigned;
 };
 
@@ -386,6 +410,60 @@ RocMlirElementwiseOp groupIntoRocMlirElementwise(ArrayRef<Operation *> opList,
     if (empty->use_empty())
       rewriter.eraseOp(empty);
   return group;
+}
+
+// A group with a BOOL result is worth a kernel when it saves a launch. rocMLIR
+// takes no tensor without elements.
+static bool makesByteBoolKernel(const Module &module) {
+  int launches = 0;
+  bool hasByteBool = false;
+  for (Operation *op : module.ops) {
+    SmallVector<Value> values = getDataOperands(op);
+    values.push_back(op->getResult(0));
+    if (llvm::any_of(values, [](Value value) {
+          return cast<ShapedType>(value.getType()).getNumElements() == 0;
+        }))
+      return false;
+    bool byteBool = isTosaLowerableByteBool(op);
+    if (!byteBool && !isSignlessSafeUnderUnsigned(op))
+      return false;
+    hasByteBool |= byteBool;
+    launches += !isTosaLowerableReshape(op);
+  }
+  return hasByteBool && launches >= 2;
+}
+
+void regroupWithByteBool(Block &block, RewriterBase &rewriter) {
+  if (llvm::none_of(block,
+                    [](Operation &op) { return isTosaLowerableByteBool(&op); }))
+    return;
+  SmallVector<SmallVector<Operation *>> groups;
+  for (RocMlirElementwiseOp module :
+       llvm::make_early_inc_range(block.getOps<RocMlirElementwiseOp>())) {
+    SmallVector<Operation *> ops;
+    for (Operation &op : module.getBody().front().without_terminator())
+      if (!isa<tensor::EmptyOp>(op))
+        ops.push_back(&op);
+    groups.push_back(std::move(ops));
+    rewriter.setInsertionPoint(module);
+    inlineRocMlirElementwise(module, rewriter);
+  }
+  for (const Module &module : ModulePlanner(block, /*byteBool=*/true).plan()) {
+    if (!makesByteBoolKernel(module))
+      continue;
+    // The new kernel replaces whole groups, so it never adds a launch.
+    auto isTaken = [&](Operation *op) { return module.ops.contains(op); };
+    if (llvm::any_of(groups, [&](ArrayRef<Operation *> ops) {
+          return llvm::any_of(ops, isTaken) && !llvm::all_of(ops, isTaken);
+        }))
+      continue;
+    llvm::erase_if(groups, [&](ArrayRef<Operation *> ops) {
+      return llvm::any_of(ops, isTaken);
+    });
+    groups.emplace_back(module.ops.begin(), module.ops.end());
+  }
+  for (ArrayRef<Operation *> ops : groups)
+    groupIntoRocMlirElementwise(ops, rewriter);
 }
 
 namespace {

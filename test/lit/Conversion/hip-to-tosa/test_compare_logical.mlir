@@ -50,8 +50,8 @@
 // - The hip context and the DPS outs operand are both dropped
 // - The pass is a no-op on functions without rock.kernel
 // - Dynamic shapes, un-broadcastable operands, mismatched operand element
-//   types, non-i1 operands to the logical ops, ui8 booleans, ui32 and ui64
-//   comparison operands, and the float and integer widths outside the TOSA
+//   types, non-i1 operands to the i1 logical ops, 64-bit operands of an op
+//   with a ui8 BOOL result, ui32 and ui64 comparison operands, and the float and integer widths outside the TOSA
 //   allow-lists (f64, f8, i4) all stay hip ops without failing the pass
 // ============================================================================
 
@@ -241,15 +241,16 @@ func.func @less_not_a_kernel(%ctx: !hip.context, %x: tensor<2x8xf32>,
 // of the gates -- failing here would take the fusible ops in the same function
 // down with it.
 //
-// These all share one chunk since none of them produce a diagnostic.
+// These all share one chunk since none of them produce a diagnostic. The ops
+// with a ui8 BOOL result come first, as the exception: they convert.
 //===----------------------------------------------------------------------===//
 
-// ORT imports ONNX bool as ui8, not i1 (see the ui8 cases in
-// test/lit/Conversion/hip-to-llvm/test_and.mlir). TOSA has no unsigned
-// integers, so the whole ui8 boolean family stays on the runtime path.
+// The importer types ONNX BOOL as ui8, not i1. Such an op computes the i1
+// predicate, where a mask is true if it is not zero, and widens it to the byte.
 // CHECK-LABEL: func.func @and_ui8_bool
-// CHECK: hip.and
-// CHECK-NOT: tosa.bitwise_and
+// CHECK-COUNT-2: tosa.equal
+// CHECK: %[[P:.*]] = tosa.bitwise_and {{.*}} -> tensor<2x8xi1>
+// CHECK: tosa.custom %[[P]] operator_name("unsigned_cast"){{.*}} -> tensor<2x8xi8>
 func.func @and_ui8_bool(%ctx: !hip.context, %x: tensor<2x8xui8>,
                         %y: tensor<2x8xui8>, %init: tensor<2x8xui8>)
     -> tensor<2x8xui8> attributes {rock.kernel} {
@@ -259,8 +260,9 @@ func.func @and_ui8_bool(%ctx: !hip.context, %x: tensor<2x8xui8>,
 }
 
 // CHECK-LABEL: func.func @not_ui8_bool
-// CHECK: hip.not
+// CHECK: %[[Z:.*]] = tosa.equal {{.*}} -> tensor<2x8xi1>
 // CHECK-NOT: tosa.bitwise_xor
+// CHECK: tosa.custom %[[Z]] operator_name("unsigned_cast"){{.*}} -> tensor<2x8xi8>
 func.func @not_ui8_bool(%ctx: !hip.context, %x: tensor<2x8xui8>,
                         %init: tensor<2x8xui8>) -> tensor<2x8xui8>
     attributes {rock.kernel} {
@@ -273,14 +275,53 @@ func.func @not_ui8_bool(%ctx: !hip.context, %x: tensor<2x8xui8>,
 // arrive as a hip.less returning ui8 -- exactly the shape of
 // test/lit/Conversion/onnx-to-hip/test_greater.mlir's greater_6d_scalar.
 // CHECK-LABEL: func.func @less_ui8_result
-// CHECK: hip.less
-// CHECK-NOT: tosa.greater
+// CHECK: %[[G:.*]] = tosa.greater %arg2, %arg1 : {{.*}} -> tensor<2x8xi1>
+// CHECK: tosa.custom %[[G]] operator_name("unsigned_cast"){{.*}} -> tensor<2x8xi8>
 func.func @less_ui8_result(%ctx: !hip.context, %x: tensor<2x8xf32>,
                            %y: tensor<2x8xf32>, %init: tensor<2x8xui8>)
     -> tensor<2x8xui8> attributes {rock.kernel} {
   %r = hip.less(%ctx) ins(%x, %y : tensor<2x8xf32>, tensor<2x8xf32>)
                       outs(%init : tensor<2x8xui8>) : tensor<2x8xui8>
   return %r : tensor<2x8xui8>
+}
+
+// A cast to BOOL (to = 9) means x != 0, not the value modulo 256.
+// CHECK-LABEL: func.func @cast_to_bool
+// CHECK: %[[Z:.*]] = tosa.equal %arg1, {{.*}} -> tensor<8xi1>
+// CHECK: %[[P:.*]] = tosa.bitwise_xor %[[Z]], {{.*}} -> tensor<8xi1>
+// CHECK: tosa.custom %[[P]] operator_name("unsigned_cast"){{.*}} -> tensor<8xi8>
+func.func @cast_to_bool(%ctx: !hip.context, %x: tensor<8xf32>,
+                        %init: tensor<8xui8>) -> tensor<8xui8>
+    attributes {rock.kernel} {
+  %r = hip.cast(%ctx) ins(%x : tensor<8xf32>) outs(%init : tensor<8xui8>)
+      {to = 9 : i64} : tensor<8xui8>
+  return %r : tensor<8xui8>
+}
+
+// The fusion views a BOOL argument that is also a Where condition as i8, so
+// the two sides can differ in sign.
+// CHECK-LABEL: func.func @equal_bool_views
+// CHECK: tosa.cast %arg1 {{.*}} -> tensor<8xi32>
+// CHECK: tosa.custom %arg2 operator_name("unsigned_cast"){{.*}} -> tensor<8xi32>
+// CHECK: tosa.equal {{.*}} : (tensor<8xi32>, tensor<8xi32>) -> tensor<8xi1>
+func.func @equal_bool_views(%ctx: !hip.context, %x: tensor<8xi8>,
+                            %y: tensor<8xui8>, %init: tensor<8xui8>)
+    -> tensor<8xui8> attributes {rock.kernel} {
+  %r = hip.equal(%ctx) ins(%x, %y : tensor<8xi8>, tensor<8xui8>)
+                       outs(%init : tensor<8xui8>) : tensor<8xui8>
+  return %r : tensor<8xui8>
+}
+
+// rocMLIR loads no 64-bit integer.
+// CHECK-LABEL: func.func @less_i64_ui8_result
+// CHECK: hip.less
+// CHECK-NOT: tosa.greater
+func.func @less_i64_ui8_result(%ctx: !hip.context, %x: tensor<8xi64>,
+                               %y: tensor<8xi64>, %init: tensor<8xui8>)
+    -> tensor<8xui8> attributes {rock.kernel} {
+  %r = hip.less(%ctx) ins(%x, %y : tensor<8xi64>, tensor<8xi64>)
+                      outs(%init : tensor<8xui8>) : tensor<8xui8>
+  return %r : tensor<8xui8>
 }
 
 // ONNX Equal/Less also accept unsigned operands. TOSA integers are signless,

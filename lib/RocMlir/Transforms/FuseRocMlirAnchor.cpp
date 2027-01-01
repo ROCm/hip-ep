@@ -1398,6 +1398,11 @@ public:
       if (failed(outlinePlan(plan, rewriter, counter)))
         return signalPassFailure();
 
+    // Every anchor has its kernel now, so a module can no longer grow into
+    // one, and the ops with an ONNX BOOL result may enter.
+    if (standaloneElementwise)
+      regroupWithByteBool(block, rewriter);
+
     SmallVector<RocMlirElementwiseOp> leftover(
         block.getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : leftover) {
@@ -1512,6 +1517,10 @@ private:
     Block &body = module.getBody().front();
     int launches = 0;
     for (Operation &op : body.without_terminator()) {
+      if (isTosaLowerableByteBool(&op)) {
+        ++launches;
+        continue;
+      }
       // rocMLIR would reject the kernel; skip the attempt, since the ops run
       // as HIP ops either way.
       if (!isSignlessSafeUnderUnsigned(&op))

@@ -17,14 +17,17 @@ from framework.onnx_utils import make_model_from_nodes
 
 
 def _model(nodes, feeds, outputs):
+    """Every output has the shape that all inputs broadcast to."""
+
     def info(name, dtype, shape):
         elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
         return helper.make_tensor_value_info(name, elem, shape)
 
+    out_shape = np.broadcast_shapes(*(value.shape for value in feeds.values()))
     return make_model_from_nodes(
         nodes,
         [info(name, value.dtype, value.shape) for name, value in feeds.items()],
-        [info(name, dtype, None) for name, dtype in outputs.items()],
+        [info(name, dtype, out_shape) for name, dtype in outputs.items()],
         opset=18,
     )
 
@@ -49,7 +52,9 @@ def _check(model_runner, fusion, nodes, feeds, outputs, left=0):
 
 
 @pytest.mark.parametrize("shape", [(1,), (35,), (5, 7), (2, 3, 4, 5)], ids=str)
-@pytest.mark.parametrize("dtype", [np.int32, np.float32, np.float16], ids=str)
+@pytest.mark.parametrize(
+    "dtype", [np.int32, np.float32, np.float16], ids=lambda t: t.__name__
+)
 def test_neg(model_runner, rocmlir_fusion, dtype, shape):
     """A rank-1 Neg compiles like the other ranks, and keeps the sign of 0."""
     rng = np.random.default_rng(1)
@@ -67,4 +72,147 @@ def test_neg(model_runner, rocmlir_fusion, dtype, shape):
         nodes,
         {"a": a, "b": b},
         {"y": dtype, "z": dtype},
+    )
+
+
+# No fp32 subnormal: a rocMLIR kernel reads one as 0.
+SPECIAL = {
+    np.float32: [0.0, -0.0, 1.0, -1.0, np.nan, np.inf, -np.inf, 2e-38, 3.5],
+    np.float16: [0.0, -0.0, 1.0, -1.0, np.nan, np.inf, -np.inf, 6e-8, 3.5],
+    np.int32: [0, 1, -1, 7, 256, 2**31 - 1, -(2**31)],
+    np.int16: [0, 1, -1, 7, 256, 2**15 - 1, -(2**15)],
+    np.int8: [0, 1, -1, 7, 127, -128],
+    np.uint8: [0, 1, 7, 127, 128, 255],
+    np.uint16: [0, 1, 7, 32767, 32768, 65535],
+}
+
+
+def _pairs(dtype):
+    values = np.array(SPECIAL[dtype], dtype)
+    n = len(values)
+    return np.repeat(values, n), np.tile(values, n)
+
+
+COMPARES = ["Less", "Greater", "Equal", "LessOrEqual", "GreaterOrEqual"]
+
+
+@pytest.mark.parametrize("dtype", SPECIAL, ids=lambda t: t.__name__)
+@pytest.mark.parametrize("op", COMPARES)
+def test_compare(model_runner, rocmlir_fusion, op, dtype):
+    """A compare with NaN, infinities and the ends of the integer range. The
+    mask is a model output and a Where condition."""
+    a, b = _pairs(dtype)
+    if op.endswith("OrEqual") and np.dtype(dtype).kind == "f":
+        # The ONNX conversion makes `not (b < a)` of it, which is true for a NaN.
+        keep = ~(np.isnan(a) | np.isnan(b))
+        a, b = a[keep], b[keep]
+    c = np.arange(len(a), dtype=np.float32)
+    nodes = [
+        helper.make_node(op, ["a", "b"], ["p"]),
+        helper.make_node("Where", ["p", "c", "d"], ["z"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"a": a, "b": b, "c": c, "d": -c},
+        {"p": np.bool_, "z": np.float32},
+    )
+
+
+@pytest.mark.parametrize("op", ["And", "Or", "Xor"])
+def test_logical(model_runner, rocmlir_fusion, op):
+    """Two computed masks, and a mask that is a model input."""
+    a, b = _pairs(np.float32)
+    m = np.arange(len(a)) % 3 == 0
+    nodes = [
+        helper.make_node("Less", ["a", "b"], ["p"]),
+        helper.make_node("Equal", ["a", "b"], ["q"]),
+        helper.make_node(op, ["p", "q"], ["r"]),
+        helper.make_node(op, ["r", "m"], ["s"]),
+        helper.make_node("Not", ["s"], ["t"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"a": a, "b": b, "m": m},
+        {"r": np.bool_, "s": np.bool_, "t": np.bool_},
+    )
+
+
+@pytest.mark.parametrize("op", ["And", "Or", "Xor"])
+def test_mask_also_condition(model_runner, rocmlir_fusion, op):
+    """A BOOL input that a logical op and a Where condition read."""
+    c = np.arange(24, dtype=np.float32).reshape(4, 6)
+    m = c % 2 == 0
+    n = c % 3 == 0
+    nodes = [
+        helper.make_node(op, ["m", "n"], ["p"]),
+        helper.make_node("Where", ["m", "c", "d"], ["y"]),
+        helper.make_node("Where", ["p", "y", "d"], ["z"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"m": m, "n": n, "c": c, "d": -c},
+        {"z": np.float32},
+    )
+
+
+# uint8 is left out: it has the type of BOOL in the importer, so the cast of a
+# uint8 to BOOL is dropped before the fusion.
+@pytest.mark.parametrize(
+    "dtype", [t for t in SPECIAL if t is not np.uint8], ids=lambda t: t.__name__
+)
+def test_cast(model_runner, rocmlir_fusion, dtype):
+    """A cast to BOOL is x != 0 (a NaN is true), a cast from BOOL is 0 or 1."""
+    a, b = _pairs(dtype)
+    elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    bool_ = helper.np_dtype_to_tensor_dtype(np.dtype(np.bool_))
+    nodes = [
+        helper.make_node("Cast", ["a"], ["p"], to=bool_),
+        helper.make_node("Cast", ["b"], ["q"], to=bool_),
+        helper.make_node("And", ["p", "q"], ["r"]),
+        helper.make_node("Cast", ["r"], ["z"], to=elem),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"a": a, "b": b},
+        {"p": np.bool_, "r": np.bool_, "z": dtype},
+    )
+
+
+@pytest.mark.parametrize(
+    "a_shape,b_shape,m_shape",
+    [
+        ((5, 7), (), (7,)),
+        ((5, 7), (5, 1), (1, 1)),
+        ((5, 1), (1, 7), (5, 7)),
+        ((2, 3, 4, 5), (4, 1), (3, 1, 1)),
+        ((1,), (1,), ()),
+    ],
+    ids=str,
+)
+def test_broadcast(model_runner, rocmlir_fusion, a_shape, b_shape, m_shape):
+    rng = np.random.default_rng(2)
+    out = np.broadcast_shapes(a_shape, b_shape, m_shape)
+    a = rng.integers(-2, 3, a_shape).astype(np.float32)
+    b = np.asarray(rng.integers(-2, 3, b_shape), np.float32)
+    m = np.asarray(rng.integers(0, 2, m_shape), np.bool_)
+    c = rng.random(out, np.float32)
+    nodes = [
+        helper.make_node("Less", ["a", "b"], ["p"]),
+        helper.make_node("Or", ["p", "m"], ["q"]),
+        helper.make_node("Where", ["q", "c", "a"], ["z"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"a": a, "b": b, "m": m, "c": c},
+        {"z": np.float32},
     )

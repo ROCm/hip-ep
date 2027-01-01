@@ -21,6 +21,12 @@ void inlineRocMlirElementwise(RocMlirElementwiseOp op, RewriterBase &rewriter);
 RocMlirElementwiseOp groupIntoRocMlirElementwise(ArrayRef<Operation *> ops,
                                                  RewriterBase &rewriter);
 
+// Once every anchor of `block` has its kernel: groups the ops that give an
+// ONNX BOOL (ui8) with the pointwise ops around them, where that saves a
+// launch. Such a group takes in the modules that are left, each one whole;
+// the other modules stay as they are.
+void regroupWithByteBool(Block &block, RewriterBase &rewriter);
+
 } // namespace mlir::hip
 
 #endif // HIP_DIALECT_TRANSFORMS_ROCMLIRELEMENTWISE_H
