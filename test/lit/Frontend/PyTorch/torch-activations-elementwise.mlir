@@ -164,9 +164,7 @@ func.func @maximum_i64(%a: !torch.vtensor<[4],si64>, %b: !torch.vtensor<[4],si64
 
 // CHECK-LABEL: func.func @maximum_i64(
 // CHECK-SAME: %{{.*}}: !hip.context, %[[A:.*]]: tensor<4xi64>, %[[B:.*]]: tensor<4xi64>) -> tensor<4xi64>
-// max(a, b) = a < b ? b : a
-// CHECK: %[[M:.*]] = hip.less({{.*}}) ins(%[[A]], %[[B]] : tensor<4xi64>, tensor<4xi64>) outs({{.*}}) : tensor<4xi1>
-// CHECK: %[[R:.*]] = hip.where({{.*}}) ins(%[[M]], %[[B]], %[[A]] : tensor<4xi1>, tensor<4xi64>, tensor<4xi64>) outs({{.*}}) : tensor<4xi64>
+// CHECK: %[[R:.*]] = hip.max({{.*}}) ins(%[[A]], %[[B]] : tensor<4xi64>, tensor<4xi64>) outs({{.*}} : tensor<4xi64>)
 // CHECK: return %[[R]] : tensor<4xi64>
 // CHECK-NOT: torch.
 
@@ -180,9 +178,7 @@ func.func @minimum_i64(%a: !torch.vtensor<[4],si64>, %b: !torch.vtensor<[4],si64
 
 // CHECK-LABEL: func.func @minimum_i64(
 // CHECK-SAME: %{{.*}}: !hip.context, %[[A:.*]]: tensor<4xi64>, %[[B:.*]]: tensor<4xi64>) -> tensor<4xi64>
-// min(a, b) = a < b ? a : b
-// CHECK: %[[M:.*]] = hip.less({{.*}}) ins(%[[A]], %[[B]] : tensor<4xi64>, tensor<4xi64>) outs({{.*}}) : tensor<4xi1>
-// CHECK: %[[R:.*]] = hip.where({{.*}}) ins(%[[M]], %[[A]], %[[B]] : tensor<4xi1>, tensor<4xi64>, tensor<4xi64>) outs({{.*}}) : tensor<4xi64>
+// CHECK: %[[R:.*]] = hip.min({{.*}}) ins(%[[A]], %[[B]] : tensor<4xi64>, tensor<4xi64>) outs({{.*}} : tensor<4xi64>)
 // CHECK: return %[[R]] : tensor<4xi64>
 // CHECK-NOT: torch.
 

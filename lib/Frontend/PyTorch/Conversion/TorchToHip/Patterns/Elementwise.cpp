@@ -218,21 +218,27 @@ class IntegerExtremumLowering : public OpConversionPattern<TorchOp> {
               "four");
     Value context = *ctxOrFailure;
     Location loc = op.getLoc();
-    auto maskType =
-        RankedTensorType::get(output.getShape(), rewriter.getI1Type());
     Value lhs = adaptor.getSelf(), rhs = adaptor.getOther();
     FailureOr<Value> init = broadcastEmpty(rewriter, loc, output, {lhs, rhs});
     if (failed(init))
       return rewriter.notifyMatchFailure(op, "incompatible broadcast shapes");
-    Value mask = hip::LessOp::create(
-                     rewriter, loc, context, lhs, rhs,
-                     emptyOf(rewriter, loc, *init, maskType.getElementType()))
-                     ->getResult(0);
-    Value result =
-        hip::WhereOp::create(rewriter, loc, context, mask, Maximum ? rhs : lhs,
-                             Maximum ? lhs : rhs, *init)
-            ->getResult(0);
-    rewriter.replaceOp(op, result);
+    using HipOp = std::conditional_t<Maximum, hip::MaxOp, hip::MinOp>;
+    auto result = HipOp::create(rewriter, loc, context, lhs, rhs, *init);
+    rewriter.replaceOp(op, result->getResult(0));
+    return success();
+  }
+};
+
+/// torch.min(a, b) and torch.max(a, b) are torch.minimum and torch.maximum.
+template <typename TorchOp, typename ExtremumOp>
+class BinaryMinMaxLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<ExtremumOp>(op, op.getType(), op.getSelf(),
+                                            op.getOther());
     return success();
   }
 };
@@ -767,8 +773,10 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
       TriluLowering<Torch::AtenTriuOp, true>,
       TriluLowering<Torch::AtenTrilOp, false>,
       IntegerExtremumLowering<Torch::AtenMaximumOp, true>,
-      IntegerExtremumLowering<Torch::AtenMinimumOp, false>, WhereLowering,
-      WhereScalarLowering<Torch::AtenWhereScalarOtherOp, true>,
+      IntegerExtremumLowering<Torch::AtenMinimumOp, false>,
+      BinaryMinMaxLowering<Torch::AtenMaxOtherOp, Torch::AtenMaximumOp>,
+      BinaryMinMaxLowering<Torch::AtenMinOtherOp, Torch::AtenMinimumOp>,
+      WhereLowering, WhereScalarLowering<Torch::AtenWhereScalarOtherOp, true>,
       WhereScalarLowering<Torch::AtenWhereScalarSelfOp, false>,
       BooleanNotLowering<Torch::AtenBitwiseNotOp>,
       BooleanNotLowering<Torch::AtenLogicalNotOp>,
