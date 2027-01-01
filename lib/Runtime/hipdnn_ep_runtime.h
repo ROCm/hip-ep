@@ -1023,6 +1023,17 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
                        double alpha, double post_scale, int64_t post_act,
                        double post_alpha, int64_t shape_class);
 
+// The fp32 form (hip_winograd_f23_conv_f32), with the same operands and
+// epilogue. It has no configuration, and it reads nothing around `input`, so
+// that need not be in a pool.
+int wrap_winograd_conv_f32(RuntimeState *state, int32_t op_state_slot,
+                           const void *input, const void *weights,
+                           const void *bias, const void *residual, void *output,
+                           int64_t N, int64_t C, int64_t H, int64_t W,
+                           int64_t K, int64_t act, double alpha,
+                           double post_scale, int64_t post_act,
+                           double post_alpha);
+
 // Fills `count` elements of `element_bytes` (1, 2 or 4) at `buffer` with the
 // low bits of `pattern`, on the state's stream. The generated IR calls it
 // before wrap_rocmlir for each kernel argument that rocMLIR marks

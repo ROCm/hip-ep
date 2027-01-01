@@ -31,6 +31,9 @@
 // only passes pooled
 // inputs, and the runtime allocates every pool with slack at both ends
 // (kPoolGuard in hipdnn_ep_runtime_state.cpp).
+//
+// wrap_winograd_conv_f32 does the same for the fp32 kernel, which has its own
+// store, one form and no input guard.
 
 namespace {
 
@@ -141,6 +144,81 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
     fprintf(stderr, "[REAL] wrap_winograd_conv: %s failed (%d%s)\n",
             what().c_str(), status,
             status == -2 ? ": no such instance for this GPU" : "");
+    return finish(status);
+  }
+  return 0;
+}
+
+int wrap_winograd_conv_f32(RuntimeState *state, int32_t op_state_slot,
+                           const void *input, const void *weights,
+                           const void *bias, const void *residual, void *output,
+                           int64_t N, int64_t C, int64_t H, int64_t W,
+                           int64_t K, int64_t act, double alpha,
+                           double post_scale, int64_t post_act,
+                           double post_alpha) {
+  auto finish = [&](int status) {
+    if (status != 0 && state)
+      hipdnn_ep_state_set_error_flag(state, status);
+    return status;
+  };
+  auto what = [&] {
+    char b[128];
+    snprintf(b, sizeof(b), "%lldx%lldx%lldx%lld->%lld f32 bias=%d res=%d",
+             (long long)N, (long long)C, (long long)H, (long long)W,
+             (long long)K, bias ? 1 : 0, residual ? 1 : 0);
+    return std::string(b);
+  };
+  OP_PROFILE("winograd_conv_f32", what, state);
+  if (!state || !input || !weights || !output || K <= 0 || C <= 0) {
+    fprintf(stderr, "[REAL] wrap_winograd_conv_f32: invalid argument\n");
+    return finish(-1);
+  }
+  auto *ws = WinogradConvState::get_op_state(state, op_state_slot);
+  if (!ws) {
+    fprintf(stderr, "[REAL] wrap_winograd_conv_f32: no op state in slot %d\n",
+            op_state_slot);
+    return finish(-1);
+  }
+  void *stream = hipdnn_ep_state_get_stream(state);
+  // 0: the kernel library picks the block shape, the same one for the store
+  // and the conv.
+  constexpr int kRowsByRule = 0, kWidthByRule = 0;
+  if (!ws->store) {
+    const int64_t bytes = hip_winograd_f23_store_bytes_f32(K, C, kRowsByRule);
+    void *store = nullptr;
+    if (bytes <= 0 ||
+        hipdnn_ep_state_device_alloc(
+            state, &store, static_cast<size_t>(bytes)) != hipSuccess) {
+      fprintf(
+          stderr,
+          "[REAL] wrap_winograd_conv_f32: filter store allocation failed\n");
+      return finish(-1);
+    }
+    int status = hip_winograd_f23_weight_transform_f32(stream, weights, store,
+                                                       K, C, kRowsByRule);
+    if (status != 0) {
+      (void)hipdnn_ep_state_device_free(state, store);
+      fprintf(stderr,
+              "[REAL] wrap_winograd_conv_f32: filter transform failed\n");
+      return finish(status);
+    }
+    ws->owner = state;
+    ws->store = store;
+  }
+
+  RUNTIME_DEBUG_LOG("[REAL] wrap_winograd_conv_f32(%s)\n", what().c_str());
+  int status = hip_winograd_f23_conv_f32(
+      stream, input, ws->store, bias, residual, output, N, C, H, W, K,
+      static_cast<int>(act), static_cast<float>(alpha),
+      static_cast<float>(post_scale),
+      post_act ? static_cast<float>(post_alpha) : 1.0f, kRowsByRule,
+      kWidthByRule);
+  if (status != 0) {
+    fprintf(stderr, "[REAL] wrap_winograd_conv_f32: %s failed (%d%s)\n",
+            what().c_str(), status,
+            status == -2   ? ": no fp32 instances for this GPU"
+            : status == -3 ? ": shape not supported"
+                           : "");
     return finish(status);
   }
   return 0;

@@ -1016,11 +1016,11 @@ def Hip_ConvTransposeOp : Hip_DpsOp_AutoReify<
 def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     "winograd_conv", /*traits=*/[OpStateOpInterface,
                                   AttrSizedOperandSegments]> {
-  let summary = "fp16 3x3 conv as one fused Winograd F(2x2, 3x3) kernel";
+  let summary = "3x3 conv as one fused Winograd F(2x2, 3x3) kernel";
   let description = [{
-    A 2D fp16 convolution with a 3x3 filter, stride 1, dilation 1, padding 1
+    A 2D fp16 or fp32 convolution with a 3x3 filter, stride 1, dilation 1, padding 1
     on every side and group 1, NCHW, computed by one fused Winograd F(2x2,
-    3x3) kernel (input transform, WMMA products, output transform). The
+    3x3) kernel (input transform, products, output transform). The
     optional per-channel bias and the activation run inside the kernel, after
     the conv.
 
@@ -1081,6 +1081,11 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     channels-last, [N, H / 2, W / 2, 4 C]: the 8 channels of a tile position
     are then one vector load. `hip-rocmlir-channels-last` sets it
     (winograd-view-load).
+
+    An fp32 conv runs one kernel with no configuration, so only the epilogue
+    attributes apply: every other attribute keeps its default (`waves` stays
+    0), and the input needs no guard bytes. The shape must be one the kernel
+    takes (`isF32Class`). A `residual` needs no bias.
 
     Attributes:
     - activation: "none", "relu" or "leaky_relu" (before the residual add)
@@ -1180,6 +1185,18 @@ def Hip_WinogradConvOp : Hip_DpsOp_AutoReify<
     static bool isLayoutClass(bool hasBias, int64_t k) {
       return hasBias && k % 8 == 0;
     }
+
+    /// The shapes the fp32 kernel takes: N = 1, C a multiple of 8, an even H
+    /// and W, W at least 4 and H * W below 2^27 (any K). The kernel checks the
+    /// same (hip_winograd_f23_conv_f32).
+    static bool isF32Class(int64_t n, int64_t c, int64_t h, int64_t w) {
+      return n == 1 && c % 8 == 0 && h % 2 == 0 && w % 2 == 0 && w >= 4 &&
+             h * w < (int64_t{1} << 27);
+    }
+
+    /// Whether this is an fp32 conv, which has no configuration, layout or
+    /// view form.
+    bool isF32();
 
     /// The conv input's [N, C, H, W], however `input` stores it
     /// (`input_nhwc`) and whichever view of `input` it is (`input_view`).

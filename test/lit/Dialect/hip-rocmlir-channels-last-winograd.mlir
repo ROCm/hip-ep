@@ -14,6 +14,7 @@
 // 2. graph_output - the result is also returned: unchanged
 // 3. odd_height   - the odd-class instances store channels-last too
 // 4. k_not_8      - K % 8 != 0, not in the class: unchanged
+// 5. fp32         - the fp32 kernel is channels-first only: unchanged, in and out
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
@@ -22,6 +23,9 @@
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv \
 // RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16" \
 // RUN:   | FileCheck %s --check-prefix=OFF
+// RUN: hip-mlir-opt %s --split-input-file \
+// RUN:   --hip-rocmlir-fusion="channels-last-min-spatial=16 channels-last-accel-types=f16,f32 channels-last-winograd-store=true" \
+// RUN:   | FileCheck %s --check-prefix=F32
 
 // OFF-NOT: output_nhwc
 
@@ -126,4 +130,32 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x72x84xf16>)
       {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
        dilations = [1, 1], group = 1 : i64} : tensor<1x32x72x84xf16>
   return %y : tensor<1x32x72x84xf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @main_graph
+// F32-LABEL: func.func @main_graph(%{{.*}}: !hip.context, %{{.*}}: tensor<1x64x72x84xf32>)
+// F32-NOT: put_nhwc
+// F32: hip.winograd_conv(%{{.*}}) ins(%{{.*}} : tensor<1x64x72x84xf32>, tensor<64x64x3x3xf32>) outs(%{{.*}} : tensor<1x64x72x84xf32>) {activation = "relu"} : tensor<1x64x72x84xf32>
+// F32-NOT: put_nhwc
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x72x84xf32>)
+    -> tensor<1x64x72x84xf32> {
+  %w0 = hip.constant {value = dense<0.5> : tensor<64x64x1x1xf32>} : tensor<64x64x1x1xf32>
+  %i0 = tensor.empty() : tensor<1x64x72x84xf32>
+  %c = hip.conv(%ctx) ins(%x, %w0 : tensor<1x64x72x84xf32>,
+      tensor<64x64x1x1xf32>) outs(%i0 : tensor<1x64x72x84xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf32>
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %i1 = tensor.empty() : tensor<1x64x72x84xf32>
+  %a = hip.winograd_conv(%ctx) ins(%c, %w : tensor<1x64x72x84xf32>,
+      tensor<64x64x3x3xf32>) outs(%i1 : tensor<1x64x72x84xf32>)
+      {activation = "relu"} : tensor<1x64x72x84xf32>
+  %i2 = tensor.empty() : tensor<1x64x72x84xf32>
+  %y = hip.conv(%ctx) ins(%a, %w0 : tensor<1x64x72x84xf32>,
+      tensor<64x64x1x1xf32>) outs(%i2 : tensor<1x64x72x84xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf32>
+  return %y : tensor<1x64x72x84xf32>
 }
