@@ -761,15 +761,14 @@ A kernel pays when all three conditions hold (`attentionKernelProfit`):
    the faster ones. f16 and bf16 always pass this condition.
 3. **Its elements are half precision, or its heads are narrow.** Both ways
    multiply `G * S * T * d` elements twice (`d` is the head dimension). The
-   kernel does it with a tile of 32 queries and 32 keys, because one
-   workgroup holds the scores of its tile, the running softmax and a part of
-   the output row in registers. Without matrix instructions, every element
-   of Q, K and V is then loaded once for each 32 products, where the two
-   products use tiles of 64 to 256. This loss is per product, so it grows with
-   `d`. The scores the kernel saves do not grow with `d`, and they cost less
-   on a GPU with more memory bandwidth for its compute. On an arch without
-   matrix instructions for f32, an f32 kernel pays when `d <= 128`, and when
-   `d <= 64` on gfx12.
+   kernel does it with a small tile, 32 or 64 queries and 32 keys, because
+   one workgroup holds the scores of its tile, the running softmax and a part
+   of the output row in registers. The two products use tiles of 64 to 256,
+   which load each element fewer times. This loss is per product, so it grows
+   with `d`. The scores the kernel saves do not grow with `d`. On an arch
+   without matrix instructions for f32, an f32 kernel pays up to a limit of
+   `d` that is measured per chip: 128 on gfx1151, 64 on gfx1200 and gfx1201,
+   48 on gfx1152 and gfx1170. Every other chip takes 64.
    A wider head still gets the kernel when its scores are larger than 1 GiB
    (`kMaxStoredScoreBytes`): the alternative holds the scores twice, before
    and after the softmax, and a device with little memory must not fail for
@@ -845,61 +844,85 @@ mean of the ratio over 19 models is 1.093, against 1.070 with every attention
 forced.
 
 The limit on the f32 head comes from models of one attention, whose inputs are
-the model inputs: the latency with the kernel, and as two products and a
-softmax. The ratio is as above. Every form has quick tuning, except that `*`
-marks a separate form with full tuning, which made it up to a third faster at
-the edge. Exhaustive tuning of the kernel was tried for `4, 4096, 4096, 96`,
-`1, 4096, 4096, 64` and `1, 16384, 16384, 512` on gfx1151 and gained nothing.
-gfx1201 has 32 compute units (`rock.num_cu`), one of them masked off.
+the model inputs. Each value is the latency as two products and a softmax over
+the latency with the kernel, so above 1 the kernel wins, as above. The fastest
+configuration found for each form counts. Without a mark, both forms were tuned
+in the large spaces (the kernel exhaustive, the products full). `*` marks a
+value where at least one form has quick tuning only. That matters near the
+limit: full tuning made the products up to 35% faster, and the kernel up to
+30% on gfx1200 and gfx1201, where a tile of 64 queries wins.
 
-| G, S, T, d | Scores | gfx1151 (ms) | Ratio | gfx1201 (ms) | Ratio |
+| G, S, T, d | gfx1151 | gfx1152 | gfx1170 | gfx1200 | gfx1201 |
 |---|---|---|---|---|---|
-| 6144, 64, 64, 30 | 96 MiB | - | - | 0.46, 1.08 | 2.35 |
-| 16, 1024, 1024, 32 | 64 MiB | 0.65, 2.55 | 3.94 | - | - |
-| 8, 4096, 4096, 32 | 512 MiB | 4.84, 14.6 | 3.02 | 2.45, 4.71 | 1.92 |
-| 8, 4096, 4096, 40 | 512 MiB | 6.58, 12.8 | 1.95 | 3.54, 4.68* | 1.32 |
-| 4, 1024, 1024, 64 | 16 MiB | 0.28, 0.29 | 1.05 | - | - |
-| 300, 196, 196, 64 | 44 MiB | - | - | 0.47, 0.51 | 1.07 |
-| 1, 4096, 4096, 64 | 64 MiB | 1.03, 2.59* | 2.52 | 0.68, 0.74 | 1.10 |
-| 16, 1024, 1024, 64 | 64 MiB | 1.00, 3.03 | 3.02 | 0.58, 0.72 | 1.25 |
-| 8, 2048, 2048, 64 | 128 MiB | 1.96, 4.29 | 2.19 | - | - |
-| 8, 1024, 4096, 64 | 128 MiB | 2.01, 4.83 | 2.41 | - | - |
-| 8, 4096, 1024, 64 | 128 MiB | 1.90, 4.47 | 2.36 | - | - |
-| 20, 1500, 1500, 64 | 172 MiB | 2.64, 3.71 | 1.40 | 1.33, 1.48* | 1.11 |
-| 2, 8192, 8192, 64 | 512 MiB | 7.60, 14.1 | 1.85 | - | - |
-| 8, 4096, 4096, 64 | 512 MiB | 7.48, 13.5 | 1.80 | 4.07, 4.79 | 1.18 |
-| 12, 4096, 4096, 64 | 768 MiB | 11.0, 19.4 | 1.77 | 5.98, 6.78* | 1.13 |
-| 1, 16384, 16384, 64 | 1024 MiB | 15.0, 29.6 | 1.97 | 8.44, 11.1 | 1.32 |
-| 8, 2048, 2048, 96 | 128 MiB | - | - | 2.17, 1.69 | 0.78 |
-| 4, 4096, 4096, 96 | 256 MiB | 6.87, 8.17* | 1.19 | 3.10, 2.83* | 0.91 |
-| 2, 2048, 2048, 128 | 32 MiB | 1.15, 2.74 | 2.38 | - | - |
-| 1, 4096, 4096, 128 | 64 MiB | 2.28, 2.85* | 1.25 | 1.43, 0.94 | 0.66 |
-| 8, 2048, 2048, 128 | 128 MiB | 4.09, 4.68* | 1.15 | 2.57, 1.71 | 0.66 |
-| 4, 4096, 4096, 128 | 256 MiB | 8.30, 9.54 | 1.15 | - | - |
-| 16, 2048, 2048, 128 | 256 MiB | 8.69, 10.3 | 1.18 | 4.84, 3.01 | 0.62 |
-| 1, 16384, 16384, 128 | 1024 MiB | 33.0, 33.8* | 1.02 | 20.1, 13.5 | 0.67 |
-| 8, 4096, 4096, 160 | 512 MiB | 25.9, 21.1 | 0.81 | - | - |
-| 1, 4096, 4096, 192 | 64 MiB | 4.14, 3.85 | 0.93 | 2.44, 1.27 | 0.52 |
-| 8, 2048, 2048, 192 | 128 MiB | 7.06, 5.43* | 0.77 | 4.06, 1.97 | 0.49 |
-| 1, 4096, 4096, 256 | 64 MiB | 4.20, 3.68 | 0.88 | 2.65, 1.36 | 0.51 |
-| 16, 1024, 1024, 256 | 64 MiB | 3.90, 3.72 | 0.95 | - | - |
-| 1, 4096, 16384, 256 | 256 MiB | 16.8, 15.2 | 0.91 | - | - |
-| 1, 8192, 8192, 256 | 256 MiB | 16.0, 10.9* | 0.68 | 10.2, 4.65 | 0.46 |
-| 2, 8192, 8192, 256 | 512 MiB | 30.7, 24.6 | 0.80 | 19.2, 9.09 | 0.47 |
-| 8, 4096, 4096, 256 | 512 MiB | 30.2, 22.9 | 0.76 | 18.6, 8.50 | 0.46 |
-| 1, 4096, 4096, 512 | 64 MiB | 9.88, 5.19 | 0.53 | 5.15, 1.72 | 0.33 |
-| 8, 2048, 2048, 512 | 128 MiB | 16.4, 9.04 | 0.55 | 9.59, 3.31 | 0.34 |
-| 1, 8192, 8192, 512 | 256 MiB | 34.7, 18.2 | 0.52 | - | - |
-| 4, 2048, 8192, 512 | 256 MiB | 34.8, 19.1 | 0.55 | - | - |
-| 1, 16384, 16384, 512 | 1024 MiB | 130.7, 69.8 | 0.53 | 73.9, 29.8 | 0.40 |
+| 6144, 64, 64, 30 | - | - | - | - | 2.35* |
+| 1, 4096, 4096, 32 | - | 1.35* | 1.61* | - | - |
+| 16, 1024, 1024, 32 | 3.94* | - | - | - | - |
+| 8, 2048, 2048, 32 | - | 1.26* | 1.47* | - | - |
+| 20, 1500, 1500, 32 | - | 1.20* | 1.62* | - | - |
+| 8, 4096, 4096, 32 | 3.02* | - | - | - | 1.92* |
+| 8, 4096, 4096, 40 | 1.95* | - | - | - | 1.32* |
+| 1, 4096, 4096, 48 | - | 1.14* | 1.23* | - | - |
+| 8, 2048, 2048, 48 | - | 0.99 | 1.28* | - | - |
+| 4, 1024, 1024, 64 | 1.05* | - | - | - | - |
+| 300, 196, 196, 64 | - | - | - | - | 1.07* |
+| 1, 4096, 4096, 64 | 2.53 | 1.01 | 0.98 | 1.64* | 1.10* |
+| 16, 1024, 1024, 64 | 3.02* | - | - | - | 1.25* |
+| 8, 2048, 2048, 64 | 2.19* | 0.88 | 0.95 | 1.33* | - |
+| 8, 4096, 1024, 64 | 2.36* | - | - | - | - |
+| 8, 1024, 4096, 64 | 2.41* | - | - | - | - |
+| 20, 1500, 1500, 64 | 1.40* | 0.77 | 1.10* | 1.33* | 1.11* |
+| 2, 8192, 8192, 64 | 1.85* | - | - | - | - |
+| 8, 4096, 4096, 64 | 1.80* | 0.97 | 0.94* | 1.38* | 1.18* |
+| 12, 4096, 4096, 64 | 1.77* | - | - | - | 1.13* |
+| 1, 16384, 16384, 64 | 1.97* | - | - | - | 1.32* |
+| 2, 4096, 4096, 96 | - | 0.58 | 0.73* | 1.08 | - |
+| 8, 2048, 2048, 96 | - | 0.58 | 0.62* | 0.94 | 0.86 |
+| 4, 4096, 4096, 96 | 1.19 | 0.56 | 0.68* | 1.02 | 0.92 |
+| 2, 2048, 2048, 128 | 2.38* | - | - | - | - |
+| 1, 4096, 4096, 128 | 1.25* | 0.73* | 0.72* | 1.10 | 0.72 |
+| 4, 2048, 4096, 128 | - | 0.64* | 0.70* | 0.99 | - |
+| 8, 2048, 2048, 128 | 1.15* | 0.63* | 0.60* | 0.89 | 0.73 |
+| 4, 4096, 4096, 128 | 1.15* | - | - | - | - |
+| 16, 2048, 2048, 128 | 1.18* | - | - | - | 0.68 |
+| 1, 16384, 16384, 128 | 1.02* | - | - | - | 0.87 |
+| 8, 256, 256, 160 | - | 0.63* | 0.71* | - | - |
+| 1, 4096, 4096, 160 | - | 0.50* | 0.23* | 0.67* | - |
+| 8, 2048, 2048, 160 | - | 0.45* | 0.21* | 0.68* | - |
+| 8, 4096, 4096, 160 | 0.81* | - | - | - | - |
+| 1, 4096, 4096, 192 | 0.93* | - | - | - | 0.52* |
+| 8, 2048, 2048, 192 | 0.77* | - | - | - | 0.49* |
+| 1, 4096, 4096, 256 | 0.88* | 0.49* | 0.20* | 0.70* | 0.51* |
+| 16, 1024, 1024, 256 | 0.95* | - | - | - | - |
+| 8, 2048, 2048, 256 | - | 0.40* | 0.22* | 0.67* | - |
+| 1, 8192, 8192, 256 | 0.68* | - | - | - | 0.46* |
+| 1, 4096, 16384, 256 | 0.91* | - | - | - | - |
+| 2, 8192, 8192, 256 | 0.80* | - | - | - | 0.47* |
+| 8, 4096, 4096, 256 | 0.76* | - | - | - | 0.46* |
+| 1, 4096, 4096, 512 | 0.53* | 0.42* | 0.31* | 0.69* | 0.33* |
+| 8, 2048, 2048, 512 | 0.55* | - | - | - | 0.34* |
+| 1, 8192, 8192, 512 | 0.52* | - | - | - | - |
+| 4, 2048, 8192, 512 | 0.55* | - | - | - | - |
+| 1, 16384, 16384, 512 | 0.53* | - | - | - | 0.40* |
 
-On gfx1151 the kernel wins in every row with `d <= 128` and loses in every row
-with a wider head. On gfx1201 the same holds with the limit at 64. `S`, `T`
-and `G` do not move the limit, because both the cost of the small tile and the
-cost of the scores are proportional to `G * S * T`. With scores of 1 GiB the
-separate form had 2 GiB more memory in use. So had an image encoder with such an
-attention; in the matching decoder the peak did not grow, because its
-convolutions need as much.
+The limit is the largest `d` for which the kernel is not slower on average, for
+this `d` and every smaller one:
+
+- gfx1151: 128.
+- gfx1200: 64. At 96 and 128 the two forms are within 11% of each other, so
+  this limit has no sharp answer. An image encoder with three attentions of
+  `4, 4096, 4096, 96` is 4% faster without the kernels.
+- gfx1201: 64. All six shapes with `d` 96 and 128 lose with full tuning.
+- gfx1152 and gfx1170: 48. At 64 the kernel loses 5% on average, and up to 23%
+  on gfx1152 (`20, 1500, 1500`). The wins at 32 and 48 rest on quick tuning.
+
+The limit falls as the memory bandwidth for each compute unit rises: storing
+the scores then costs less. All other chips take 64, the value with the
+smallest worst case. On the measured chips, 64 costs at most about 30% for a
+shape on the wrong side of the limit, 128 up to 80%.
+
+With scores of 1 GiB the separate form had 2 GiB more memory in use. So had an
+image encoder with such an attention; in the matching decoder the peak did not
+grow, because its convolutions need as much.
 
 What is measured and what is not:
 
@@ -916,10 +939,11 @@ What is measured and what is not:
   with the compute units and the score boundary with the cache of another
   device; that bf16 behaves as f16; the query tile of 32, which tuning can
   change. These two boundaries were measured on no other device.
-- The f32 head limit was measured on gfx1151 and gfx1201 only. The other gfx12
-  chips take the value of gfx1201 and all others the value of gfx1151, which
-  declines fewer kernels. An arch with matrix instructions for f32 has no
-  limit, because nothing was measured there.
+- The f32 head limit was measured on the five chips of the table, with score
+  sizes that do not fit the cache of gfx1151 in most rows. On gfx1152 and
+  gfx1170, whose cache is 1 MiB, the rule also decides about much smaller
+  scores; only `8, 256, 256, 160` was measured there. An arch with matrix
+  instructions for f32 has no limit, because nothing was measured there.
 - The key count `T` is not in condition 1. The measured losers hold an
   attention over 577 keys or more; a kernel with few workgroups over few keys
   alone was not measured.

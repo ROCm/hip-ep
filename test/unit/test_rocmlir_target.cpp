@@ -80,8 +80,16 @@ void testMaxF32HeadDim() {
   using mlir::hip::getRocMlirMaxF32HeadDim;
   check(getRocMlirMaxF32HeadDim(context, "gfx1151") == 128,
         "gfx1151 takes f32 attention kernels with heads up to 128");
-  check(getRocMlirMaxF32HeadDim(context, "gfx1201") == 64,
-        "gfx1201 takes f32 attention kernels with heads up to 64");
+  check(getRocMlirMaxF32HeadDim(context, "gfx1151:xnack-") == 128,
+        "target features do not change the limit");
+  for (const char *arch : {"gfx1200", "gfx1201"})
+    check(getRocMlirMaxF32HeadDim(context, arch) == 64,
+          "gfx1200 and gfx1201 take f32 attention kernels with heads up to 64");
+  for (const char *arch : {"gfx1152", "gfx1170"})
+    check(getRocMlirMaxF32HeadDim(context, arch) == 48,
+          "gfx1152 and gfx1170 take f32 attention kernels with heads up to 48");
+  check(getRocMlirMaxF32HeadDim(context, "gfx1150") == 64,
+        "a chip that was not measured takes the default");
   check(getRocMlirMaxF32HeadDim(context, "gfx942") == 0,
         "no limit on an arch with f32 matrix instructions");
 }

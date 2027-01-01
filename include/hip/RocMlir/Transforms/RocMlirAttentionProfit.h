@@ -83,7 +83,7 @@ struct AttentionKernelProfit {
 ///        headDim <= maxF32HeadDim,
 ///      or the scores are too large to store (kMaxStoredScoreBytes). Both
 ///      alternatives multiply G * S * T * headDim elements twice; the kernel
-///      does it with a query tile of 32, the products with larger tiles that
+///      does it with a small tile, the products with larger tiles that
 ///      load each element fewer times. That loss grows with the head, and the
 ///      scores the kernel saves do not.
 AttentionKernelProfit attentionKernelProfit(const AttentionDesc &desc,

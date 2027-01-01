@@ -41,6 +41,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringSwitch.h"
 
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 // Headers only -- see loadHipRuntimeSymbol below for why the HIP runtime
@@ -478,11 +479,15 @@ int64_t getRocMlirMaxF32HeadDim(MLIRContext &context, StringRef arch) {
   Type f32 = Float32Type::get(&context);
   if (rock::getMatrixAccelKind(arch, f32, f32) != rock::MatrixAccelKind::None)
     return 0;
-  // Measured on gfx1201 (64) and gfx1151 (128). A GPU with more memory
-  // bandwidth for its compute gains less from the scores the kernel never
-  // stores. The other gfx12 chips take the value of gfx1201, all others the
-  // larger one, which declines fewer kernels.
-  return arch.starts_with("gfx12") ? 64 : 128;
+  // Measured per chip (docs/design/rocmlir-fusion.md). The limit is lower the
+  // more memory bandwidth a compute unit has, because the scores that the
+  // kernel never stores then cost less. The default, for the chips nobody
+  // measured, has the smallest worst case: on the measured chips 64 costs at
+  // most about 30% for a shape on the wrong side, 128 up to 80%.
+  return llvm::StringSwitch<int64_t>(arch.split(':').first)
+      .Case("gfx1151", 128)
+      .Cases({"gfx1152", "gfx1170"}, 48)
+      .Default(64);
 }
 
 std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
