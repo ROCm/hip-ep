@@ -36,6 +36,13 @@ bool winogradKernelSupportsArch(llvm::StringRef arch) {
   return llvm::is_contained(kGfx11, arch) || arch.starts_with("gfx12");
 }
 
+bool winogradF32KernelSupportsArch(llvm::StringRef arch) {
+  static constexpr llvm::StringLiteral kArchs[] = {
+      "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1170",
+      "gfx1171", "gfx1172", "gfx1200", "gfx1201"};
+  return llvm::is_contained(kArchs, arch);
+}
+
 WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
                                     int64_t c, int64_t k, int64_t h,
                                     int64_t w) {
@@ -84,9 +91,14 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
   Type i64 = IntegerType::get(ctx, 64);
   llvm::StringSet<> logged;
   unsigned convs = 0, inputNhwc = 0, outputNhwc = 0, inputView = 0;
+  int64_t f32Convs = 0, f32StoreBytes = 0;
   module.walk([&](WinogradConvOp op) {
-    if (op.isF32())
-      return; // one kernel, no configuration and no guard
+    if (op.isF32()) { // one kernel, no configuration and no guard
+      auto w = cast<ShapedType>(op.getWeights().getType());
+      ++f32Convs;
+      f32StoreBytes += winogradF32StoreBytes(w.getDimSize(1), w.getDimSize(0));
+      return;
+    }
     ++convs;
     inputNhwc += op.getInputNhwc() ? 1 : 0;
     outputNhwc += op.getOutputNhwc() ? 1 : 0;
@@ -136,6 +148,9 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
     *log << llvm::formatv("[winograd] layout: {0} convs, {1} input_nhwc, {2} "
                           "output_nhwc, {3} input_view\n",
                           convs, inputNhwc, outputNhwc, inputView);
+  if (log && f32Convs)
+    *log << llvm::formatv("[winograd] f32: {0} convs, filter stores {1} KiB\n",
+                          f32Convs, f32StoreBytes / 1024);
 }
 
 } // namespace mlir::hip

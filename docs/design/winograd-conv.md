@@ -304,7 +304,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201); empty or `0`: off; otherwise on wherever the kernels exist (gfx1170-gfx1172 and the other gfx12 parts: opt-in) |
+| `HIPDNN_EP_WINOGRAD` | one switch for fp16 and fp32 convs. Unset: on where the arch's parameter set says so (gfx1151, gfx1200, gfx1201 for fp16, no arch for fp32); empty or `0`: off; otherwise on wherever the kernels exist (fp16 also on gfx1170-gfx1172 and the other gfx12 parts, fp32 on gfx1150-gfx1153, gfx1170-gfx1172, gfx1200 and gfx1201) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
 On an arch without a fitted parameter set (gfx117x and gfx125x today) Winograd is
@@ -315,7 +315,7 @@ for a shape; the pass options (`layout-params`, `channels-last-gate`,
 `view-read`) do that in LIT.
 
 Winograd changes which convolutions run as rocMLIR kernels, so the artifact
-target gets a `+winograd` suffix.
+target gets a `+winograd` suffix, and `+wf32=<fit>` after it when fp32 is on.
 
 ## fp32 kernel
 
@@ -323,12 +323,14 @@ target gets a `+winograd` suffix.
 (`hip/winograd/winograd_conv_f32*.hip`) are the same F(2x2, 3x3) for fp32
 input, filter and output. They have no WMMA: the products are fp32
 multiply-adds. So the kernel exists for gfx1150-gfx1153, gfx1170-gfx1172, gfx1200
-and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153). Each
-slice has it once, compiled for the target of the slice: a gfx1151 runs the
-gfx11-generic code, which is not slower there than code compiled for gfx1151.
-gfx115x other than gfx1151 and gfx117x have 1024 VGPRs per SIMD, so a WGP runs
-two groups of the kernel at a time there, not three.
-Eight waves share one block of K rows and output tiles, and each
+and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153: there
+`HIPDNN_EP_WINOGRAD=1` turns on fp32 alone, and the artifact target gets
+`+wf32=<fit>` without `+winograd`). It is opt-in on all of them. On gfx115x other
+than gfx1151 and on gfx117x the gate is provisional, the list of gfx1151; nothing
+was measured there. These parts have 1024 VGPRs per SIMD, so a WGP runs two
+groups of the kernel at a time, not three. Each slice has the kernel once, compiled
+for the target of the slice: a gfx1151 runs the gfx11-generic code, which is not
+slower there than code compiled for gfx1151. Eight waves share one block of K rows and output tiles, and each
 wave owns two of the 16 transformed positions. The transformed filter and input
 are staged in LDS. The kernel has the same bias, activation and residual tail,
 and reads nothing outside the input, so it needs no guard bytes.
@@ -352,6 +354,74 @@ verifier takes the shapes listed above. A residual needs no bias. It lowers to
 the choice of the block to the kernel library. `hip-rocmlir-channels-last` keeps its
 input and output channels-first.
 
+Limits and accuracy:
+
+- H * W is below 2^27, because the kernel addresses 8 planes of the input with
+  32-bit byte offsets. C and K are at most 2^20, and one launch has fewer than
+  2^32 work items. The launcher returns -3 beyond that; the pass and the op
+  verifier check the image size.
+- The transforms are not scaled, unlike the fp16 ones: a transformed input is up
+  to 4 times the largest input and a transformed weight up to 2.25 times the
+  largest weight. So a product can overflow where the direct conv is finite, but
+  only for results near 1e37.
+- A tile mixes the 4x4 input values it reads. So one infinity or NaN in the
+  input can make all four outputs of such a tile NaN or infinite, where the
+  direct conv gives an infinity or, for an output whose window does not contain
+  the value, a finite number. A tile that does not read the value stays finite. The epilogue is the fp16 one: a
+  NaN stays NaN, ReLU of `-inf` is 0.
+- The filter transform runs in fp64 and rounds once. The unit test allows an
+  error of 2 ulp of the result plus `8 * 2^-24` times the sum of `|w| * |x|` of
+  the conv (the largest sum of the outputs that share the input tile); the
+  largest error seen is about 3 in place of the 8. The relative L2 error of a
+  case is at most 1e-5.
+
+`hip-winograd-conv` creates the op for fp32 convs with its option `f32`, which
+follows `HIPDNN_EP_WINOGRAD`. An fp32 conv must meet the conditions of
+"Eligibility, gate and rule" and these:
+
+- The shape is one the kernel takes, and the fp32 list of the parameter set
+  (`gateF32`) admits it. The lists are fitted against the tuned
+  direct conv on single convs whose shapes do not come from models (132 on
+  gfx1201 and gfx1151, 70 on gfx1200), and checked on 34 held-out shapes, on
+  gfx1151 also on 43 shapes of models. The direct conv keeps small images with
+  few channels, which give only a few WGPs a work group; this part is the same
+  for the three GPUs. It also keeps the largest filters where the filter store no
+  longer fits the last cache: above 768x768 on images above 48x48 on gfx1151 (above
+  1024x1024 already on smaller ones) and above 34x34 on gfx1200. gfx1200 is a
+  set of its own for this list alone, and its artifacts keep the family's key
+  (`+lp=gfx120x.<fit>`). A clause can
+  bound the tile padding (`F32TilePercent`: the tiles the kernel computes, in
+  percent of the tiles of the image; 119 at 18x18 with 64 filters), which follows
+  from the block. No set has such a clause yet.
+- The kernel pads K by at most a third (`f32MaxRowPadding` of the set).
+- No fusion of the direct conv is lost. A pointwise op that rocMLIR takes into
+  the conv kernel would be a kernel of its own next to the Winograd kernel, and
+  one more pass over a tensor can cost more than Winograd saves. Two rules
+  (structure only, no shape):
+  - Tail (`leavesFusableTail`): the one op that reads the result is not a
+    pointwise op outside the epilogue. It also counts behind single-reader ops
+    that only move elements: reshapes and transposes (a LeakyRelu behind a
+    DepthToSpace), and a crop or an upsample when
+    `hip-hoist-pointwise-over-views` would move the op onto the conv.
+  - Producer (`losesFusedProducer`): the input is not made by a pointwise op
+    that the conv alone reads and that rocMLIR would compute while it loads the
+    input. A pointwise op that the kernel in front takes does not count (the
+    epilogue of a Winograd conv, or an anchor, also behind the reshapes,
+    transposes and crop of a decomposed ConvTranspose), nor does one that is
+    stored anyway because its module has another reader or loads too much.
+
+The transformed filter takes 64 bytes per 3x3 filter on the padded K, on top of
+the weights.
+
+These values and rules are part of the artifact, which `fitF32` names in the
+target (`+wf32=<fit>`). `WinogradGateUnit` pins the values to the fit, so a
+change of one needs a new fit. The fp16 values have their own fit (`+lp=`).
+
+With `HIPDNN_EP_ROCMLIR_VERBOSE=1` the pass prints one line per function: how
+many fp32 3x3 convs it saw, how many it takes, and how many each check keeps on
+rocMLIR (the first one that refuses, in this order: shape, view input, sliced
+group, gate, K padding, tail, producer).
+
 ## Tests
 
 No switch forces an instance; the tests reach each one through the shape.
@@ -374,8 +444,7 @@ No switch forces an instance; the tests reach each one through the shape.
 
 ## Not covered
 
-- fp32 Winograd. The kernel and the op exist, see "fp32 kernel", but
-  `hip-winograd-conv` does not create the op for fp32 convs yet.
+- fp32 Winograd on another GPU than gfx115x, gfx117x and gfx120x.
 - Pointwise tails other than the residual form above (a broadcast add, a
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.

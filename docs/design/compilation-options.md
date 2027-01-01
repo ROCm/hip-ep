@@ -112,7 +112,7 @@ set.
 
 | Env var | Effect | Suffix |
 |---------|--------|--------|
-| `HIPDNN_EP_WINOGRAD` | Eligible fp16 3x3 convolutions run as Winograd kernels ([winograd-conv.md](winograd-conv.md)). | `+winograd+lp=<key>.<fit>` (the parameter set and its fit) |
+| `HIPDNN_EP_WINOGRAD` | Eligible fp16 and fp32 3x3 convolutions run as Winograd kernels ([winograd-conv.md](winograd-conv.md)). | `+winograd+lp=<key>.<fit>` (the parameter set and its fit); with fp32 on also `+wf32=<fit>` |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | The tensors between convolution kernels are stored channels-last ([rocmlir-channels-last.md](rocmlir-channels-last.md)). | `+cl=force:<n>` |
 
 The level-1 pass resolves both provider options once per session

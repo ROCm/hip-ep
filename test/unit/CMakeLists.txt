@@ -443,6 +443,10 @@ if(ENABLE_ROCMLIRTRITON)
       FOLDER "mlir/Test/Unit"
     )
   endforeach()
+  # The kernel library's own rule for the size of the fp32 filter store.
+  target_include_directories(test-winograd-gate PRIVATE
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/hip/winograd)
   # Registers the rocMLIR dialects, whose Triton headers need C++20.
   target_compile_features(test-rocmlir-problem-key PRIVATE cxx_std_20)
   target_compile_features(test-rocmlir-channels-last PRIVATE cxx_std_20)

@@ -46,7 +46,17 @@ enum class ConvFeature : uint8_t {
   Pixels,  // height * width
   Tiles,   // ceil(height / 2) * ceil(width / 2), the 2x2 output tiles
   Odd,     // 1 when height or width is odd, else 0
+  // The output tiles that the fp32 Winograd kernel computes, in percent of the
+  // tiles of the image, rounded up: 100 without padding
+  // (winogradF32PaddedTiles).
+  F32TilePercent,
 };
+
+/// The 2x2 output tiles that the fp32 Winograd kernel computes for a conv of
+/// this shape: its work groups take a fixed number of tiles from one list, and
+/// the last group is filled up. The number follows from outC by the rule of the
+/// kernel library (ConvLayoutParams.cpp).
+int64_t winogradF32PaddedTiles(const ConvShape &shape);
 
 inline int64_t convFeature(const ConvShape &shape, ConvFeature feature) {
   switch (feature) {
@@ -68,6 +78,10 @@ inline int64_t convFeature(const ConvShape &shape, ConvFeature feature) {
     return ((shape.height + 1) / 2) * ((shape.width + 1) / 2);
   case ConvFeature::Odd:
     return (shape.height % 2 != 0 || shape.width % 2 != 0) ? 1 : 0;
+  case ConvFeature::F32TilePercent: {
+    const int64_t tiles = convFeature(shape, ConvFeature::Tiles);
+    return (100 * winogradF32PaddedTiles(shape) + tiles - 1) / tiles;
+  }
   }
   return 0;
 }
