@@ -582,68 +582,6 @@ class RsqrtLowering : public OpConversionPattern<Torch::AtenRsqrtOp> {
   }
 };
 
-class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(Torch::AtenWhereSelfOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Value condition = adaptor.getCondition();
-    Value yes = adaptor.getSelf();
-    Value no = adaptor.getOther();
-    auto conditionType = dyn_cast<RankedTensorType>(condition.getType());
-    auto yesType = dyn_cast<RankedTensorType>(yes.getType());
-    auto noType = dyn_cast<RankedTensorType>(no.getType());
-    auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
-    if (!conditionType || !yesType || !noType || !resultType ||
-        resultType.getRank() > 8 ||
-        !conditionType.getElementType().isSignlessInteger(1))
-      return rewriter.notifyMatchFailure(
-          op, "requires ranked tensors and a Boolean mask");
-
-    Type element = resultType.getElementType();
-    if (yesType.getElementType() != element ||
-        noType.getElementType() != element ||
-        (!element.isF16() && !element.isF32() && !element.isBF16() &&
-         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)))
-      return rewriter.notifyMatchFailure(
-          op, "requires matching FP16, FP32, BF16, I32, or I64 values");
-
-    FailureOr<SmallVector<int64_t>> valueShape = hip::pytorch::inferBroadcast(
-        op.getLoc(), yesType.getShape(), noType.getShape());
-    FailureOr<SmallVector<int64_t>> resultShape = failure();
-    if (failed(valueShape) ||
-        failed(resultShape = hip::pytorch::inferBroadcast(
-                   op.getLoc(), *valueShape, conditionType.getShape())) ||
-        !hip::isResultTypeCompatibleWithInferredShape(resultType, *resultShape))
-      return rewriter.notifyMatchFailure(op,
-                                         "has incompatible broadcast shapes");
-
-    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
-    if (failed(ctxOrFailure))
-      return failure();
-    Value context = *ctxOrFailure;
-    Location loc = op.getLoc();
-    Value init;
-    if (resultType.hasStaticShape()) {
-      init = tensor::EmptyOp::create(rewriter, loc, *resultShape,
-                                     resultType.getElementType());
-    } else {
-      FailureOr<Value> empty = hip::createBroadcastEmptyTensor(
-          rewriter, loc, resultType, ValueRange{condition, yes, no});
-      if (failed(empty))
-        return rewriter.notifyMatchFailure(
-            op, "cannot size the dynamic broadcast result");
-      init = *empty;
-    }
-    auto selected =
-        hip::WhereOp::create(rewriter, loc, context, condition, yes, no, init);
-    rewriter.replaceOp(op, selected->getResult(0));
-    return success();
-  }
-};
-
 /// masked_fill(self, mask, value) = where(mask, value, self): one select kernel
 /// over a rank-0 constant that the kernel broadcasts, with no fill tensor.
 class MaskedFillScalarLowering
@@ -1221,7 +1159,7 @@ void hip::pytorch::populateArithmeticPatterns(RewritePatternSet &patterns,
                UnaryLowering<Torch::AtenTanhOp, hip::TanhOp>,
                UnaryLowering<Torch::AtenErfOp, hip::ErfOp>,
                UnaryLowering<Torch::AtenNegOp, hip::NegOp>, GeluLowering,
-               RsqrtLowering, WhereLowering, MaskedFillScalarLowering,
+               RsqrtLowering, MaskedFillScalarLowering,
                ModTensorLowering<Torch::AtenFmodTensorOp, 1>,
                ModTensorLowering<Torch::AtenRemainderTensorOp, 0>,
                DivFloorLowering, ScalarBasePowLowering<Torch::AtenPowScalarOp>,

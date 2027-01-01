@@ -102,7 +102,7 @@ func.func @nan_to_num(%x: !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[2,8],f32
 // -----
 
 // CHECK-LABEL: func.func @where_scalar_other
-// CHECK: hip.not
+// CHECK-NOT: hip.not
 // CHECK: hip.where
 // CHECK-NOT: torch.aten
 func.func @where_scalar_other(%m: !torch.vtensor<[2,8],i1>, %x: !torch.vtensor<[2,8],f32>) -> !torch.vtensor<[2,8],f32> {

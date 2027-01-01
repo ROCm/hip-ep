@@ -15,6 +15,10 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -616,6 +620,139 @@ class ScalarComparisonLowering : public OpConversionPattern<TorchOp> {
   }
 };
 
+/// Replaces `op` with one hip.where, which broadcasts all three operands.
+LogicalResult replaceWithWhere(Operation *op, Value condition, Value yes,
+                               Value no, const TypeConverter &converter,
+                               ConversionPatternRewriter &rewriter) {
+  auto conditionType = dyn_cast<RankedTensorType>(condition.getType());
+  auto yesType = dyn_cast<RankedTensorType>(yes.getType());
+  auto noType = dyn_cast<RankedTensorType>(no.getType());
+  auto resultType = converter.convertType<RankedTensorType>(op->getResult(0));
+  if (!conditionType || !yesType || !noType || !resultType ||
+      resultType.getRank() > 8 ||
+      !conditionType.getElementType().isSignlessInteger(1))
+    return rewriter.notifyMatchFailure(
+        op, "requires ranked tensors and a Boolean mask");
+
+  Type element = resultType.getElementType();
+  if (yesType.getElementType() != element ||
+      noType.getElementType() != element ||
+      (!element.isF16() && !element.isF32() && !element.isBF16() &&
+       !element.isSignlessInteger(32) && !element.isSignlessInteger(64)))
+    return rewriter.notifyMatchFailure(
+        op, "requires matching FP16, FP32, BF16, I32, or I64 values");
+
+  Location loc = op->getLoc();
+  FailureOr<SmallVector<int64_t>> valueShape =
+      hip::pytorch::inferBroadcast(loc, yesType.getShape(), noType.getShape());
+  FailureOr<SmallVector<int64_t>> resultShape = failure();
+  if (failed(valueShape) ||
+      failed(resultShape = hip::pytorch::inferBroadcast(
+                 loc, *valueShape, conditionType.getShape())) ||
+      !hip::isResultTypeCompatibleWithInferredShape(resultType, *resultShape))
+    return rewriter.notifyMatchFailure(op, "has incompatible broadcast shapes");
+
+  FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+  if (failed(ctxOrFailure))
+    return failure();
+  Value init;
+  if (resultType.hasStaticShape()) {
+    init = tensor::EmptyOp::create(rewriter, loc, *resultShape, element);
+  } else {
+    FailureOr<Value> empty = hip::createBroadcastEmptyTensor(
+        rewriter, loc, resultType, ValueRange{condition, yes, no});
+    if (failed(empty))
+      return rewriter.notifyMatchFailure(
+          op, "cannot size the dynamic broadcast result");
+    init = *empty;
+  }
+  auto selected = hip::WhereOp::create(rewriter, loc, *ctxOrFailure, condition,
+                                       yes, no, init);
+  rewriter.replaceOp(op, selected->getResult(0));
+  return success();
+}
+
+class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenWhereSelfOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    return replaceWithWhere(op, adaptor.getCondition(), adaptor.getSelf(),
+                            adaptor.getOther(), *getTypeConverter(), rewriter);
+  }
+};
+
+/// The constant `scalar` in `element`, or null when PyTorch refuses it or
+/// hip.where cannot hold it.
+TypedAttr convertWhereScalar(Value scalar, Type element) {
+  // The importer writes a Python bool as aten.Int.bool of the constant.
+  if (auto toInt = scalar.getDefiningOp<Torch::AtenIntBoolOp>())
+    scalar = toInt.getA();
+  std::optional<int64_t> integer;
+  int64_t intValue;
+  bool boolValue;
+  double real;
+  if (matchPattern(scalar, Torch::m_TorchConstantInt(&intValue)))
+    integer = intValue;
+  else if (matchPattern(scalar, Torch::m_TorchConstantBool(&boolValue)))
+    integer = boolValue;
+  else if (!matchPattern(scalar, Torch::m_TorchConstantFloat(&real)))
+    return {};
+
+  if (element.isSignlessInteger(32) || element.isSignlessInteger(64)) {
+    if (!integer || !llvm::isIntN(element.getIntOrFloatBitWidth(), *integer))
+      return {};
+    return IntegerAttr::get(element, *integer);
+  }
+  if (!element.isF32() && !element.isF16() && !element.isBF16())
+    return {};
+  if (!integer && element.isF32() && std::isfinite(real) &&
+      std::abs(real) > std::numeric_limits<float>::max())
+    return {};
+  // ATen rounds through FP32, and lets FP16 and BF16 overflow to infinity.
+  bool lost;
+  APFloat value =
+      integer ? APFloat(static_cast<float>(*integer)) : APFloat(real);
+  value.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
+  value.convert(cast<FloatType>(element).getFloatSemantics(),
+                APFloat::rmNearestTiesToEven, &lost);
+  return FloatAttr::get(element, value);
+}
+
+/// where(c, x, s) and where(c, s, x) with a Python scalar s.
+template <typename TorchOp, bool ScalarOther>
+class WhereScalarLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    const TypeConverter &converter = *this->getTypeConverter();
+    auto resultType =
+        converter.template convertType<RankedTensorType>(op.getResult());
+    if (!resultType)
+      return rewriter.notifyMatchFailure(op, "requires a ranked result");
+    TypedAttr value =
+        convertWhereScalar(ScalarOther ? op.getOther() : op.getSelf(),
+                           resultType.getElementType());
+    if (!value)
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant scalar that fits an FP16, FP32, BF16, I32, "
+              "or I64 result");
+    auto scalarType = RankedTensorType::get({}, resultType.getElementType());
+    Value scalar =
+        hip::ConstantOp::create(rewriter, op.getLoc(), scalarType,
+                                DenseElementsAttr::get(scalarType, value))
+            ->getResult(0);
+    Value yes = ScalarOther ? adaptor.getSelf() : scalar;
+    Value no = ScalarOther ? scalar : adaptor.getOther();
+    return replaceWithWhere(op, adaptor.getCondition(), yes, no, converter,
+                            rewriter);
+  }
+};
+
 } // namespace
 
 namespace mlir::hip::pytorch {
@@ -630,7 +767,9 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
       TriluLowering<Torch::AtenTriuOp, true>,
       TriluLowering<Torch::AtenTrilOp, false>,
       IntegerExtremumLowering<Torch::AtenMaximumOp, true>,
-      IntegerExtremumLowering<Torch::AtenMinimumOp, false>,
+      IntegerExtremumLowering<Torch::AtenMinimumOp, false>, WhereLowering,
+      WhereScalarLowering<Torch::AtenWhereScalarOtherOp, true>,
+      WhereScalarLowering<Torch::AtenWhereScalarSelfOp, false>,
       BooleanNotLowering<Torch::AtenBitwiseNotOp>,
       BooleanNotLowering<Torch::AtenLogicalNotOp>,
       BooleanBinaryLowering<Torch::AtenLogicalOrOp, hip::OrOp>,
