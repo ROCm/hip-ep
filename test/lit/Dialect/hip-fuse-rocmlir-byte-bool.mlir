@@ -277,3 +277,32 @@ func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4xf32>,
       outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
   return %r, %w : tensor<1x4xui8>, tensor<3x4xui8>
 }
+
+// -----
+
+// %n is above the group and smaller than it, and the graph returns it. The
+// kernel cannot store it next to the larger result, so it stays outside.
+
+// CHECK-LABEL: func.func @mlir_less_less_and_0
+// CHECK-SAME: tensor<4x1xf32>
+// CHECK-SAME: -> tensor<4x4xui8>
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[N:.*]] = hip.neg
+// CHECK: %[[R:.*]] = hip.rocmlir(%{{.*}}) @mlir_less_less_and_0
+// CHECK: return %[[R]], %[[N]]
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<4x4xf32>,
+                      %y: tensor<4x4xf32>, %b: tensor<4x1xf32>)
+    -> (tensor<4x4xui8>, tensor<4x1xf32>) {
+  %be = tensor.empty() : tensor<4x4xui8>
+  %e = tensor.empty() : tensor<4x1xf32>
+  %p = hip.less(%ctx) ins(%x, %y : tensor<4x4xf32>, tensor<4x4xf32>)
+      outs(%be : tensor<4x4xui8>) : tensor<4x4xui8>
+  %n = hip.neg(%ctx) ins(%b : tensor<4x1xf32>)
+      outs(%e : tensor<4x1xf32>) : tensor<4x1xf32>
+  %q = hip.less(%ctx) ins(%n, %x : tensor<4x1xf32>, tensor<4x4xf32>)
+      outs(%be : tensor<4x4xui8>) : tensor<4x4xui8>
+  %r = hip.and(%ctx) ins(%p, %q : tensor<4x4xui8>, tensor<4x4xui8>)
+      outs(%be : tensor<4x4xui8>) : tensor<4x4xui8>
+  return %r, %n : tensor<4x4xui8>, tensor<4x1xf32>
+}

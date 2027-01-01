@@ -80,9 +80,12 @@ def test_neg(model_runner, rocmlir_fusion, dtype, shape):
     )
 
 
-# No fp32 subnormal: a rocMLIR kernel reads one as 0.
+# The smallest and the largest fp32 subnormal, and one between them.
+SUBNORMAL = [1.4e-45, 1e-40, 1.1754942e-38]
 SPECIAL = {
-    np.float32: [0.0, -0.0, 1.0, -1.0, np.nan, np.inf, -np.inf, 2e-38, 3.5],
+    np.float32: [0.0, -0.0, 1.0, -1.0, np.nan, np.inf, -np.inf, 2e-38, 3.5]
+    + SUBNORMAL
+    + [-value for value in SUBNORMAL],
     np.float16: [0.0, -0.0, 1.0, -1.0, np.nan, np.inf, -np.inf, 6e-8, 3.5],
     np.int32: [0, 1, -1, 7, 256, 2**31 - 1, -(2**31)],
     np.int16: [0, 1, -1, 7, 256, 2**15 - 1, -(2**15)],
@@ -259,3 +262,39 @@ def test_uint8_compare_also_condition(model_runner, rocmlir_fusion, op, conditio
         _check(*arguments, left=1)
     except Fail:
         pytest.xfail("hip.less has no uint8 kernel")
+
+
+@pytest.mark.parametrize("before", ["Add", "Mul"])
+@pytest.mark.parametrize("op", ["Equal", "Less", "Greater", "Cast"])
+def test_subnormal_result(model_runner, rocmlir_fusion, op, before):
+    """An fp32 subnormal that the kernel computes counts in the mask after it."""
+    a, b = _pairs(np.float32)
+    finite = np.isfinite(a) & np.isfinite(b)
+    a, b = a[finite], b[finite]
+    if before == "Mul":
+        # The product of a normal number and 2^-20 or so is subnormal.
+        b = np.where(np.arange(len(b)) % 2 == 0, np.float32(2**-20), b)
+        a = np.where(np.arange(len(a)) % 4 == 0, np.float32(2**-120), a)
+    zero = np.zeros_like(a)
+    bool_ = helper.np_dtype_to_tensor_dtype(np.dtype(np.bool_))
+    mask = (
+        helper.make_node("Cast", ["s"], ["p"], to=bool_)
+        if op == "Cast"
+        else helper.make_node(op, ["s", "zero"], ["p"])
+    )
+    nodes = [
+        helper.make_node(before, ["a", "b"], ["s"]),
+        mask,
+        helper.make_node("Where", ["p", "c", "d"], ["z"]),
+    ]
+    c = np.arange(1, len(a) + 1, dtype=np.float32)
+    feeds = {"a": a, "b": b, "c": c, "d": -c}
+    if op != "Cast":
+        feeds["zero"] = zero
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        feeds,
+        {"s": np.float32, "p": np.bool_, "z": np.float32},
+    )

@@ -568,7 +568,9 @@ not at all. It is not made when a group and a module would feed each other, so
 no module loses its kernel to it. The kernel views a `ui8` argument that is a
 Where condition as `i8`. A UINT8 tensor has the type of a BOOL and can be such a
 condition, so a group in which a less or a cast by value reads one too is not
-made either.
+made either. rocMLIR flushes fp32 subnormals to zero by default, which would
+make `1e-40 == 0` true. A kernel with one of these ops keeps them, as the HIP
+kernels do; every other kernel is compiled as before.
 
 rocMLIR tiles an elementwise kernel over its flattened output, so a transpose
 that moves the innermost dimension makes one side of the kernel access memory
