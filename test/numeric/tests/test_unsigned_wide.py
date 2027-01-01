@@ -314,6 +314,14 @@ MOVES = {
         {},
         {"s": _i64(2, 6)},
     ),
+    "constant_of_shape_runtime": (
+        [
+            _node("ConstantOfShape", ["s"], ["c"], value="FILL"),
+            _node("Concat", ["X", "c"], ["Y"], axis=0),
+        ],
+        (4, 6),
+        {"s": _i64(2, 6)},
+    ),
     "resize_nearest_up": (
         [_node("Resize", ["X", "", "f"], ["Y"], **_ASYMMETRIC)],
         (1, 2, 4, 6),
@@ -327,6 +335,7 @@ MOVES = {
         {"f": np.array([1, 1, 0.5, 0.5], np.float32)},
     ),
     "cast_same_type": ([_node("Cast", ["X"], ["Y"], to="SAME")], (4, 6)),
+    "cast_like_same_type": ([_node("CastLike", ["X", "K"], ["Y"])], (4, 6)),
     "equal": ([_node("Equal", ["X", "B"], ["Y"])], (4, 6)),
     "nonzero": ([_node("NonZero", ["X"], ["Y"])], (4, 6)),
     "chain": (
@@ -437,6 +446,29 @@ def test_scatter_reduction(model_runner, dtype):
         opset=18,
     )
     _check_refused(model_runner, model, {"A": a})
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_onehot_indices(model_runner, capfd, dtype):
+    """The kernel would read the largest index as -1 and set the last class."""
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend")
+    elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    model = make_model_from_nodes(
+        [_node("OneHot", ["i", "d", "v"], ["Y"])],
+        [helper.make_tensor_value_info("i", elem, [3])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [3, 4])],
+        initializers=[
+            numpy_helper.from_array(np.array(4, np.int64), "d"),
+            numpy_helper.from_array(np.array([0, 1], np.float32), "v"),
+        ],
+        opset=18,
+    )
+    # ONNX Runtime CPU may have no kernel either, hence the second text.
+    with pytest.raises(Exception, match="fallback|is not set"):
+        _session(backend, model, fallback=False)
+    assert "no GPU kernel for 'onnx.OneHot'" in capfd.readouterr().err
 
 
 def _control_flow(kind, dtype):

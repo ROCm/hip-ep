@@ -85,3 +85,34 @@ func.func @region(%c: tensor<ui8>, %a: tensor<4xi64>) -> tensor<4xi64> {
   }) : (tensor<ui8>) -> tensor<4xi64>
   return %r : tensor<4xi64>
 }
+
+// -----
+
+// Values of OneHot are copied. CastLike to the same type forwards its input.
+// CHECK-LABEL: func.func @onehot_values
+// CHECK: onnx.OneHot
+// CHECK: onnx.CastLike
+func.func @onehot_values(%i: tensor<3xi64>, %d: tensor<i64>, %v: tensor<2xui32>)
+    -> tensor<3x4xui32> {
+  %0 = "onnx.OneHot"(%i, %d, %v) : (tensor<3xi64>, tensor<i64>, tensor<2xui32>) -> tensor<3x4xui32>
+  %1 = "onnx.CastLike"(%0, %v) : (tensor<3x4xui32>, tensor<2xui32>) -> tensor<3x4xui32>
+  return %1 : tensor<3x4xui32>
+}
+
+// -----
+
+// The kernel would read the index 4294967295 as -1, the last class.
+func.func @onehot_indices(%i: tensor<3xui32>, %d: tensor<i64>, %v: tensor<2xf32>)
+    -> tensor<3x4xf32> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.OneHot' on element type 'ui32'}}
+  %0 = "onnx.OneHot"(%i, %d, %v) : (tensor<3xui32>, tensor<i64>, tensor<2xf32>) -> tensor<3x4xf32>
+  return %0 : tensor<3x4xf32>
+}
+
+// -----
+
+func.func @castlike_converts(%a: tensor<4xi32>, %b: tensor<1xui32>) -> tensor<4xui32> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.CastLike' on element type 'ui32'}}
+  %0 = "onnx.CastLike"(%a, %b) : (tensor<4xi32>, tensor<1xui32>) -> tensor<4xui32>
+  return %0 : tensor<4xui32>
+}

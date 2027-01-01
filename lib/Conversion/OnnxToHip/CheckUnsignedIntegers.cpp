@@ -44,9 +44,14 @@ bool takesWideUnsigned(Operation *op) {
     return stringIs("reduction", "none");
   if (name == "onnx.Resize")
     return stringIs("mode", "nearest");
-  if (name == "onnx.Cast")
+  if (name == "onnx.Cast" || name == "onnx.CastLike")
     return getElementTypeOrSelf(op->getOperand(0).getType()) ==
            getElementTypeOrSelf(op->getResult(0).getType());
+  // The values are copied, but the kernel reads an index or the depth as a
+  // signed integer: the largest uint32 index would pick the last class.
+  if (name == "onnx.OneHot")
+    return !isWideUnsigned(op->getOperand(0).getType()) &&
+           !isWideUnsigned(op->getOperand(1).getType());
   // These pass a value on; the walk checks each op of their bodies.
   if (name == "onnx.If" || name == "onnx.Loop" || name == "onnx.Scan" ||
       name == "onnx.Yield")
@@ -62,8 +67,7 @@ bool takesWideUnsigned(Operation *op) {
               "onnx.Tile", "onnx.DepthToSpace", "onnx.SpaceToDepth"},
              true)
       .Cases({"onnx.Gather", "onnx.GatherElements", "onnx.GatherND",
-              "onnx.Compress", "onnx.Where", "onnx.OneHot", "onnx.Trilu",
-              "onnx.Pad"},
+              "onnx.Compress", "onnx.Where", "onnx.Trilu", "onnx.Pad"},
              true)
       .Cases({"onnx.Shape", "onnx.Size"}, true)
       .Cases({"onnx.BitwiseAnd", "onnx.BitwiseOr", "onnx.BitwiseXor",

@@ -386,10 +386,9 @@ struct ConstantOfShapeWideUnsigned : public mlir::RewritePattern {
     for (int64_t i : llvm::seq<int64_t>(resultType.getRank())) {
       if (!resultType.isDynamicDim(i))
         continue;
-      mlir::Value index =
-          mlir::arith::ConstantIndexOp::create(rewriter, loc, i);
+      // The shape can be in device memory, so read it with a sync.
       mlir::Value size =
-          mlir::tensor::ExtractOp::create(rewriter, loc, shape, index);
+          readbackShapeEntryToHost(rewriter, loc, *ctx, shape, i);
       dynSizes.push_back(mlir::arith::IndexCastOp::create(
           rewriter, loc, rewriter.getIndexType(), size));
     }

@@ -660,17 +660,6 @@ bool CompilerDriver::runMLIRPasses(
     COMPILER_DEBUG_LOG("Running ONNX->HIP->LLVM->Interface passes\n");
   }
 
-  // Before any pipeline, also one of HIPDNN_EP_PIPELINE: a uint32 or uint64 op
-  // without an exact kernel would give wrong values.
-  if (!hipInput) {
-    mlir::PassManager checkPm(module.getContext());
-    checkPm.addPass(mlir::hip::createOnnxCheckUnsignedIntegersPass());
-    if (mlir::failed(checkPm.run(module))) {
-      error_message = "the model has a uint32 or uint64 op with no GPU kernel";
-      return false;
-    }
-  }
-
   // Pipeline composition override: a downstream may replace the built-in
   // ONNX->HIP->LLVM order via the HIPDNN_EP_PIPELINE env var. The value is
   // either a registered pipeline name or a textual `builtin.module(...)`
@@ -686,6 +675,18 @@ bool CompilerDriver::runMLIRPasses(
   // EP DLL where std::getenv cannot see host-process env vars.
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
+
+  // The list of this check is what the built-in lowering computes exactly for
+  // uint32 and uint64. A replaced pipeline can have other kernels, so there the
+  // check is its own choice, by name: onnx-check-unsigned-integers.
+  if (!hipInput && !overridePipeline) {
+    mlir::PassManager checkPm(module.getContext());
+    checkPm.addPass(mlir::hip::createOnnxCheckUnsignedIntegersPass());
+    if (mlir::failed(checkPm.run(module))) {
+      error_message = "the model has a uint32 or uint64 op with no GPU kernel";
+      return false;
+    }
+  }
 
   // All built-in pipelines share the same pooling tail.
   mlir::hip::OnnxToHipPipelineOptions tailOpts;

@@ -56,6 +56,20 @@
 // REGISTERED-NOT: failed to parse pipeline
 // REGISTERED: did not produce an 'inference_compute'
 
+// The check of uint32 and uint64 ops covers the built-in lowering only, so an
+// override gets such an op.
+// RUN: env HIPDNN_EP_PIPELINE="builtin.module(func.func(canonicalize))" \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=UNSIGNED %s
+
+// UNSIGNED-NOT: no GPU kernel
+// UNSIGNED: did not produce an 'inference_compute'
+
+func.func @unsigned(%a: tensor<4xui32>, %b: tensor<4xui32>) -> tensor<4xui8> {
+  %0 = "onnx.Less"(%a, %b) : (tensor<4xui32>, tensor<4xui32>) -> tensor<4xui8>
+  return %0 : tensor<4xui8>
+}
+
 func.func @f(%arg0: i32) -> i32 {
   return %arg0 : i32
 }
