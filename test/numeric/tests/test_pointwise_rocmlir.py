@@ -11,35 +11,51 @@ read back that the ops are in one kernel and that the kernel compiled.
 
 import numpy as np
 import pytest
-from onnx import helper
+from onnx import helper, numpy_helper
 from onnxruntime.capi.onnxruntime_pybind11_state import Fail
 
 from framework.onnx_utils import make_model_from_nodes
 
 
-def _model(nodes, feeds, outputs):
-    """Every output has the shape that all inputs broadcast to."""
+def _model(nodes, feeds, outputs, initializers, out_shape):
+    """Every output has the shape `out_shape`, or else the one that all inputs
+    broadcast to."""
 
     def info(name, dtype, shape):
         elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
         return helper.make_tensor_value_info(name, elem, shape)
 
-    out_shape = np.broadcast_shapes(*(value.shape for value in feeds.values()))
+    if out_shape is None:
+        out_shape = np.broadcast_shapes(*(value.shape for value in feeds.values()))
     return make_model_from_nodes(
         nodes,
         [info(name, value.dtype, value.shape) for name, value in feeds.items()],
         [info(name, dtype, out_shape) for name, dtype in outputs.items()],
+        initializers=[
+            numpy_helper.from_array(np.array(value, np.int64), name)
+            for name, value in initializers.items()
+        ],
         opset=18,
     )
 
 
-def _check(model_runner, fusion, nodes, feeds, outputs, left=0, kernels=1):
-    """Exact results, `kernels` kernels, and `left` HIP ops outside them."""
+def _check(
+    model_runner,
+    fusion,
+    nodes,
+    feeds,
+    outputs,
+    left=0,
+    initializers=None,
+    out_shape=None,
+):
+    """Exact results, one kernel, and `left` HIP ops outside it."""
     if not fusion.active:
         pytest.skip("tests the kernels of the rocMLIR path")
     fusion.start()
     actual, expected = model_runner.run_sample(
-        _model(nodes, feeds, outputs), list(feeds.values())
+        _model(nodes, feeds, outputs, initializers or {}, out_shape),
+        list(feeds.values()),
     )
     for a, e in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(a, e, strict=True)
@@ -53,7 +69,7 @@ def _check(model_runner, fusion, nodes, feeds, outputs, left=0, kernels=1):
             if op.startswith("hip.") and op not in ("hip.constant", "hip.rocmlir")
         }
         assert sum(hip_ops.values()) == left, hip_ops
-        assert len(compiled.kernels) == kernels
+        assert len(compiled.kernels) == 1
 
 
 @pytest.mark.parametrize("shape", [(1,), (35,), (5, 7), (2, 3, 4, 5)], ids=str)
@@ -228,7 +244,9 @@ def test_broadcast(model_runner, rocmlir_fusion, a_shape, b_shape, m_shape):
 
 @pytest.mark.parametrize("conditions", ["x", "y", "xy"])
 @pytest.mark.parametrize("op", ["Equal", "Less", "Greater"])
-def test_uint8_compare_also_condition(model_runner, rocmlir_fusion, op, conditions):
+def test_uint8_compare_also_condition(
+    model_runner, rocmlir_fusion, capfd, op, conditions
+):
     """Real uint8 data that a compare and a Where condition read.
 
     A cast of a uint8 to BOOL is dropped as a cast to the same type, so the
@@ -261,6 +279,8 @@ def test_uint8_compare_also_condition(model_runner, rocmlir_fusion, op, conditio
     try:
         _check(*arguments, left=1)
     except Fail:
+        # Any other failure is an error.
+        assert "wrap_less: unsupported input data_type=ui8" in capfd.readouterr().err
         pytest.xfail("hip.less has no uint8 kernel")
 
 
@@ -297,4 +317,54 @@ def test_subnormal_result(model_runner, rocmlir_fusion, op, before):
         nodes,
         feeds,
         {"s": np.float32, "p": np.bool_, "z": np.float32},
+    )
+
+
+@pytest.mark.parametrize("op", ["And", "Or", "Not", "Equal"])
+def test_sliced_mask(model_runner, rocmlir_fusion, op):
+    """The kernel reads a mask through a slice, which it absorbs."""
+    rng = np.random.default_rng(3)
+    m = rng.integers(0, 2, (6, 8)).astype(np.bool_)
+    a = rng.random((3, 8), np.float32)
+    b = rng.random((3, 8), np.float32)
+    second = [] if op == "Not" else ["p"]
+    nodes = [
+        helper.make_node("Slice", ["m", "begin", "end"], ["s"]),
+        helper.make_node("Less", ["a", "b"], ["p"]),
+        helper.make_node(op, ["s", *second], ["q"]),
+        helper.make_node("And", ["q", "p"], ["r"]),
+        helper.make_node("Where", ["r", "a", "b"], ["z"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"m": m, "a": a, "b": b},
+        {"z": np.float32},
+        initializers={"begin": [2, 0], "end": [5, 8]},
+        out_shape=a.shape,
+    )
+
+
+def test_computed_broadcast(model_runner, rocmlir_fusion):
+    """The kernel computes a smaller value and broadcasts it into a compare."""
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(5, 7)).astype(np.float32)
+    y = rng.normal(size=(5, 7)).astype(np.float32)
+    b = rng.normal(size=(5, 1)).astype(np.float32)
+    c = rng.normal(size=(5, 1)).astype(np.float32)
+    nodes = [
+        helper.make_node("Less", ["x", "y"], ["p"]),
+        helper.make_node("Sub", ["b", "c"], ["n"]),
+        helper.make_node("Neg", ["n"], ["k"]),
+        helper.make_node("Less", ["k", "x"], ["q"]),
+        helper.make_node("And", ["p", "q"], ["r"]),
+        helper.make_node("Where", ["r", "x", "y"], ["z"]),
+    ]
+    _check(
+        model_runner,
+        rocmlir_fusion,
+        nodes,
+        {"x": x, "y": y, "b": b, "c": c},
+        {"z": np.float32},
     )
