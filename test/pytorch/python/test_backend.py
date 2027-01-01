@@ -16,6 +16,7 @@ import torch
 from pytorch_hip import HipepError, HipepUnsupportedError
 from pytorch_hip import _backend, _native
 from pytorch_hip._backend import (
+    _blob_hooks,
     _private_symbols,
     compile_region,
     import_mlir,
@@ -183,8 +184,8 @@ def test_import_rejects_input_mutation():
 def test_import_keeps_norms_whole(module, example, op):
     # A decomposed norm needs FP64 sums that hip-ep cannot run, so the importer
     # leaves the op for hip-ep to lower.
-    assembly, _ = import_mlir(module.eval(), (example,), keep_whole=KEEP_WHOLE)
-    text = assembly.decode()
+    graph, _ = import_mlir(module.eval(), (example,), keep_whole=KEEP_WHOLE)
+    text = graph.text.decode()
     assert op in text
     assert "var_mean" not in text and "f64" not in text
 
@@ -204,10 +205,87 @@ def test_import_accepts_a_list_of_weights():
             return x + torch.cat((self.q, self.k))
 
     # torch-mlir asserts on a list that holds only imported weights.
-    assembly, _ = import_mlir(
-        FusedBias().eval(), (torch.ones(6),), keep_whole=KEEP_WHOLE
-    )
-    assert "torch.aten.cat" in assembly.decode()
+    graph, _ = import_mlir(FusedBias().eval(), (torch.ones(6),), keep_whole=KEEP_WHOLE)
+    assert "torch.aten.cat" in graph.text.decode()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_import_passes_weights_beside_the_text():
+    linear = torch.nn.Linear(4, 3).eval()
+    graph, _ = import_mlir(linear, (torch.ones(2, 4),), keep_whole=KEEP_WHOLE)
+    text = graph.text.decode()
+    # The text names each weight and carries none of its bytes.
+    assert "dense_resource<hipep_blob_0>" in text
+    assert "dense_resource<hipep_blob_1>" in text
+    assert "torch_tensor" not in text and "dialect_resources" not in text
+    assert len(graph.blobs) == 2
+    by_size = {blob.numel(): blob for blob in graph.blobs}
+    assert torch.equal(by_size[12], linear.weight.detach())
+    assert torch.equal(by_size[3], linear.bias.detach())
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_a_weight_resolved_twice_keeps_one_resource_key():
+    from torch_mlir.ir import Context, InsertionPoint, Location, Module, Type
+    from torch_mlir.dialects import torch as torch_dialect
+
+    class FakeContext:
+        def tensor_to_vtensor_type(self, tensor):
+            return Type.parse(f"!torch.vtensor<{list(tensor.shape)},f32>")
+
+    class FakeImporter:
+        _cc = FakeContext()
+
+    weight = torch.arange(6.0).reshape(2, 3)
+    with Context() as context, Location.unknown():
+        torch_dialect.register_dialect(context)
+        module = Module.create()
+        hooks = _blob_hooks()
+        with InsertionPoint(module.body):
+            # A tied embedding and output head reach the hooks as two requests
+            # for one tensor. Parsing the key twice would give the second
+            # handle a uniquified key (hipep_blob_0_1), which then names no blob.
+            hooks.resolve_literal(FakeImporter(), weight, None)
+            hooks.resolve_literal(FakeImporter(), weight, None)
+        text = str(module)
+    assert len(hooks.blobs) == 1
+    assert text.count("dense_resource<hipep_blob_0>") == 2
+    assert "hipep_blob_0_" not in text
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_mlir") is None, reason="requires torch-mlir"
+)
+def test_views_of_one_storage_keep_their_own_blobs():
+    from torch_mlir.ir import Context, InsertionPoint, Location, Module, Type
+    from torch_mlir.dialects import torch as torch_dialect
+
+    class FakeContext:
+        def tensor_to_vtensor_type(self, tensor):
+            return Type.parse(f"!torch.vtensor<{list(tensor.shape)},f32>")
+
+    class FakeImporter:
+        _cc = FakeContext()
+
+    weight = torch.arange(9.0).reshape(3, 3)
+    # A transpose shares the pointer, dtype and shape; a lazy negation shares
+    # the storage and holds the unnegated values until it is resolved.
+    views = [weight, weight.t(), torch._neg_view(weight)]
+    with Context() as context, Location.unknown():
+        torch_dialect.register_dialect(context)
+        module = Module.create()
+        hooks = _blob_hooks()
+        with InsertionPoint(module.body):
+            for view in views:
+                hooks.resolve_literal(FakeImporter(), view, None)
+    assert len(hooks.blobs) == 3
+    for blob, view in zip(hooks.blobs, views):
+        assert torch.equal(blob, torch.resolve_neg(view))
+        assert blob.is_contiguous() and not blob.is_neg()
 
 
 @pytest.mark.skipif(
@@ -223,10 +301,8 @@ def test_import_accepts_a_non_persistent_buffer():
             return x + self.table
 
     # torch-mlir looks buffers up in the state dict, which omits this one.
-    assembly, _ = import_mlir(
-        Positions().eval(), (torch.ones(4),), keep_whole=KEEP_WHOLE
-    )
-    assert "torch.aten.add.Tensor" in assembly.decode()
+    graph, _ = import_mlir(Positions().eval(), (torch.ones(4),), keep_whole=KEEP_WHOLE)
+    assert "torch.aten.add.Tensor" in graph.text.decode()
 
 
 def _exported(module):
