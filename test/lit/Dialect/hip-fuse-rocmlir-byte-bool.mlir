@@ -124,3 +124,128 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<4xf32>,
       outs(%be : tensor<8xui8>) : tensor<8xui8>
   return %n, %p : tensor<4xf32>, tensor<8xui8>
 }
+
+// -----
+
+// A group with the compare would have the transpose of an input next to a
+// second result, which rocMLIR cannot store. The old module keeps its kernel.
+
+// CHECK-LABEL: func.func @mlir_add_sigmoid_0
+// CHECK-SAME: rock.nongemm
+// CHECK-LABEL: func.func @main_graph
+// CHECK-DAG: hip.transpose
+// CHECK-DAG: hip.rocmlir(%{{.*}}) @mlir_add_sigmoid_0
+// CHECK: hip.equal
+
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x8x8x4xf32>,
+                      %y: tensor<1x4x8x8xf32>, %z: tensor<1x4x8x8xf32>)
+    -> (tensor<1x4x8x8xf32>, tensor<1x4x8x8xui8>) {
+  %e = tensor.empty() : tensor<1x4x8x8xf32>
+  %be = tensor.empty() : tensor<1x4x8x8xui8>
+  %t = hip.transpose(%ctx) ins(%x : tensor<1x8x8x4xf32>)
+      outs(%e : tensor<1x4x8x8xf32>) {perm = [0, 3, 1, 2]}
+      : tensor<1x4x8x8xf32>
+  %a = hip.add(%ctx) ins(%y, %z : tensor<1x4x8x8xf32>, tensor<1x4x8x8xf32>)
+      outs(%e : tensor<1x4x8x8xf32>) -> tensor<1x4x8x8xf32>
+  %b = hip.sigmoid(%ctx) ins(%a : tensor<1x4x8x8xf32>)
+      outs(%e : tensor<1x4x8x8xf32>) : tensor<1x4x8x8xf32>
+  %c = hip.equal(%ctx)
+      ins(%t, %b : tensor<1x4x8x8xf32>, tensor<1x4x8x8xf32>)
+      outs(%be : tensor<1x4x8x8xui8>) : tensor<1x4x8x8xui8>
+  return %t, %c : tensor<1x4x8x8xf32>, tensor<1x4x8x8xui8>
+}
+
+// -----
+
+// %d is above the group, and the group reads its value a second time through the
+// expand. So %d stays outside, and the rest is a kernel.
+
+// CHECK-LABEL: func.func @mlir_less_and_or_0
+// CHECK-SAME: rock.nongemm
+// CHECK-LABEL: func.func @main_graph
+// CHECK: %[[D:.*]] = hip.less
+// CHECK: %[[W:.*]] = hip.expand
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_less_and_or_0
+
+func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4xf32>,
+                      %b: tensor<1x4xf32>, %s: tensor<2xi64>)
+    -> tensor<1x4xui8> {
+  %be = tensor.empty() : tensor<1x4xui8>
+  %l = hip.less(%ctx) ins(%a, %b : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %d = hip.less(%ctx) ins(%b, %a : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %w = hip.expand(%ctx) ins(%d, %s : tensor<1x4xui8>, tensor<2xi64>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %u = hip.and(%ctx) ins(%l, %w : tensor<1x4xui8>, tensor<1x4xui8>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %r = hip.or(%ctx) ins(%u, %d : tensor<1x4xui8>, tensor<1x4xui8>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  return %r : tensor<1x4xui8>
+}
+
+// -----
+
+// A group of the add, %n, the less and the not would feed the module {%g, %h,
+// %k} through %h, and read it through the slice of %k. Both cannot be kernels,
+// so the two modules keep theirs.
+
+// CHECK-DAG: func.func @mlir_add_sigmoid_{{[0-9]+}}(
+// CHECK-DAG: func.func @mlir_exp_mul_neg_{{[0-9]+}}(
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_add_sigmoid_
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_exp_mul_neg_
+// CHECK: hip.less
+// CHECK: hip.not
+
+func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4xf32>,
+                      %b: tensor<1x4xf32>, %x: tensor<3x4xf32>)
+    -> (tensor<3x4xf32>, tensor<1x4xui8>) {
+  %e = tensor.empty() : tensor<1x4xf32>
+  %f = tensor.empty() : tensor<3x4xf32>
+  %be = tensor.empty() : tensor<1x4xui8>
+  %m = hip.add(%ctx) ins(%a, %b : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%e : tensor<1x4xf32>) -> tensor<1x4xf32>
+  %n = hip.sigmoid(%ctx) ins(%m : tensor<1x4xf32>)
+      outs(%e : tensor<1x4xf32>) : tensor<1x4xf32>
+  %g = hip.exp(%ctx) ins(%x : tensor<3x4xf32>)
+      outs(%f : tensor<3x4xf32>) : tensor<3x4xf32>
+  %h = hip.mul(%ctx) ins(%g, %n : tensor<3x4xf32>, tensor<1x4xf32>)
+      outs(%f : tensor<3x4xf32>) -> tensor<3x4xf32>
+  %k = hip.neg(%ctx) ins(%g : tensor<3x4xf32>)
+      outs(%f : tensor<3x4xf32>) : tensor<3x4xf32>
+  %s = tensor.extract_slice %k[1, 0] [1, 4] [1, 1]
+      : tensor<3x4xf32> to tensor<1x4xf32>
+  %l = hip.less(%ctx) ins(%n, %s : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %r = hip.not(%ctx) ins(%l : tensor<1x4xui8>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  return %h, %r : tensor<3x4xf32>, tensor<1x4xui8>
+}
+
+// -----
+
+// An op above the group joins it also when it has another reader. Its value is
+// then a second result of the kernel.
+
+// CHECK-LABEL: func.func @mlir_less_less_or_0
+// CHECK-SAME: -> (tensor<1x4xui8>, tensor<1x4xui8>)
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.less
+// CHECK: hip.expand
+
+func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4xf32>,
+                      %b: tensor<1x4xf32>, %s: tensor<2xi64>)
+    -> (tensor<1x4xui8>, tensor<3x4xui8>) {
+  %be = tensor.empty() : tensor<1x4xui8>
+  %we = tensor.empty() : tensor<3x4xui8>
+  %l = hip.less(%ctx) ins(%a, %b : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %d = hip.less(%ctx) ins(%b, %a : tensor<1x4xf32>, tensor<1x4xf32>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  %w = hip.expand(%ctx) ins(%d, %s : tensor<1x4xui8>, tensor<2xi64>)
+      outs(%we : tensor<3x4xui8>) : tensor<3x4xui8>
+  %r = hip.or(%ctx) ins(%l, %d : tensor<1x4xui8>, tensor<1x4xui8>)
+      outs(%be : tensor<1x4xui8>) : tensor<1x4xui8>
+  return %r, %w : tensor<1x4xui8>, tensor<3x4xui8>
+}

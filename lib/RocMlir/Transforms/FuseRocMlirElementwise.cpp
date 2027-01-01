@@ -16,6 +16,7 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVectorExtras.h>
+#include <llvm/Support/Debug.h>
 #include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/IRMapping.h>
@@ -23,6 +24,8 @@
 #include <mlir/Interfaces/DestinationStyleOpInterface.h>
 
 #include <optional>
+
+#define DEBUG_TYPE "hip-fuse-rocmlir-elementwise"
 
 namespace mlir::hip {
 
@@ -134,7 +137,7 @@ struct Module {
 class ModulePlanner {
 public:
   // `byteBool`: see getRole. No anchor waits for an op any more, so such a
-  // module also takes every op above it that only the module reads.
+  // module also takes ops above it (canPull).
   explicit ModulePlanner(Block &block, bool byteBool = false)
       : block(block), byteBool(byteBool) {}
 
@@ -181,8 +184,17 @@ private:
       });
       candidates.erase(llvm::unique(candidates), candidates.end());
       for (Operation *candidate : candidates) {
-        if (module.ops.contains(candidate) ||
-            !(canJoin(candidate, module) || canPull(candidate, module)))
+        if (module.ops.contains(candidate))
+          continue;
+        // canJoin looks only at what the op reads, so an op above the module
+        // (any op with `byteBool`, else a dequantize, which canJoin refuses)
+        // has to pass canPull.
+        bool isAbove =
+            llvm::any_of(candidate->getUsers(), [&](Operation *user) {
+              return module.ops.contains(user);
+            });
+        bool joins = !(byteBool && isAbove) && canJoin(candidate, module);
+        if (!joins && !canPull(candidate, module))
           continue;
         module.insert(candidate);
         grew = true;
@@ -221,26 +233,59 @@ private:
 
   // R5: a dequantize that only the module reads joins it from above, as the
   // other side of a residual add does, so the kernel loads its 8-bit input.
+  // With `byteBool` any op above the module does. A compute op may also have
+  // other readers, which makes its value a module result.
   bool canPull(Operation *op, const Module &module) const {
     std::optional<Role> role = getRole(op, byteBool);
     if (!role || *role == Role::Quantize ||
-        (*role != Role::Dequantize && !byteBool) ||
-        !llvm::all_of(op->getUsers(), [&](Operation *user) {
-          return module.ops.contains(user);
-        }))
+        (*role != Role::Dequantize && !byteBool))
       return false;
-    // R3 holds for a pulled op as for one that joins.
-    ArrayRef<int64_t> shape =
-        cast<ShapedType>(op->getResult(0).getType()).getShape();
-    if (byteBool && llvm::any_of(op->getUsers(), [&](Operation *user) {
-          return getRole(user, byteBool) == Role::Compute &&
-                 cast<ShapedType>(user->getResult(0).getType()).getShape() !=
-                     shape;
+    if (module.readsOutside(op) &&
+        (*role != Role::Compute || isBroadcastInside(op, module)))
+      return false;
+    if (byteBool && llvm::any_of(module.ops, [&](Operation *reader) {
+          return readsThroughOutside(reader, op, module);
         }))
       return false;
     return llvm::all_of(getDataOperands(op), [&](Value operand) {
       return isStaticKernelIOValue(operand) &&
              !dependsOnChain(operand, module.earliest, module.ops);
+    });
+  }
+
+  // R3 for an op that joins from above: whether a module op broadcasts its
+  // value, or one computed from it. The kernel cannot also store such a value.
+  bool isBroadcastInside(Operation *op, const Module &module) const {
+    SmallVector<Operation *> worklist = {op};
+    DenseSet<Operation *> visited;
+    while (!worklist.empty()) {
+      Operation *def = worklist.pop_back_val();
+      if (!visited.insert(def).second)
+        continue;
+      ArrayRef<int64_t> shape =
+          cast<ShapedType>(def->getResult(0).getType()).getShape();
+      for (Operation *user : def->getUsers()) {
+        if (!module.ops.contains(user))
+          continue;
+        if (getRole(user, byteBool) == Role::Compute &&
+            cast<ShapedType>(user->getResult(0).getType()).getShape() != shape)
+          return true;
+        worklist.push_back(user);
+      }
+    }
+    return false;
+  }
+
+  // R8 for an op that joins from above: whether `reader`, a module op, reads a
+  // value that outside ops compute from the result of `op`.
+  static bool readsThroughOutside(Operation *reader, Operation *op,
+                                  const Module &module) {
+    SetVector<Operation *> source;
+    source.insert(op);
+    return llvm::any_of(getDataOperands(reader), [&](Value operand) {
+      Operation *def = operand.getDefiningOp();
+      return def && def != op && !module.ops.contains(def) &&
+             dependsOnChain(operand, op, source);
     });
   }
 
@@ -413,11 +458,49 @@ RocMlirElementwiseOp groupIntoRocMlirElementwise(ArrayRef<Operation *> opList,
   return group;
 }
 
-// A group with a BOOL result is worth a kernel when it saves a launch. rocMLIR
-// takes no tensor without elements.
-static bool makesByteBoolKernel(const Module &module) {
+bool formsElementwiseKernel(ArrayRef<Operation *> ops, ValueRange results) {
+  DenseSet<Operation *> inKernel(ops.begin(), ops.end());
   int launches = 0;
-  bool hasByteBool = false;
+  for (Operation *op : ops) {
+    if (isTosaLowerableByteBool(op)) {
+      ++launches;
+      continue;
+    }
+    // rocMLIR would reject the kernel; skip the attempt, since the ops run
+    // as HIP ops either way.
+    if (!isSignlessSafeUnderUnsigned(op))
+      return false;
+    auto slice = dyn_cast<tensor::ExtractSliceOp>(op);
+    if (isa<tensor::EmptyOp>(op) || isTosaLowerableReshape(op) ||
+        (slice && isTosaLowerableSlice(slice)))
+      continue;
+    if (!isTosaLowerableInKernel(op) && !isTosaLowerableQdq(op))
+      return false;
+    ++launches;
+  }
+  if (launches < 2)
+    return false;
+  auto movesArgument = [&](Value result) {
+    auto transpose = result.getDefiningOp<TransposeOp>();
+    if (!transpose)
+      return false;
+    Value source = transpose.getInput();
+    while (Operation *def = source.getDefiningOp()) {
+      if (!inKernel.contains(def))
+        break;
+      if (!isTosaLowerableReshape(def))
+        return false;
+      source = def->getOperand(0);
+    }
+    return true;
+  };
+  return results.size() == 1 || llvm::none_of(results, movesArgument);
+}
+
+// A group with a BOOL result that forms a kernel. rocMLIR takes no tensor
+// without elements.
+static bool makesByteBoolKernel(const Module &module) {
+  SmallVector<Value> results;
   for (Operation *op : module.ops) {
     SmallVector<Value> values = getDataOperands(op);
     values.push_back(op->getResult(0));
@@ -425,13 +508,53 @@ static bool makesByteBoolKernel(const Module &module) {
           return cast<ShapedType>(value.getType()).getNumElements() == 0;
         }))
       return false;
-    bool byteBool = isTosaLowerableByteBool(op);
-    if (!byteBool && !isSignlessSafeUnderUnsigned(op))
-      return false;
-    hasByteBool |= byteBool;
-    launches += !isTosaLowerableReshape(op);
+    if (module.readsOutside(op))
+      results.push_back(op->getResult(0));
   }
-  return hasByteBool && launches >= 2;
+  return llvm::any_of(module.ops, isTosaLowerableByteBool) &&
+         formsElementwiseKernel(module.ops.getArrayRef(), results);
+}
+
+// Whether each of `groups` can become one op: no two or more of them feed each
+// other, directly or through other ops of `block`.
+static bool canGroupTogether(Block &block,
+                             ArrayRef<SmallVector<Operation *>> groups) {
+  // A node is a group, or one op outside every group.
+  DenseMap<Operation *, unsigned> nodes;
+  for (auto [index, ops] : llvm::enumerate(groups))
+    for (Operation *op : ops)
+      nodes[op] = index;
+  unsigned count = groups.size();
+  for (Operation &op : block)
+    if (nodes.try_emplace(&op, count).second)
+      ++count;
+  SmallVector<DenseSet<unsigned>> readers(count);
+  SmallVector<unsigned> waiting(count, 0);
+  for (Operation &op : block) {
+    unsigned node = nodes[&op];
+    op.walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || def->getBlock() != &block)
+          continue;
+        unsigned source = nodes[def];
+        if (source != node && readers[source].insert(node).second)
+          ++waiting[node];
+      }
+    });
+  }
+  SmallVector<unsigned> ready;
+  for (unsigned node : llvm::seq(count))
+    if (waiting[node] == 0)
+      ready.push_back(node);
+  unsigned done = 0;
+  while (!ready.empty()) {
+    ++done;
+    for (unsigned reader : readers[ready.pop_back_val()])
+      if (--waiting[reader] == 0)
+        ready.push_back(reader);
+  }
+  return done == count;
 }
 
 void regroupWithByteBool(Block &block, RewriterBase &rewriter) {
@@ -449,22 +572,30 @@ void regroupWithByteBool(Block &block, RewriterBase &rewriter) {
     rewriter.setInsertionPoint(module);
     inlineRocMlirElementwise(module, rewriter);
   }
+  // All is decided before the first op moves. A new group replaces whole old
+  // ones, and only when it forms a kernel and every other group still can, so
+  // no kernel is lost and no launch is added.
   for (const Module &module : ModulePlanner(block, /*byteBool=*/true).plan()) {
     if (!makesByteBoolKernel(module))
       continue;
-    // The new kernel replaces whole groups, so it never adds a launch.
     auto isTaken = [&](Operation *op) { return module.ops.contains(op); };
-    if (llvm::any_of(groups, [&](ArrayRef<Operation *> ops) {
-          return llvm::any_of(ops, isTaken) && !llvm::all_of(ops, isTaken);
-        }))
-      continue;
-    llvm::erase_if(groups, [&](ArrayRef<Operation *> ops) {
-      return llvm::any_of(ops, isTaken);
-    });
-    groups.emplace_back(module.ops.begin(), module.ops.end());
+    SmallVector<SmallVector<Operation *>> next;
+    bool splitsGroup = false;
+    for (ArrayRef<Operation *> ops : groups) {
+      if (llvm::none_of(ops, isTaken))
+        next.emplace_back(ops);
+      else
+        splitsGroup |= !llvm::all_of(ops, isTaken);
+    }
+    next.emplace_back(module.ops.begin(), module.ops.end());
+    if (!splitsGroup && canGroupTogether(block, next))
+      groups = std::move(next);
   }
+  // The groups do not feed each other, so only one that nothing reads can fail
+  // here, and its ops are dead.
   for (ArrayRef<Operation *> ops : groups)
-    groupIntoRocMlirElementwise(ops, rewriter);
+    if (!groupIntoRocMlirElementwise(ops, rewriter))
+      LLVM_DEBUG(llvm::dbgs() << "dead group left at " << *ops.front() << "\n");
 }
 
 namespace {

@@ -560,10 +560,12 @@ true:
 The importer types ONNX BOOL as `ui8`, and the grouping before the plans takes
 no op with such a result, so that no anchor kernel changes. Once the plans have
 outlined, a second grouping (`regroupWithByteBool`) takes them: a comparison, and,
-or, not, or a cast to BOOL, together with the pointwise ops around it, also an op
-above it that only the group reads. `convert-hip-to-tosa` computes the `i1`
-predicate and widens it to the byte. The new group must save a launch and hold no
-64-bit integer, and it takes each module that is left whole or not at all.
+or, not, or a cast to BOOL, together with the pointwise ops around it, also
+ops above it. `convert-hip-to-tosa` computes the `i1`
+predicate and widens it to the byte. The new group holds no 64-bit
+integer, meets the conditions above, and takes each module that is left whole or
+not at all. It is not made when a group and a module would feed each other, so
+no module loses its kernel to it.
 
 rocMLIR tiles an elementwise kernel over its flattened output, so a transpose
 that moves the innermost dimension makes one side of the kernel access memory
