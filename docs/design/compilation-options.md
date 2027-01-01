@@ -139,10 +139,15 @@ with fewer cached experts. Only moved layers lose their cached entries.
 The next multi-token step restores the prefill layout. Vision recovery
 and pending pool rebuilds take priority over decode placement.
 
-To keep the prefill layout during decode, set
-`HIPDNN_EP_QMOE_BALANCE_DECODE=0` before the expert cache is created.
-Fully resident caches and integrated GPUs skip this optimization.
-The expert eviction policies and per-pool slot limit stay unchanged.
+Set these environment variables before the expert cache is created.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `HIPDNN_EP_QMOE_BALANCE_DECODE` | On | Set to `0` to keep the prefill layout during decode. |
+| `HIPDNN_EP_QMOE_SIZE_REBUILDS` | Off | Set to `1` to try one intermediate allocation before the standard half-size retry when a pool runs out of memory. A larger pool can leave less room for later requests and trigger another reclaim as the context grows. |
+
+Fully resident caches and integrated GPUs skip both options. Neither
+option changes the expert eviction policies or the per-pool slot limit.
 
 ### rocMLIR selection
 

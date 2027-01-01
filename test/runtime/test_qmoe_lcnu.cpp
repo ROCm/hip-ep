@@ -339,9 +339,23 @@ static void testDecodeSlotOwnership() {
         "return a warm slot once even before recovery rebuilds the lists");
 }
 
+static void testRebuildRetry() {
+  using hipdnn_ep::qmoeRebuildRetry;
+  check(qmoeRebuildRetry(512, 256, 640, 2) == 288,
+        "share space across two pending rebuilds");
+  check(qmoeRebuildRetry(512, 256, 450, 2) == 418,
+        "avoid reserving a pool that cannot fit");
+  check(qmoeRebuildRetry(657, 256, 600, 3) == 328,
+        "do not crowd out the existing fallback under multiple reclaims");
+  check(qmoeRebuildRetry(257, 256, 2000, 1) == 256 &&
+            qmoeRebuildRetry(800, 256, 120, 1) == 400,
+        "stale memory readings still make progress");
+}
+
 int main() {
   testDecodePlacement();
   testDecodeSlotOwnership();
+  testRebuildRetry();
   testEligibilityAndTies();
   testRoutingEvidence();
   testPoolPressure();

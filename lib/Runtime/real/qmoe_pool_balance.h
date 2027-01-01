@@ -25,6 +25,22 @@ inline int64_t countQMoEPoolLayers(const std::vector<int> &mapping, int pool) {
                        [pool](int p) { return p == pool; });
 }
 
+// Insert a larger probe only if a fair share of the reported space exceeds
+// the original half-size retry. Never skip a size that used to be tried.
+inline int64_t qmoeRebuildRetry(int64_t failed, int64_t minimum,
+                                int64_t available, int64_t pending) {
+  const int64_t fallback = std::max(minimum, failed / 2);
+  if (available < minimum || failed <= minimum)
+    return fallback;
+  const int64_t count =
+      std::max<int64_t>(1, std::min(pending, available / minimum));
+  const int64_t share = available / count;
+  // Leave space for subsequent workspace growth. Bound the retry even
+  // when free bytes overstate the largest contiguous allocation.
+  const int64_t step = std::max<int64_t>(1, (failed - minimum) / 8);
+  return std::max(fallback, std::min(failed - step, share - step));
+}
+
 // Move layers out of crowded pools only if this reduces sum(layers^2/slots).
 // The saving from removing a layer is (2*n-1)/slots, and the cost of adding
 // one is (2*n+1)/slots. A strict improvement prevents cycling. Layer zero

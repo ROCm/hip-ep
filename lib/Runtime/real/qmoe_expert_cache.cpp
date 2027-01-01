@@ -315,6 +315,7 @@ struct Cache {
   std::vector<int> restore_mapping;
   bool retry_growth = false;
   bool balance_decode = false;
+  bool size_rebuilds = false;
   // A resized cache may use a temporary layout for one-token steps.
   // Keep this separate from the layout saved for a vision loan.
   bool decode_armed = false;
@@ -763,8 +764,9 @@ bool rebuildPool(Cache *c, int p) {
   while (slots > c->num_experts && !fits(slots)) {
     --slots;
   }
-  for (; fits(slots) || target < 0;
-       slots = std::max(c->num_experts, slots / 2)) {
+  bool sized = false;
+  int64_t deferred = 0;
+  while (fits(slots) || target < 0) {
     hipError_t error = hipSuccess;
     if (allocPool(c, pool, slots, &error)) {
       pool.rebuild_slots = 0;
@@ -780,6 +782,35 @@ bool rebuildPool(Cache *c, int p) {
       break;
     }
     room = poolRoom(c->state);
+    if (deferred > 0) {
+      slots = deferred;
+      deferred = 0;
+      continue;
+    }
+    const int64_t fallback = std::max(c->num_experts, slots / 2);
+    // One bounded retry on a dGPU. Keep the existing fallback if the
+    // reported free space is stale, fragmented, or already committed.
+    if (c->size_rebuilds && !sized && error == hipErrorOutOfMemory &&
+        c->restore_mapping.empty() && !c->retry_growth) {
+      sized = true;
+      size_t free = 0, total = 0;
+      const size_t graph = hipdnn_ep_state_pending_pool_bytes(c->state);
+      if (hipMemGetInfo(&free, &total) == hipSuccess && free > graph &&
+          free <= INT64_MAX) {
+        const int64_t bytes = std::min<int64_t>(free - graph, budgetHeadroom());
+        int64_t pending = 0;
+        for (const Pool &other : c->pools)
+          pending += other.rebuild_slots > 0;
+        const int64_t probe = hipdnn_ep::qmoeRebuildRetry(
+            slots, c->num_experts, bytes / c->expert_bytes, pending);
+        if (probe > fallback) {
+          deferred = fallback;
+          slots = probe;
+          continue;
+        }
+      }
+    }
+    slots = fallback;
   }
   if (target < 0) {
     fprintf(stderr,
@@ -1157,7 +1188,9 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
         (void)hipGetLastError();
       } else if (!props.integrated && !state->igpu_usage_query) {
         const char *balance = std::getenv("HIPDNN_EP_QMOE_BALANCE_DECODE");
+        const char *size = std::getenv("HIPDNN_EP_QMOE_SIZE_REBUILDS");
         c->balance_decode = !balance || std::strcmp(balance, "0") != 0;
+        c->size_rebuilds = size && std::strcmp(size, "1") == 0;
       }
       hipdnn_ep_qmoe_cache_register(
           state, device, [](void *owner, size_t bytes) {
