@@ -314,6 +314,13 @@ struct Cache {
   // layers to either neighbor, including a pool that is itself reclaimed.
   std::vector<int> restore_mapping;
   bool retry_growth = false;
+  bool balance_decode = false;
+  // A resized cache may use a temporary layout for one-token steps.
+  // Keep this separate from the layout saved for a vision loan.
+  bool decode_armed = false;
+  bool resized = false;
+  bool reset_placement = false;
+  std::vector<int> prefill_mapping;
   size_t node_bytes = 0;
   std::vector<void *> node_base;
   std::vector<std::array<char *, kSegments>> node_seg;
@@ -518,6 +525,53 @@ void discardPool(Cache *c, int p) {
   pool.free_slots.clear();
 }
 
+// All indices are local to a pool. Do not carry an old layer's keys into
+// another pool, or discard the warm entries of layers that stayed put.
+// Called inside BusyCache or under the registry's exclusive reclaim lock.
+void changePlacement(Cache *c, const std::vector<int> &next) {
+  for (size_t n = 1; n < next.size(); ++n) {
+    const int source = c->node_pool[n];
+    if (source == next[n])
+      continue;
+    hipdnn_ep::releaseQMoELayer(
+        n, c->num_experts, c->pools[source], c->key_slot,
+        [&](int32_t slot) { c->class_lru->discardSlot(source, slot); });
+    c->node_pool[n] = next[n];
+    c->node_hook[n].num_slots = c->pools[next[n]].slots;
+  }
+}
+
+void restorePrefill(Cache *c) {
+  if (!c->prefill_mapping.empty()) {
+    changePlacement(c, c->prefill_mapping);
+    c->prefill_mapping.clear();
+  }
+  c->reset_placement = false;
+}
+
+void beginExpertStep(Cache *c, int64_t tokens) {
+  if (tokens > 1) {
+    restorePrefill(c);
+    c->decode_armed = true;
+    return;
+  }
+  if (tokens != 1 || !c->decode_armed)
+    return;
+  c->decode_armed = false;
+  if (!c->resized || c->retry_growth || !c->restore_mapping.empty() ||
+      c->pools.size() < 2 || !c->class_lru || !c->prefill_mapping.empty())
+    return;
+  for (const Pool &pool : c->pools)
+    if (pool.rebuild_slots || pool.restore_slots)
+      return;
+  const auto next = hipdnn_ep::planQMoEDecode(c->pools, c->node_pool,
+                                              c->key_slot, c->num_experts);
+  if (next != c->node_pool) {
+    c->prefill_mapping = c->node_pool;
+    changePlacement(c, next);
+  }
+}
+
 // Only on a vision-release notification, inside BusyCache. The original
 // 1 GiB margin covers decoder workspaces that may now be live. Do not charge
 // that margin a second time when restoring slots that fit before the image.
@@ -661,6 +715,15 @@ size_t reclaim(RuntimeState *state, size_t bytes, bool cross_session) {
   const size_t freed = pool.bytes;
   const int64_t taken =
       static_cast<int64_t>((bytes + c->expert_bytes - 1) / c->expert_bytes);
+  c->resized = true;
+  if (!c->prefill_mapping.empty()) {
+    // A local workspace retry may still have a hook bound. Delay changing
+    // its pool until the next bind. Cross-session reclaim is exclusive.
+    if (c->locked_pool >= 0)
+      c->reset_placement = true;
+    else
+      restorePrefill(c);
+  }
   if (cross_session && hipdnn_ep_qmoe_cache_vision_active()) {
     if (c->restore_mapping.empty())
       c->restore_mapping = c->node_pool;
@@ -1087,6 +1150,15 @@ Cache *createCache(RuntimeState *state, const int64_t constants[kSegments],
     };
     int device = -1;
     if (hipGetDevice(&device) == hipSuccess) {
+      // The shared-memory usage query is Windows-only. Check the device
+      // itself so integrated GPUs keep their existing behavior everywhere.
+      hipDeviceProp_t props{};
+      if (hipGetDeviceProperties(&props, device) != hipSuccess) {
+        (void)hipGetLastError();
+      } else if (!props.integrated && !state->igpu_usage_query) {
+        const char *balance = std::getenv("HIPDNN_EP_QMOE_BALANCE_DECODE");
+        c->balance_decode = !balance || std::strcmp(balance, "0") != 0;
+      }
       hipdnn_ep_qmoe_cache_register(
           state, device, [](void *owner, size_t bytes) {
             return reclaim(static_cast<RuntimeState *>(owner), bytes, true);
@@ -1385,6 +1457,11 @@ int prepareSlots(PrepareCtx *ctx, void *d_expert_indices, void *d_order_ids,
     return -1;
   }
 
+  // The stream has drained. Layer zero is already bound, so move only
+  // later layers before they query their hooks for this step.
+  if (node == 0 && c->balance_decode)
+    beginExpertStep(c, num_tokens);
+
   const int64_t E = c->num_experts;
   const int64_t base = node * E;
   c->demand.clear();
@@ -1536,6 +1613,8 @@ int bindExperts(RuntimeState *state, const hipdnn_qmoe_offload_t *offload,
       }
     }
   }
+  if (c->reset_placement || state->expert_growth_pending)
+    restorePrefill(c);
   if (state->expert_growth_pending) {
     state->expert_growth_pending = false;
     if (!c->resident &&

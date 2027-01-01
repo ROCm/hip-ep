@@ -293,7 +293,55 @@ static void testPoolRecovery() {
         "one survivor can return a range without changing other layers");
 }
 
+static void testDecodePlacement() {
+  struct Pool {
+    int64_t slots;
+  };
+  const std::vector<Pool> pools{{4}, {0}, {8}};
+  const std::vector<int> mapping{0, 0, 0, 2, 2};
+  std::vector<int32_t> keys(20, -1);
+  keys[4] = 0;
+  const auto next = hipdnn_ep::planQMoEDecode(pools, mapping, keys, 4);
+  check(next == std::vector<int>({0, 0, 2, 2, 2}),
+        "keep bound and warm layers and skip merged pools");
+  check(hipdnn_ep::planQMoEDecode(pools, next, keys, 4) == next,
+        "balanced placement is stable");
+  const std::vector<int> skewed{0, 0, 0, 0, 2};
+  check(hipdnn_ep::planQMoEDecode(pools, skewed, keys, 4) == next,
+        "move multiple layers without displacing the bound or warm layer");
+  const std::vector<int> one{2, 2, 2, 2, 2};
+  check(hipdnn_ep::planQMoEDecode(pools, one, keys, 4) == one,
+        "leave the surviving pool alone after a merge");
+}
+
+static void testDecodeSlotOwnership() {
+  struct Pool {
+    std::vector<int64_t> owner;
+    std::vector<int32_t> free_slots;
+  };
+  Pool pool{{0, 3, 2}, {}};
+  std::vector<int32_t> keys{0, -1, 2, 1};
+  hipdnn_ep::QMoEClassLRU lru(2, 2, 1);
+  lru.observe(0, 0, {0}, pool.owner, keys);
+  auto drop = [&](int32_t slot) { lru.discardSlot(0, slot); };
+  hipdnn_ep::releaseQMoELayer(1, 2, pool, keys, drop);
+  std::vector<int32_t> victims;
+  check(pool.owner == std::vector<int64_t>({0, -1, -1}) &&
+            pool.free_slots == std::vector<int32_t>({2, 1}) &&
+            keys == std::vector<int32_t>({0, -1, -1, -1}) &&
+            lru.selectVictims(0, 1, pool.owner, {0, 0}, 1, victims) &&
+            victims == std::vector<int32_t>{0},
+        "release only moved experts and remove them from the victim lists");
+  lru.discardPool(0);
+  hipdnn_ep::releaseQMoELayer(0, 2, pool, keys, drop);
+  hipdnn_ep::releaseQMoELayer(0, 2, pool, keys, drop);
+  check(pool.free_slots == std::vector<int32_t>({2, 1, 0}) && keys[0] == -1,
+        "return a warm slot once even before recovery rebuilds the lists");
+}
+
 int main() {
+  testDecodePlacement();
+  testDecodeSlotOwnership();
   testEligibilityAndTies();
   testRoutingEvidence();
   testPoolPressure();

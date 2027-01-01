@@ -129,6 +129,21 @@ is still tight, the merged layout stays usable. A later prompt or release
 can trigger another attempt. If vision cannot fit, the image request
 reports an error and the text session remains usable.
 
+### Expert pool placement on discrete GPUs
+
+When a partially resident expert cache shrinks, some pools can end up
+serving more layers per slot than others. After a multi-token step, the
+first single-token step can move layers between live pools to reduce that
+imbalance. This keeps the same GPU allocations and favors moving layers
+with fewer cached experts. Only moved layers lose their cached entries.
+The next multi-token step restores the prefill layout. Vision recovery
+and pending pool rebuilds take priority over decode placement.
+
+To keep the prefill layout during decode, set
+`HIPDNN_EP_QMOE_BALANCE_DECODE=0` before the expert cache is created.
+Fully resident caches and integrated GPUs skip this optimization.
+The expert eviction policies and per-pool slot limit stay unchanged.
+
 ### rocMLIR selection
 
 Two EP provider options pick the rocMLIR path and its tuning mode per session.

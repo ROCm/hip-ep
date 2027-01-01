@@ -202,7 +202,12 @@ public:
     clocks_[layer] += rows;
   }
 
-  void discardSlot(size_t pool, int32_t slot) { pools_[pool].remove(slot); }
+  void discardSlot(size_t pool, int32_t slot) {
+    // Recovery can invalidate the lists while retaining warm owners.
+    // Until the next observe() rebuilds them, there is nothing to unlink.
+    if (!pools_[pool].slots.empty())
+      pools_[pool].remove(slot);
+  }
 
   void discardPool(size_t pool) { pools_[pool] = Lists{}; }
 };
