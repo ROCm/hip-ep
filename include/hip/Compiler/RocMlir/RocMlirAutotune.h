@@ -66,6 +66,14 @@ bool parseAutotuneSpace(StringRef name, AutotuneSpace &out);
 
 const char *autotuneSpaceName(AutotuneSpace space);
 
+// Whether a compile whose tuning space the user named lets the rows of the
+// problem cache file answer (AutotuneOptions::problemCacheReuse): only the
+// exhaustive space, with a cache directory the user named
+// (ProblemCacheRwSetting::userDir). Both binaries use this.
+inline bool autotuneReusesProblemCache(AutotuneSpace space, bool userDir) {
+  return userDir && space == AutotuneSpace::Exhaustive;
+}
+
 // How the candidates of one search are timed. `Adaptive` is MIGraphX's
 // two-pass selection (see AdaptiveBenchmark.h): a short coarse pass over
 // every candidate, then bundled launches for the few that can still win.
@@ -127,8 +135,7 @@ struct AutotuneOptions {
   // With tuningTypeProvided, let the rows of `problemCachePath` answer for the
   // problems they hold; only the others are searched. The shipped LUT stays
   // skipped. The file does not record the space a row was found in, so both
-  // binaries set this only for the exhaustive space and a cache directory the
-  // user named (ProblemCacheRwSetting::userDir). Off, the search is fresh.
+  // binaries set this by autotuneReusesProblemCache. Off, the search is fresh.
   bool problemCacheReuse = false;
   // Write this compile's benchmarked winners back into `problemCachePath`
   // itself. Set together with problemCachePath by both binaries; with it

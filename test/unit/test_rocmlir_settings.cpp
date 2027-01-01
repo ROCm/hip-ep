@@ -168,6 +168,15 @@ void testProblemCacheDir() {
   cache = mlir::hip::resolveProblemCacheRw("gfx1151", std::string("0"));
   check(cache.path.empty() && !cache.userDir,
         "the cache switched off names no directory");
+
+  using mlir::hip::autotuneReusesProblemCache;
+  using mlir::hip::AutotuneSpace;
+  check(autotuneReusesProblemCache(AutotuneSpace::Exhaustive, true),
+        "exhaustive with a named directory reuses the file");
+  check(!autotuneReusesProblemCache(AutotuneSpace::Exhaustive, false) &&
+            !autotuneReusesProblemCache(AutotuneSpace::Quick, true) &&
+            !autotuneReusesProblemCache(AutotuneSpace::Full, true),
+        "exhaustive without a named directory, quick and full search");
   setEnv("HIPDNN_EP_ROCMLIR_PROBLEM_CACHE_DIR", nullptr);
 }
 

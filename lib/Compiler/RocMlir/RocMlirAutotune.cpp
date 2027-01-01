@@ -1160,23 +1160,22 @@ bool RocMlirAutotuner::Impl::problemCacheActive() const {
 std::optional<std::string>
 RocMlirAutotuner::Impl::lookupTables(StringRef problem,
                                      const std::vector<std::string> &rejected) {
-  // A tuning type asks for a fresh search: no table answers, but for the
-  // external file with problemCacheReuse.
   if (!problemCacheActive())
     return std::nullopt;
-  std::vector<const ProblemCacheLut *> tables;
+  const ProblemCacheLut *shipped = nullptr, *file = nullptr;
   auto forDevice = [&](const ProblemCacheLut &lut) {
     return (lut.gpuArch.empty() || lut.gpuArch == deviceGfx) &&
            !lut.entries.empty();
   };
+  // Not unpacked for a tuning type, which does not read it.
   if (!options.tuningTypeProvided)
     if (const ProblemCacheLut *lut = shippedProblemCache(deviceGfx);
         lut != nullptr && forDevice(*lut))
-      tables.push_back(lut);
+      shipped = lut;
   if (!options.problemCachePath.empty()) {
     const ProblemCacheLut &lut = loadedProblemCache();
     if (forDevice(lut)) {
-      tables.push_back(&lut);
+      file = &lut;
     } else if (!lut.gpuArch.empty() && lut.gpuArch != deviceGfx &&
                !fileCacheArchWarned) {
       llvm::errs() << "warning: problem cache is for " << lut.gpuArch
@@ -1189,11 +1188,13 @@ RocMlirAutotuner::Impl::lookupTables(StringRef problem,
   // written before that suffix existed hold the plain problem, whose tile was
   // measured for the row-major store; such a row is taken only when no table
   // names the order. A search the user asked for takes neither that row nor a
-  // neighbour's: only a row of the same problem spares the search.
-  std::optional<NearestConvTuneHit> hit = findConvTuneForStoreOrder(
-      std::string_view(problem.data(), problem.size()), tables, rejected,
-      options.nearestConfig && !options.tuningTypeProvided,
-      /*plainFallback=*/!options.tuningTypeProvided);
+  // neighbour's: with problemCacheReuse a row of the same problem in the file
+  // spares the search, else nothing does (ProblemLookup).
+  std::optional<NearestConvTuneHit> hit = findConvTuneForLookup(
+      std::string_view(problem.data(), problem.size()), shipped, file, rejected,
+      {/*freshSearch=*/options.tuningTypeProvided,
+       /*reuseFile=*/options.problemCacheReuse,
+       /*allowNearest=*/options.nearestConfig});
   if (!hit)
     return std::nullopt;
   if (log())

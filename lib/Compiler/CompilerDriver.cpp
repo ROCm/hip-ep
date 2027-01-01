@@ -972,9 +972,8 @@ bool CompilerDriver::runMLIRPasses(
       if (!problemCacheRw.empty()) {
         autotuneOpts.problemCachePath = problemCacheRw;
         autotuneOpts.problemCacheRewrite = true;
-        autotuneOpts.problemCacheReuse =
-            problemCacheSetting.userDir &&
-            autotuneSpace == mlir::hip::AutotuneSpace::Exhaustive;
+        autotuneOpts.problemCacheReuse = mlir::hip::autotuneReusesProblemCache(
+            autotuneSpace, problemCacheSetting.userDir);
       }
       autotuneOpts.tuningTypeProvided =
           mlir::hip::rocMlirTuningTypeProvided(rocMlir);

@@ -2271,5 +2271,22 @@ findConvTuneForStoreOrder(std::string_view problemKey,
   return hit;
 }
 
+std::optional<NearestConvTuneHit>
+findConvTuneForLookup(std::string_view problemKey,
+                      const ProblemCacheLut *shipped,
+                      const ProblemCacheLut *file,
+                      const std::vector<std::string> &rejectedSolutions,
+                      const ProblemLookup &lookup) {
+  std::vector<const ProblemCacheLut *> tables;
+  if (shipped && !lookup.freshSearch)
+    tables.push_back(shipped);
+  if (file && (!lookup.freshSearch || lookup.reuseFile))
+    tables.push_back(file);
+  return findConvTuneForStoreOrder(problemKey, tables, rejectedSolutions,
+                                   /*allowNearest=*/lookup.allowNearest &&
+                                       !lookup.freshSearch,
+                                   /*plainFallback=*/!lookup.freshSearch);
+}
+
 } // namespace hip
 } // namespace mlir

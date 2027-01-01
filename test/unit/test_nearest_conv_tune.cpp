@@ -2179,6 +2179,33 @@ int main() {
         head, {&second, &first}, {}, false, /*plainFallback=*/true);
     expect(rowMajor && rowMajor->solution == tileNchw,
            "a row-major key never takes an order row");
+
+    // The lookup of the autotuner. A named tuning space searches every problem;
+    // with reuseFile only a row of the same problem in the file answers.
+    using mlir::hip::findConvTuneForLookup;
+    const mlir::hip::ProblemLookup normal, fresh{/*freshSearch=*/true},
+        reuse{/*freshSearch=*/true, /*reuseFile=*/true};
+    auto fileHit = findConvTuneForLookup(headNhwc, nullptr, &second, {}, reuse);
+    expect(fileHit && fileHit->exact && fileHit->solution == tileNhwc,
+           "reuse: an exact row of the file answers");
+    expect(!findConvTuneForLookup(headNhwc, nullptr, &empty, {}, reuse),
+           "reuse: a problem the file does not hold is searched");
+    expect(
+        !findConvTuneForLookup(headNhwc, nullptr, &second, {tileNhwc}, reuse),
+        "reuse: a row that failed to compile does not answer again");
+    expect(!findConvTuneForLookup(headNhwc, &second, &empty, {}, reuse),
+           "reuse: a shipped row does not answer");
+    expect(!findConvTuneForLookup(smallNhwc, nullptr, &second, {}, reuse),
+           "reuse: a neighbour's row does not answer");
+    expect(!findConvTuneForLookup(headNhwc, nullptr, &first, {}, reuse),
+           "reuse: the plain row does not answer for a key with an order");
+    expect(!findConvTuneForLookup(headNhwc, &second, &second, {}, fresh),
+           "a fresh search takes no row, shipped or from the file");
+    // The same rows do answer without a tuning space.
+    expect(findConvTuneForLookup(headNhwc, &second, &empty, {}, normal) &&
+               findConvTuneForLookup(smallNhwc, nullptr, &second, {}, normal) &&
+               findConvTuneForLookup(headNhwc, nullptr, &first, {}, normal),
+           "no tuning space: shipped, neighbour and plain rows answer");
   }
 
   if (gFailures != 0) {

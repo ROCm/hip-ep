@@ -244,6 +244,27 @@ findConvTuneForStoreOrder(std::string_view problemKey,
                           const std::vector<std::string> &rejectedSolutions,
                           bool allowNearest, bool plainFallback);
 
+// What a lookup of the autotuner may take from the tables.
+struct ProblemLookup {
+  // The user named a tuning space: no row answers, unless reuseFile is set.
+  bool freshSearch = false;
+  // With freshSearch: a row of the same problem in the external file answers.
+  // The shipped table, a neighbour's row and the plain row of a key with a
+  // store order still do not.
+  bool reuseFile = false;
+  // Without freshSearch: a neighbour's row may answer.
+  bool allowNearest = true;
+};
+
+// The lookup of one problem in the shipped table, then in the external file
+// (either can be null). std::nullopt: the problem has to be searched.
+std::optional<NearestConvTuneHit>
+findConvTuneForLookup(std::string_view problemKey,
+                      const ProblemCacheLut *shipped,
+                      const ProblemCacheLut *file,
+                      const std::vector<std::string> &rejectedSolutions,
+                      const ProblemLookup &lookup);
+
 } // namespace hip
 } // namespace mlir
 

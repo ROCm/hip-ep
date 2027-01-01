@@ -632,9 +632,8 @@ int main(int argc, char **argv) {
     if (!problemCache.path.empty()) {
       autotune.problemCachePath = problemCache.path;
       autotune.problemCacheRewrite = true;
-      autotune.problemCacheReuse =
-          problemCache.userDir &&
-          autotune.space == mlir::hip::AutotuneSpace::Exhaustive;
+      autotune.problemCacheReuse = mlir::hip::autotuneReusesProblemCache(
+          autotune.space, problemCache.userDir);
       updateProblemCache = true;
     }
     autotuner.emplace(arch, autotune);
