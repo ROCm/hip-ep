@@ -1499,7 +1499,20 @@ struct UnaryConverter final : public OpConversionPattern<HipOpTy> {
       return rewriter.notifyMatchFailure(op, "tosa op requires a float tensor");
 
     // tosa.negate takes zero-point operands, but its quant-info builder
-    // materializes them from this same (result type, input) signature.
+    // materializes them from this same (result type, input) signature. They
+    // have the type tensor<1xT>, which the elementwise pipeline of rocMLIR
+    // broadcasts to an input of the same rank, and the verifier then refuses
+    // them. So a rank-1 input is negated as 1xN.
+    if constexpr (std::is_same_v<HipOpTy, NegOp>) {
+      if (resultType.getRank() == 1) {
+        int64_t size = resultType.getDimSize(0);
+        Value matrix = reshapeTo(adaptor.getX(), {1, size}, rewriter);
+        Value negated =
+            TosaOpTy::create(rewriter, op.getLoc(), matrix.getType(), matrix);
+        rewriter.replaceOp(op, reshapeTo(negated, {size}, rewriter));
+        return success();
+      }
+    }
     rewriter.replaceOpWithNewOp<TosaOpTy>(op, resultType, adaptor.getX());
     return success();
   }
