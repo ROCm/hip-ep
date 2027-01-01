@@ -13,6 +13,8 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 
 #include <limits>
+#include <string>
+#include <type_traits>
 
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
@@ -41,6 +43,40 @@ FailureOr<SmallVector<int64_t>> readWindow(Value value, int64_t minimum,
     result.push_back(integer);
   }
   return result;
+}
+
+struct Padding {
+  SmallVector<int64_t> begin, end;
+};
+
+/// Reads a padding that is a per-axis list, or the word "valid" or "same".
+/// "same" puts the odd element of a total padding at the end, as ATen does.
+FailureOr<Padding> readPadding(Value value, ArrayRef<int64_t> kernel,
+                               ArrayRef<int64_t> strides,
+                               ArrayRef<int64_t> dilations,
+                               int64_t spatialRank) {
+  std::string word;
+  if (!matchPattern(value, Torch::m_TorchConstantStr(word))) {
+    auto window = readWindow(value, 0, spatialRank);
+    if (failed(window))
+      return failure();
+    return Padding{*window, *window};
+  }
+  Padding padding{SmallVector<int64_t>(kernel.size(), 0),
+                  SmallVector<int64_t>(kernel.size(), 0)};
+  if (word == "valid")
+    return padding;
+  if (word != "same" ||
+      llvm::any_of(strides, [](int64_t stride) { return stride != 1; }))
+    return failure();
+  for (size_t axis = 0; axis < kernel.size(); ++axis) {
+    int64_t total = dilations[axis] * (kernel[axis] - 1);
+    padding.begin[axis] = total / 2;
+    padding.end[axis] = total - total / 2;
+    if (padding.end[axis] > std::numeric_limits<int32_t>::max())
+      return failure();
+  }
+  return padding;
 }
 
 /// A rank-4 tensor with positive int32 extents. Only the batch dim may be
@@ -73,12 +109,15 @@ Value expandUnitHeight(OpBuilder &builder, Location loc, Value value,
       ArrayRef<ReassociationIndices>{{0}, {1}, {2, 3}});
 }
 
-class ConvolutionLowering
-    : public OpConversionPattern<Torch::AtenConvolutionOp> {
-  using OpConversionPattern::OpConversionPattern;
+/// Lowers aten.convolution, and aten.conv{1,2,3}d.padding, whose padding is a
+/// word.
+template <typename TorchOp>
+class ConvolutionLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenConvolutionOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     if (failed(ctxOrFailure))
@@ -89,7 +128,8 @@ class ConvolutionLowering
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto weightType = dyn_cast<RankedTensorType>(weight.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     // A 1D convolution (NCL input, OIK weight) is the 2D one over a unit
     // height: the operands gain that axis here, and the result loses it again.
     const bool is1d = inputType && inputType.getRank() == 3;
@@ -114,11 +154,12 @@ class ConvolutionLowering
               "dynamic batch");
 
     Type element = inputType.getElementType();
-    auto transposed = op.getTransposed().getDefiningOp<Torch::ConstantBoolOp>();
-    if (!transposed)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires a constant transposed flag");
-    const bool isTransposed = transposed.getValue();
+    bool isTransposed = false;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenConvolutionOp>)
+      if (!matchPattern(op.getTransposed(),
+                        Torch::m_TorchConstantBool(&isTransposed)))
+        return rewriter.notifyMatchFailure(
+            op, "requires a constant transposed flag");
     if (is3d && isTransposed)
       return rewriter.notifyMatchFailure(
           op, "3D transposed convolution has no kernel");
@@ -128,7 +169,7 @@ class ConvolutionLowering
       return rewriter.notifyMatchFailure(
           op, "requires matching FP16, BF16, or FP32 tensor types");
 
-    auto groups = op.getGroups().getDefiningOp<Torch::ConstantIntOp>();
+    auto groups = op.getGroups().template getDefiningOp<Torch::ConstantIntOp>();
     if (!groups)
       return rewriter.notifyMatchFailure(op, "requires constant groups");
     int64_t group = groups.getValueAttr().getValue().getSExtValue();
@@ -141,14 +182,22 @@ class ConvolutionLowering
           op, "has incompatible convolution groups or channels");
 
     const int64_t spatialRank = is1d ? 1 : is3d ? 3 : 2;
+    ArrayRef<int64_t> kernel = weightType.getShape().drop_front(2);
     auto strides = readWindow(op.getStride(), 1, spatialRank);
-    auto padding = readWindow(op.getPadding(), 0, spatialRank);
     auto dilations = readWindow(op.getDilation(), 1, spatialRank);
-    if (failed(strides) || failed(padding) || failed(dilations))
+    if (failed(strides) || failed(dilations))
       return rewriter.notifyMatchFailure(
-          op, "requires constant strides, padding, and dilation per axis");
+          op, "requires constant strides and dilation per axis");
+    FailureOr<Padding> padding =
+        readPadding(op.getPadding(), kernel, *strides, *dilations, spatialRank);
+    if (failed(padding))
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant padding per axis, \"valid\", or \"same\" "
+              "with unit strides");
 
-    auto outputPadding = readWindow(op.getOutputPadding(), 0, spatialRank);
+    FailureOr<SmallVector<int64_t>> outputPadding = failure();
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenConvolutionOp>)
+      outputPadding = readWindow(op.getOutputPadding(), 0, spatialRank);
     // ATen requires output padding to stay below the stride or the dilation of
     // its axis; it only extends the result, so it is validated, not clamped.
     if (isTransposed &&
@@ -160,7 +209,6 @@ class ConvolutionLowering
          })))
       return rewriter.notifyMatchFailure(
           op, "requires constant output padding below the stride or dilation");
-    ArrayRef<int64_t> kernel = weightType.getShape().drop_front(2);
     if (isTransposed &&
         (weightType.getDimSize(1) >
              std::numeric_limits<int32_t>::max() / group ||
@@ -180,13 +228,12 @@ class ConvolutionLowering
       return op.emitOpError("has an inconsistent convolution result shape");
     for (int64_t axis = 0; axis < spatialRank + (is1d ? 1 : 0); ++axis) {
       int64_t effectiveKernel = 1 + (kernel[axis] - 1) * (*dilations)[axis];
-      int64_t paddedExtent =
-          inputType.getDimSize(axis + 2) + 2 * (*padding)[axis];
+      int64_t totalPadding = padding->begin[axis] + padding->end[axis];
+      int64_t paddedExtent = inputType.getDimSize(axis + 2) + totalPadding;
       int64_t expected =
           isTransposed
               ? (inputType.getDimSize(axis + 2) - 1) * (*strides)[axis] -
-                    2 * (*padding)[axis] + effectiveKernel +
-                    (*outputPadding)[axis]
+                    totalPadding + effectiveKernel + (*outputPadding)[axis]
               : (paddedExtent < effectiveKernel
                      ? -1
                      : 1 + (paddedExtent - effectiveKernel) / (*strides)[axis]);
@@ -220,9 +267,8 @@ class ConvolutionLowering
                     rewriter.getIndexAttr(resultType.getDimSize(dim))));
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(), sizes, element);
     operands.push_back(init);
-    // Begin padding of every axis, then the end padding, which is symmetric.
-    SmallVector<int64_t> pads(*padding);
-    pads.append(*padding);
+    SmallVector<int64_t> pads(padding->begin);
+    pads.append(padding->end);
     SmallVector<NamedAttribute> attrs{
         rewriter.getNamedAttr("kernel_shape", rewriter.getI64ArrayAttr(kernel)),
         rewriter.getNamedAttr("strides", rewriter.getI64ArrayAttr(*strides)),
@@ -307,7 +353,11 @@ class TransposedConvolutionLowering : public OpConversionPattern<TorchOp> {
 void hip::pytorch::populateConvolutionPatterns(RewritePatternSet &patterns,
                                                const TypeConverter &converter) {
   patterns
-      .add<ConvolutionLowering, PlainConvolutionLowering<Torch::AtenConv1dOp>,
+      .add<ConvolutionLowering<Torch::AtenConvolutionOp>,
+           ConvolutionLowering<Torch::AtenConv1dPaddingOp>,
+           ConvolutionLowering<Torch::AtenConv2dPaddingOp>,
+           ConvolutionLowering<Torch::AtenConv3dPaddingOp>,
+           PlainConvolutionLowering<Torch::AtenConv1dOp>,
            PlainConvolutionLowering<Torch::AtenConv2dOp>,
            PlainConvolutionLowering<Torch::AtenConv3dOp>,
            TransposedConvolutionLowering<Torch::AtenConvTranspose1dOp>,
