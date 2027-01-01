@@ -48,9 +48,8 @@ static mlir::Value expandBatch(mlir::PatternRewriter &rewriter,
 /// batch dims multiply to 1) or once per batch of A. Any other numpy batch
 /// broadcast, such as grouped-query attention scores [G, H, M, K] @
 /// [G, 1, K, N], would read B out of bounds. When B broadcasts only over the
-/// batch dims next to its matrix and A is not transposed, those dims fold into
-/// M without a copy; any other partial broadcast expands the short operand to
-/// the result batch.
+/// batch dims next to its matrix, those dims fold into M without a copy; any
+/// other partial broadcast expands the short operand to the result batch.
 struct BatchPlan {
   enum Kind { None, FoldIntoM, Expand };
   Kind kind = None;
@@ -62,8 +61,7 @@ struct BatchPlan {
 };
 
 static BatchPlan planBatchBroadcast(mlir::RankedTensorType aType,
-                                    mlir::RankedTensorType bType,
-                                    int64_t transA) {
+                                    mlir::RankedTensorType bType) {
   BatchPlan plan;
   if (aType.getRank() < 2 || bType.getRank() < 2)
     return plan;
@@ -94,7 +92,7 @@ static BatchPlan planBatchBroadcast(mlir::RankedTensorType aType,
   plan.batch = batch;
 
   const int64_t rank = static_cast<int64_t>(batch.size());
-  if (!plan.expandA && transA == 0 && bType.getRank() == aType.getRank()) {
+  if (!plan.expandA && bType.getRank() == aType.getRank()) {
     int64_t start = rank;
     while (start > 0 && bBatch[start - 1] == 1)
       --start;
@@ -211,34 +209,25 @@ MatMulToHip::matchAndRewrite(mlir::Operation *op,
   auto resultType =
       mlir::cast<mlir::RankedTensorType>(op->getResult(0).getType());
 
-  int64_t transA = 0;
-  int64_t transB = 0;
-  // TransposeMatMulFold stamps these with getI64IntegerAttr, i.e. signless i64,
-  // so read through getValue(); getSInt() asserts on a non-signed type.
-  if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("hipdnn.transA"))
-    transA = attr.getValue().getSExtValue();
-  if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("hipdnn.transB"))
-    transB = attr.getValue().getSExtValue();
-
   // MatMul: result[..., M, N] = A[..., M, K] @ B[..., K, N]. The destination
   // takes its extents from the same rule as hip.matmul's result-shape
   // reification: a batch dim comes from the operand that carries it, which is
   // B's when A has no such dim or it is 1. It inserts IR only on success, and
   // nothing below fails, so a match failure leaves the IR untouched.
-  FailureOr<mlir::Value> init =
-      createMatmulEmptyTensor(rewriter, loc, resultType, a, b, transA, transB);
+  FailureOr<mlir::Value> init = createMatmulEmptyTensor(
+      rewriter, loc, resultType, a, b, /*transA=*/0, /*transB=*/0);
   if (failed(init))
     return rewriter.notifyMatchFailure(
         op, "matmul destination does not match the operand shapes");
   llvm::SmallVector<mlir::NamedAttribute> attrs;
   attrs.push_back(
-      rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(transA)));
+      rewriter.getNamedAttr("transA", rewriter.getI64IntegerAttr(0)));
   attrs.push_back(
-      rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(transB)));
+      rewriter.getNamedAttr("transB", rewriter.getI64IntegerAttr(0)));
 
-  const BatchPlan plan = planBatchBroadcast(
-      mlir::cast<mlir::RankedTensorType>(a.getType()),
-      mlir::cast<mlir::RankedTensorType>(b.getType()), transA);
+  const BatchPlan plan =
+      planBatchBroadcast(mlir::cast<mlir::RankedTensorType>(a.getType()),
+                         mlir::cast<mlir::RankedTensorType>(b.getType()));
   if (plan.kind == BatchPlan::FoldIntoM) {
     rewriter.replaceOp(op,
                        buildFoldedMatmul(rewriter, loc, context, a, b, *init,

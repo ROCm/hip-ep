@@ -287,8 +287,9 @@ qmatmul_accumulate_k_range(const TA *__restrict__ A, const TB *__restrict__ B,
       const int64_t k = k0 + row4_c + i;
       const bool in_range = a_row < M && k < k_end;
       // A [K, M] costs a strided read here, unlike the contiguous [M, K] one.
-      // Left as is: TransposeMatMulFold folds Transpose into whichever operand
-      // the graph transposes, and attention's Q @ K^T only ever stamps transB.
+      // Left as is: hip-fold-transpose-into-matmul folds a Transpose into
+      // whichever operand the graph transposes, and attention's Q @ K^T only
+      // ever stamps transB.
       const int64_t a_idx = trans_a ? k * M + a_row : a_row * K + k;
       if constexpr (kAWide) {
         // Promoting to int first makes `>> 8` arithmetic for int16 and logical
