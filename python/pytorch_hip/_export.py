@@ -23,7 +23,6 @@ from ._native import (
     Executable,
     ShapeMismatchError,
     configured_library,
-    keep_whole_ops,
 )
 
 # Cached in place of a dynamic compile that failed, so it is not retried.
@@ -59,6 +58,19 @@ def _trace_device(program):
         for value in (*program.state_dict.values(), *program.constants.values())
         if isinstance(value, torch.Tensor)
     }
+    if not devices:
+        # A program without state ran where its example inputs lived, and the
+        # tensors it creates name that device (``arange(..., device=x.device)``).
+        # Tracing anywhere else would mix devices inside the program itself.
+        example_args, example_kwargs = getattr(program, "example_inputs", None) or (
+            (),
+            {},
+        )
+        devices = {
+            value.device
+            for value in torch.utils._pytree.tree_leaves((example_args, example_kwargs))
+            if isinstance(value, torch.Tensor)
+        }
     if len(devices) > 1:
         raise HipepUnsupportedError(
             "The exported program holds state on more than one device"
@@ -216,7 +228,6 @@ class CompiledProgram:
                 wrapper,
                 trace_inputs,
                 dynamic_shapes,
-                keep_whole=keep_whole_ops(self._library),
             )
         if self._trace_device.type == "cpu":
             assembly = _retarget_cpu_devices(assembly, self.device)

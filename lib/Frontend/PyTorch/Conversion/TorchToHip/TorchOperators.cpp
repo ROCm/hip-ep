@@ -18,13 +18,22 @@ namespace {
 
 // Sorted. Each name is lowered by one of the patterns under Patterns/.
 constexpr llvm::StringLiteral loweredTorchOperators[] = {
+    "aten._native_batch_norm_legit_no_training",
+    "aten._upsample_nearest_exact1d.vec",
+    "aten._upsample_nearest_exact2d.vec",
     "aten._weight_norm",
     "aten.argsort.stable",
     "aten.concat",
     "aten.diff",
+    "aten.index_add",
+    "aten.index_copy",
     "aten.sort.stable",
+    "aten.squeeze.dims",
+    "aten.take_along_dim",
+    "aten.tensordot",
     "aten.upsample_linear1d",
-    "aten.upsample_linear1d.vec"};
+    "aten.upsample_linear1d.vec",
+    "aten.vstack"};
 
 } // namespace
 

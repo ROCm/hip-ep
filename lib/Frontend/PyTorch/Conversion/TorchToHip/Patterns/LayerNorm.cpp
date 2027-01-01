@@ -22,6 +22,21 @@ namespace Torch = mlir::torch::Torch;
 
 namespace {
 
+// A constant stands in for an omitted scale or shift: it is folded into the
+// kernel's operand and launches nothing.
+Value filledConstant(OpBuilder &builder, Location loc, ArrayRef<int64_t> shape,
+                     Type element, double value) {
+  auto type = RankedTensorType::get(shape, element);
+  return hip::ConstantOp::create(
+             builder, loc, type,
+             DenseElementsAttr::get(type, FloatAttr::get(element, value)))
+      .getResult();
+}
+
+bool isOmitted(Value operand) {
+  return isa<Torch::NoneType>(operand.getType());
+}
+
 template <typename TorchOp>
 class LayerNormLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -36,11 +51,11 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
 
     constexpr bool isNative =
         std::is_same_v<TorchOp, Torch::AtenNativeLayerNormOp>;
-    if constexpr (isNative) {
-      if (!op.getResult1().use_empty() || !op.getResult2().use_empty())
-        return rewriter.notifyMatchFailure(
-            op, "requires unused mean and inverse std results");
-    }
+    // The kernel writes the mean and inverse standard deviation itself when
+    // they are asked for, so a use of those results costs no extra launch.
+    bool wantsStats = false;
+    if constexpr (isNative)
+      wantsStats = !op.getResult1().use_empty() || !op.getResult2().use_empty();
 
     Value input = adaptor.getInput().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
@@ -104,18 +119,48 @@ class LayerNormLowering : public OpConversionPattern<TorchOp> {
                    .getResult();
     Value init = tensor::EmptyOp::create(rewriter, op.getLoc(),
                                          resultType.getShape(), elementType);
+    SmallVector<Type> resultTypes{resultType};
+    SmallVector<Value> outputs{init};
+    if (wantsStats) {
+      if constexpr (isNative) {
+        auto meanType =
+            this->getTypeConverter()->template convertType<RankedTensorType>(
+                op->getResult(1));
+        auto rstdType =
+            this->getTypeConverter()->template convertType<RankedTensorType>(
+                op->getResult(2));
+        if (!meanType || !rstdType || !meanType.hasStaticShape() ||
+            meanType != rstdType || !meanType.getElementType().isF32())
+          return rewriter.notifyMatchFailure(
+              op, "requires static FP32 mean and inverse std results");
+        resultTypes.push_back(meanType);
+        resultTypes.push_back(rstdType);
+        outputs.push_back(tensor::EmptyOp::create(rewriter, op.getLoc(),
+                                                  meanType.getShape(),
+                                                  meanType.getElementType()));
+        outputs.push_back(tensor::EmptyOp::create(rewriter, op.getLoc(),
+                                                  rstdType.getShape(),
+                                                  rstdType.getElementType()));
+      }
+    }
     int64_t axis = inputType.getRank() - trailingShape.size();
     auto norm = hip::LayerNormOp::create(
-        rewriter, op.getLoc(), TypeRange{resultType}, *ctxOrFailure, input,
-        weight, bias, ValueRange{init}, rewriter.getI64IntegerAttr(axis),
+        rewriter, op.getLoc(), resultTypes, *ctxOrFailure, input, weight, bias,
+        outputs, rewriter.getI64IntegerAttr(axis),
         rewriter.getF32FloatAttr(epsilon), rewriter.getI64IntegerAttr(1),
         // No quantized input or output: the float form of the op.
         /*qdq_input_scale=*/FloatAttr{}, /*qdq_input_zp=*/IntegerAttr{},
         /*qdq_output_scale=*/FloatAttr{}, /*qdq_output_zp=*/IntegerAttr{});
-    if constexpr (isNative)
-      rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
-    else
+    if constexpr (isNative) {
+      if (wantsStats)
+        rewriter.replaceOpWithMultiple(op, {norm->getResults().take_front(1),
+                                            norm->getResults().slice(1, 1),
+                                            norm->getResults().slice(2, 1)});
+      else
+        rewriter.replaceOpWithMultiple(op, {norm->getResults(), {}, {}});
+    } else {
       rewriter.replaceOpWithMultiple(op, {norm->getResults()});
+    }
     return success();
   }
 };
@@ -127,12 +172,13 @@ class BatchNormLowering
   matchAndRewrite(Torch::AtenNativeBatchNormOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (!op.getResult1().use_empty() || !op.getResult2().use_empty() ||
-        adaptor.getInput().size() != 1 || adaptor.getWeight().size() != 1 ||
-        adaptor.getBias().size() != 1 || adaptor.getRunningMean().size() != 1 ||
+        adaptor.getInput().size() != 1 ||
+        (!isOmitted(op.getWeight()) && adaptor.getWeight().size() != 1) ||
+        (!isOmitted(op.getBias()) && adaptor.getBias().size() != 1) ||
+        adaptor.getRunningMean().size() != 1 ||
         adaptor.getRunningVar().size() != 1)
       return rewriter.notifyMatchFailure(
-          op,
-          "requires affine and running statistics, with unused saved results");
+          op, "requires running statistics, with unused saved results");
     bool training;
     if (!matchPattern(op.getTraining(),
                       Torch::m_TorchConstantBool(&training)) ||
@@ -149,8 +195,16 @@ class BatchNormLowering
                                          "requires positive static FP32 input");
     auto paramType =
         RankedTensorType::get({type.getDimSize(1)}, type.getElementType());
-    Value weight = adaptor.getWeight().front(),
-          bias = adaptor.getBias().front();
+    Value weight =
+        isOmitted(op.getWeight())
+            ? filledConstant(rewriter, op.getLoc(), paramType.getShape(),
+                             type.getElementType(), 1.0)
+            : adaptor.getWeight().front();
+    Value bias =
+        isOmitted(op.getBias())
+            ? filledConstant(rewriter, op.getLoc(), paramType.getShape(),
+                             type.getElementType(), 0.0)
+            : adaptor.getBias().front();
     Value mean = adaptor.getRunningMean().front(),
           variance = adaptor.getRunningVar().front();
     if (weight.getType() != paramType || bias.getType() != paramType ||
@@ -181,10 +235,12 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
   LogicalResult
   matchAndRewrite(Torch::AtenRmsNormOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getInput().size() != 1 || adaptor.getWeight().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires an explicit weight");
+    const bool noWeight = isOmitted(op.getWeight());
+    if (adaptor.getInput().size() != 1 ||
+        (!noWeight && adaptor.getWeight().size() != 1))
+      return rewriter.notifyMatchFailure(op, "requires one input and weight");
     Value input = adaptor.getInput().front();
-    Value weight = adaptor.getWeight().front();
+    Value weight = noWeight ? Value() : adaptor.getWeight().front();
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto result =
         getTypeConverter()->convertType<RankedTensorType>(op.getResult());
@@ -210,16 +266,19 @@ class RmsNormLowering : public OpConversionPattern<Torch::AtenRmsNormOp> {
         return rewriter.notifyMatchFailure(
             op, "normalized shape must match input tail");
     }
+    if (noWeight)
+      weight = filledConstant(rewriter, op.getLoc(), tail,
+                              type.getElementType(), 1.0);
     if (weight.getType() != RankedTensorType::get(tail, type.getElementType()))
       return rewriter.notifyMatchFailure(op,
                                          "weight must match normalized shape");
-    // eps=None is the machine epsilon of PyTorch's computation type, which is
-    // FP32 for FP16 inputs too.
+    // An omitted epsilon is the machine epsilon of PyTorch's computation type,
+    // which is FP32 for FP16 inputs too.
     float epsilon = std::numeric_limits<float>::epsilon();
-    if (!isa<Torch::NoneType>(op.getEps().getType())) {
+    if (!isOmitted(op.getEps())) {
       auto eps = op.getEps().getDefiningOp<Torch::ConstantFloatOp>();
       if (!eps)
-        return rewriter.notifyMatchFailure(op, "requires constant epsilon");
+        return rewriter.notifyMatchFailure(op, "requires a constant epsilon");
       epsilon = static_cast<float>(eps.getValueAttr().getValueAsDouble());
     }
     if (!std::isfinite(epsilon) || epsilon < 0)
@@ -255,12 +314,16 @@ class GroupNormLowering : public OpConversionPattern<TorchOp> {
         return rewriter.notifyMatchFailure(
             op, "requires unused mean and inverse std results");
     }
-    if (adaptor.getInput().size() != 1 || adaptor.getWeight().size() != 1 ||
-        adaptor.getBias().size() != 1)
-      return rewriter.notifyMatchFailure(op, "requires affine weight and bias");
+    const bool noWeight = isOmitted(op.getWeight());
+    const bool noBias = isOmitted(op.getBias());
+    if (adaptor.getInput().size() != 1 ||
+        (!noWeight && adaptor.getWeight().size() != 1) ||
+        (!noBias && adaptor.getBias().size() != 1))
+      return rewriter.notifyMatchFailure(op,
+                                         "requires one input, weight, bias");
     Value input = adaptor.getInput().front();
-    Value weight = adaptor.getWeight().front();
-    Value bias = adaptor.getBias().front();
+    Value weight = noWeight ? Value() : adaptor.getWeight().front();
+    Value bias = noBias ? Value() : adaptor.getBias().front();
     auto type = dyn_cast<RankedTensorType>(input.getType());
     auto output =
         this->getTypeConverter()->template convertType<RankedTensorType>(
@@ -273,6 +336,12 @@ class GroupNormLowering : public OpConversionPattern<TorchOp> {
           op, "requires positive static FP16 or FP32 tensor");
     auto affine =
         RankedTensorType::get({type.getDimSize(1)}, type.getElementType());
+    if (noWeight)
+      weight = filledConstant(rewriter, op.getLoc(), affine.getShape(),
+                              type.getElementType(), 1.0);
+    if (noBias)
+      bias = filledConstant(rewriter, op.getLoc(), affine.getShape(),
+                            type.getElementType(), 0.0);
     if (weight.getType() != affine || bias.getType() != affine)
       return rewriter.notifyMatchFailure(
           op, "affine tensors must match channels and dtype");

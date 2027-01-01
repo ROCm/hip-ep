@@ -19,6 +19,8 @@
 #include "torch-mlir/Dialect/Torch/IR/TorchOps.h"
 #include "torch-mlir/Dialect/Torch/Utils/Utils.h"
 
+#include <type_traits>
+
 using namespace mlir;
 namespace Torch = mlir::torch::Torch;
 
@@ -317,6 +319,58 @@ class ArangeLowering
   }
 };
 
+// arange(end) and arange(start, end) are arange(start, end, 1). Rewriting them
+// onto the three-operand form keeps one set of range checks and one hip.range
+// lowering.
+template <typename TorchOp>
+class ArangeDefaultStepLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type element =
+        cast<Torch::ValueTensorType>(op.getResult().getType()).getDtype();
+    // Float bounds make a float range; keep the unit step the same kind.
+    auto isFloat = [](Value value) {
+      return isa<Torch::FloatType>(value.getType());
+    };
+    bool floating = isFloat(op.getEnd());
+    Value start;
+    if constexpr (std::is_same_v<TorchOp, Torch::AtenArangeStartOp>) {
+      start = op.getStart();
+      floating |= isFloat(start);
+    }
+    auto number = [&](int64_t value) -> Value {
+      if (floating)
+        return Torch::ConstantFloatOp::create(
+            rewriter, loc,
+            rewriter.getF64FloatAttr(static_cast<double>(value)));
+      return Torch::ConstantIntOp::create(rewriter, loc,
+                                          rewriter.getI64IntegerAttr(value));
+    };
+    if (!start)
+      start = number(0);
+    Value step = number(1);
+
+    // A missing dtype means int64 for integer bounds and the default float
+    // type for float bounds; the three-operand lowering wants it spelled out
+    // unless it is int64.
+    Value dtype = op.getDtype();
+    if (isa<Torch::NoneType>(dtype.getType()) && !element.isSignedInteger(64))
+      dtype = Torch::ConstantIntOp::create(
+          rewriter, loc,
+          rewriter.getI64IntegerAttr(
+              static_cast<int64_t>(Torch::getScalarTypeForType(element))));
+    rewriter.replaceOpWithNewOp<Torch::AtenArangeStartStepOp>(
+        op, op.getType(), start, op.getEnd(), step, dtype, op.getLayout(),
+        op.getDevice(), op.getPinMemory());
+    return success();
+  }
+};
+
 template <typename TorchOp>
 class ParameterConstantLowering : public OpConversionPattern<TorchOp> {
   using Base = OpConversionPattern<TorchOp>;
@@ -335,6 +389,8 @@ class ParameterConstantLowering : public OpConversionPattern<TorchOp> {
 void hip::pytorch::populateConstantPatterns(RewritePatternSet &patterns,
                                             const TypeConverter &converter) {
   patterns.add<LiteralLowering, FloatConstantLowering, ArangeLowering,
+               ArangeDefaultStepLowering<Torch::AtenArangeOp>,
+               ArangeDefaultStepLowering<Torch::AtenArangeStartOp>,
                ParameterConstantLowering<Torch::ConstantDeviceOp>,
                ParameterConstantLowering<Torch::ConstantStrOp>>(
       converter, patterns.getContext());

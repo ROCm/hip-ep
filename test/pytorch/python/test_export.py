@@ -56,7 +56,7 @@ def fake_native(monkeypatch):
         def output_shapes(self, shapes):
             return shapes
 
-    def fake_import(module, inputs, dynamic_shapes=None, *, keep_whole):
+    def fake_import(module, inputs, dynamic_shapes=None):
         compiled.append(tuple(tensor.shape for tensor in inputs))
         program = torch.export.export(module, inputs, strict=False)
         return b"", program.call_spec.out_spec
@@ -65,7 +65,6 @@ def fake_native(monkeypatch):
         return [tensor.clone() for tensor in inputs]
 
     monkeypatch.setattr(_export, "configured_library", object)
-    monkeypatch.setattr(_export, "keep_whole_ops", lambda library: ())
     monkeypatch.setattr(_export, "import_mlir", fake_import)
     monkeypatch.setattr(_export, "Executable", FakeExecutable)
     monkeypatch.setattr(_export, "run_executable", fake_run)
@@ -106,6 +105,20 @@ def test_cpu_placements_become_the_compile_device():
     assert _export._retarget_cpu_devices(cuda, torch.device("cuda", 1)) == cuda
 
 
+def test_a_stateless_program_traces_on_its_example_input_device():
+    # A program that creates tensors with ``device=x.device`` names the device
+    # its example inputs lived on, so the re-trace must run there too.
+    class Positions(torch.nn.Module):
+        def forward(self, x):
+            return x + torch.arange(4, device=x.device)
+
+    program = torch.export.export(Positions(), (torch.empty(4, device="meta"),))
+    assert _export._trace_device(program) == torch.device("meta")
+
+    program = torch.export.export(Positions(), (torch.zeros(4),))
+    assert _export._trace_device(program) == torch.device("cpu")
+
+
 def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatch):
     assemblies = []
 
@@ -125,7 +138,7 @@ def test_a_cpu_trace_is_retargeted_to_the_compile_device(fake_native, monkeypatc
         "import_mlir",
         lambda module, inputs, shapes=None, **_: (
             cpu_graph,
-            fake_import(module, inputs, keep_whole=())[1],
+            fake_import(module, inputs)[1],
         ),
     )
     compiled = _export.CompiledProgram(_program(), torch.device("cuda", 0))

@@ -54,6 +54,28 @@ getReductionAxes(Torch::AtenSumDimIntListOp op) {
 FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenMeanDimOp op) {
   return getListReductionAxes(op);
 }
+// aten.sum, aten.mean and aten.prod without a dim reduce every axis and drop
+// them.
+template <typename TorchOp>
+FailureOr<SmallVector<int64_t>> getAllReductionAxes(TorchOp op) {
+  auto input = dyn_cast<Torch::ValueTensorType>(op.getSelf().getType());
+  if (!input || !input.hasSizes() || input.getSizes().empty())
+    return failure();
+  SmallVector<int64_t> axes;
+  for (int64_t axis = 0; axis < static_cast<int64_t>(input.getSizes().size());
+       ++axis)
+    axes.push_back(axis);
+  return axes;
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenSumOp op) {
+  return getAllReductionAxes(op);
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenMeanOp op) {
+  return getAllReductionAxes(op);
+}
+FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenProdOp op) {
+  return getAllReductionAxes(op);
+}
 FailureOr<SmallVector<int64_t>> getReductionAxes(Torch::AtenProdDimIntOp op) {
   int64_t axis;
   if (!matchPattern(op.getDim(), Torch::m_TorchConstantInt(&axis)))
@@ -94,8 +116,13 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
   LogicalResult
   matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getSelf().size() != 1 || !adaptor.getDtype().empty())
-      return rewriter.notifyMatchFailure(op, "requires the input's dtype");
+    if (adaptor.getSelf().size() != 1)
+      return rewriter.notifyMatchFailure(op, "requires a tensor input");
+    // An explicit dtype is the result type already; it never asks for a cast
+    // of its own, so it is accepted exactly when it names that type.
+    if (!isa<Torch::NoneType>(op.getDtype().getType()) &&
+        !hip::pytorch::dtypeOperandMatchesResult(op.getDtype(), op.getResult()))
+      return rewriter.notifyMatchFailure(op, "dtype must match the result");
     Value input = adaptor.getSelf().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
@@ -116,15 +143,25 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
     const bool sameType =
         source == element && (element.isF16() || element.isBF16() ||
                               element.isF32() || element.isSignlessInteger(64));
+    // A sum of INT32 accumulates in INT64, as ATen promotes integers.
+    const bool widenInt32 =
+        isSum && source.isSignlessInteger(32) && element.isSignlessInteger(64);
     constexpr bool isMean = std::is_same_v<HipOp, hip::ReduceMeanOp>;
-    if ((!countMask && !sameType) ||
+    if ((!countMask && !sameType && !widenInt32) ||
         (isMean && !element.isF16() && !element.isF32()))
       return rewriter.notifyMatchFailure(op, "unsupported reduction dtype");
 
     auto constantAxes = getReductionAxes(op);
-    bool keepDims;
-    if (failed(constantAxes) ||
-        !matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDims)))
+    // The reductions over every axis have no keepdim operand: they drop them.
+    constexpr bool reducesAll = std::is_same_v<TorchOp, Torch::AtenSumOp> ||
+                                std::is_same_v<TorchOp, Torch::AtenMeanOp> ||
+                                std::is_same_v<TorchOp, Torch::AtenProdOp>;
+    bool keepDims = false;
+    bool constantKeepDims = true;
+    if constexpr (!reducesAll)
+      constantKeepDims =
+          matchPattern(op.getKeepdim(), Torch::m_TorchConstantBool(&keepDims));
+    if (failed(constantAxes) || !constantKeepDims)
       return rewriter.notifyMatchFailure(op,
                                          "requires constant axes and keepdim");
     SmallVector<int64_t> &axes = *constantAxes;
@@ -160,6 +197,12 @@ class StaticReductionLowering : public OpConversionPattern<TorchOp> {
                                    integers)
                   ->getResult(0);
     }
+    if (widenInt32)
+      input = hip::CastOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, element),
+                  rewriter.getI64IntegerAttr(hip::pytorch::kCastInt64))
+                  ->getResult(0);
     bool contiguous =
         axes.back() - axes.front() + 1 == static_cast<int64_t>(axes.size());
     if (!contiguous && isMean)
@@ -787,15 +830,18 @@ class AllLowering : public OpConversionPattern<TorchOp> {
     return success();
   }
 };
-class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename TorchOp, bool Minimum>
+class ArgExtremumLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenArgmaxOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Value input = adaptor.getSelf();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     int64_t axis;
     bool keepDim;
     if (!inputType || !resultType || !inputType.hasStaticShape() ||
@@ -829,6 +875,13 @@ class ArgmaxLowering : public OpConversionPattern<Torch::AtenArgmaxOp> {
     Location loc = op.getLoc();
     Value init =
         tensor::EmptyOp::create(rewriter, loc, shape, rewriter.getI64Type());
+    // The minimum is the maximum of the negation; ArgMax keeps the first of
+    // equal values and propagates the first NaN, as torch does for both.
+    if constexpr (Minimum)
+      input = hip::NegOp::create(
+                  rewriter, loc, context, input,
+                  hip::pytorch::emptyLike(rewriter, loc, input, element))
+                  ->getResult(0);
     Value result = hip::ArgMaxOp::create(rewriter, loc, context, input, init,
                                          rewriter.getI64IntegerAttr(axis),
                                          rewriter.getI64IntegerAttr(keepDim),
@@ -890,17 +943,24 @@ class SoftmaxLowering : public OpConversionPattern<Torch::Aten_SoftmaxOp> {
     return success();
   }
 };
-class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
-  using OpConversionPattern::OpConversionPattern;
+/// softmax.int and log_softmax.int. The log form is the same row kernel with
+/// log_output, so it never forms the probabilities; it, like the quantized
+/// kernels, reads the last axis only. Softmax over any other axis uses the
+/// strided kernel, with no transpose copies around it.
+template <typename TorchOp, bool Log>
+class SoftmaxIntLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
   LogicalResult
-  matchAndRewrite(Torch::AtenSoftmaxIntOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, typename Base::OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (adaptor.getSelf().size() != 1)
       return rewriter.notifyMatchFailure(op, "requires a tensor input");
     Value input = adaptor.getSelf().front();
     auto source = dyn_cast<RankedTensorType>(input.getType());
     auto result =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     int64_t axis;
     if (!source || !result || source.getRank() == 0 ||
         source.getShape() != result.getShape() ||
@@ -908,9 +968,12 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
       return rewriter.notifyMatchFailure(
           op, "requires an unchanged shape and axis");
     axis = Torch::toPositiveDim(axis, source.getRank());
-    if (axis != source.getRank() - 1)
-      return rewriter.notifyMatchFailure(op,
-                                         "requires the last softmax dimension");
+    if (axis < 0 || axis >= source.getRank())
+      return rewriter.notifyMatchFailure(op, "softmax dimension out of range");
+    const bool lastAxis = axis == source.getRank() - 1;
+    if (Log && !lastAxis)
+      return rewriter.notifyMatchFailure(
+          op, "requires the last log_softmax dimension");
     Type inElement = source.getElementType();
     Type outElement = result.getElementType();
     if (isa<Torch::NoneType>(op.getDtype().getType())) {
@@ -941,7 +1004,8 @@ class SoftmaxIntLowering : public OpConversionPattern<Torch::AtenSoftmaxIntOp> {
                   ->getResult(0);
     }
     Value init = hip::pytorch::emptyLike(rewriter, loc, input, outElement);
-    rewriter.replaceOpWithNewOp<hip::MiopenSoftmaxOp>(op, context, input, init);
+    rewriter.template replaceOpWithNewOp<hip::MiopenSoftmaxOp>(
+        op, context, input, init, Log, lastAxis ? int64_t(-1) : axis);
     return success();
   }
 };
@@ -1058,11 +1122,17 @@ void populateReductionPatterns(RewritePatternSet &patterns,
       StaticReductionLowering<Torch::AtenMeanDimOp, hip::ReduceMeanOp>,
       StaticReductionLowering<Torch::AtenSumDimIntListOp, hip::ReduceSumOp>,
       StaticReductionLowering<Torch::AtenProdDimIntOp, hip::ReduceProdOp>,
+      StaticReductionLowering<Torch::AtenSumOp, hip::ReduceSumOp>,
+      StaticReductionLowering<Torch::AtenMeanOp, hip::ReduceMeanOp>,
+      StaticReductionLowering<Torch::AtenProdOp, hip::ReduceProdOp>,
       MaxAllLowering<Torch::AtenMaxOp, hip::ReduceMaxOp>,
       MaxAllLowering<Torch::AtenMinOp, hip::ReduceMinOp>,
       MaxDimLowering<Torch::AtenMaxDimOp, false>,
-      MaxDimLowering<Torch::AtenMinDimOp, true>, ArgmaxLowering,
-      SoftmaxLowering, SoftmaxIntLowering, CumsumLowering>(
+      MaxDimLowering<Torch::AtenMinDimOp, true>,
+      ArgExtremumLowering<Torch::AtenArgmaxOp, false>,
+      ArgExtremumLowering<Torch::AtenArgminOp, true>, SoftmaxLowering,
+      SoftmaxIntLowering<Torch::AtenSoftmaxIntOp, false>,
+      SoftmaxIntLowering<Torch::AtenLogSoftmaxIntOp, true>, CumsumLowering>(
       converter, patterns.getContext());
 }
 

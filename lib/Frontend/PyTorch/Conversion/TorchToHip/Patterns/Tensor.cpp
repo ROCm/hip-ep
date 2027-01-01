@@ -58,6 +58,30 @@ template <typename TorchOp> bool matchesDefaultCast(TorchOp op, Type target) {
          matchPattern(op.getCopy(), Torch::m_TorchConstantBool(&copy)) && !copy;
 }
 
+// aten._to_copy has no copy flag: it always copies, which a functional graph
+// cannot tell from the cast itself. The tensor stays on the compile device,
+// strided and unpinned.
+bool matchesDefaultCast(Torch::Aten_ToCopyOp op, Type target) {
+  int64_t dtype;
+  bool nonBlocking;
+  bool pin;
+  int64_t layout;
+  return matchPattern(op.getDtype(), Torch::m_TorchConstantInt(&dtype)) &&
+         dtype == static_cast<int64_t>(Torch::getScalarTypeForType(target)) &&
+         matchPattern(op.getNonBlocking(),
+                      Torch::m_TorchConstantBool(&nonBlocking)) &&
+         !nonBlocking &&
+         (isa<Torch::NoneType>(op.getLayout().getType()) ||
+          (matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) &&
+           layout == 0)) &&
+         (isa<Torch::NoneType>(op.getPinMemory().getType()) ||
+          (matchPattern(op.getPinMemory(), Torch::m_TorchConstantBool(&pin)) &&
+           !pin)) &&
+         (isa<Torch::NoneType>(op.getDevice().getType()) ||
+          hip::pytorch::isCompileDevice(op.getDevice(),
+                                        /*noneInheritsInput=*/true));
+}
+
 Value emitCast(ConversionPatternRewriter &rewriter, Location loc, Value context,
                Value input, Value init, int64_t code) {
   return hip::CastOp::create(rewriter, loc, context, input, init,
@@ -77,20 +101,31 @@ bool hasExpressibleSignedness(Type fromTorchDtype, Type toTorchDtype) {
          !toTorchDtype.isUnsignedInteger();
 }
 
-class ToDtypeLowering : public OpConversionPattern<Torch::AtenToDtypeOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename TorchOp>
+class ToDtypeLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OneToNOpAdaptor;
 
   LogicalResult
-  matchAndRewrite(Torch::AtenToDtypeOp op, OneToNOpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getSelf().size() != 1 || !adaptor.getMemoryFormat().empty())
-      return rewriter.notifyMatchFailure(op,
-                                         "requires an implicit memory format");
+    // Contiguous (0) and preserve (1) are the dense layout every tensor here
+    // already has; channels-last formats would need a permutation.
+    int64_t format;
+    const bool denseFormat =
+        adaptor.getMemoryFormat().empty() ||
+        (matchPattern(op.getMemoryFormat(),
+                      Torch::m_TorchConstantInt(&format)) &&
+         (format == 0 || format == 1));
+    if (adaptor.getSelf().size() != 1 || !denseFormat)
+      return rewriter.notifyMatchFailure(op, "requires a dense memory format");
 
     Value input = adaptor.getSelf().front();
     auto inputType = dyn_cast<RankedTensorType>(input.getType());
     auto resultType =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (!inputType || !resultType ||
         (inputType.hasStaticShape() && !getStaticElementCount(inputType)) ||
         inputType.getShape() != resultType.getShape())
@@ -571,11 +606,11 @@ namespace mlir::hip::pytorch {
 
 void populateTensorPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter) {
-  patterns
-      .add<ToDtypeLowering, PrimsCastLowering, ToDeviceLowering,
-           ViewLowering<Torch::AtenViewOp>, ViewLowering<Torch::AtenReshapeOp>,
-           PermuteLowering, TransposeLowering>(converter,
-                                               patterns.getContext());
+  patterns.add<ToDtypeLowering<Torch::AtenToDtypeOp>,
+               ToDtypeLowering<Torch::Aten_ToCopyOp>, PrimsCastLowering,
+               ToDeviceLowering, ViewLowering<Torch::AtenViewOp>,
+               ViewLowering<Torch::AtenReshapeOp>, PermuteLowering,
+               TransposeLowering>(converter, patterns.getContext());
 }
 
 } // namespace mlir::hip::pytorch

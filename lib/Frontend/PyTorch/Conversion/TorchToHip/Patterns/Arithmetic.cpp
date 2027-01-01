@@ -644,6 +644,134 @@ class WhereLowering : public OpConversionPattern<Torch::AtenWhereSelfOp> {
   }
 };
 
+/// masked_fill(self, mask, value) = where(mask, value, self): one select kernel
+/// over a rank-0 constant that the kernel broadcasts, with no fill tensor.
+class MaskedFillScalarLowering
+    : public OpConversionPattern<Torch::AtenMaskedFillScalarOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Torch::AtenMaskedFillScalarOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value self = adaptor.getSelf();
+    Value mask = adaptor.getMask();
+    auto selfType = dyn_cast<RankedTensorType>(self.getType());
+    auto maskType = dyn_cast<RankedTensorType>(mask.getType());
+    auto resultType =
+        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+    if (!selfType || !maskType || selfType != resultType ||
+        selfType.getRank() > 8 ||
+        !maskType.getElementType().isSignlessInteger(1))
+      return rewriter.notifyMatchFailure(
+          op, "requires a Boolean mask and a result of the input's type");
+    Type element = selfType.getElementType();
+    // A mask that broadcasts the input up would change the result shape.
+    if (!hip::isResultTypeCompatibleWithInferredShape(resultType,
+                                                      selfType.getShape()) ||
+        maskType.getRank() > selfType.getRank())
+      return rewriter.notifyMatchFailure(op,
+                                         "requires a mask no larger than self");
+
+    auto scalarType = RankedTensorType::get({}, element);
+    Attribute value;
+    if (auto integer = op.getValue().getDefiningOp<Torch::ConstantIntOp>()) {
+      int64_t v = integer.getValueAttr().getValue().getSExtValue();
+      if (element.isSignlessInteger(32) || element.isSignlessInteger(64))
+        value = rewriter.getIntegerAttr(element, v);
+      else if (isa<FloatType>(element))
+        value = rewriter.getFloatAttr(element, static_cast<double>(v));
+    } else if (auto fp =
+                   op.getValue().getDefiningOp<Torch::ConstantFloatOp>()) {
+      if (isa<FloatType>(element)) {
+        // Round through the element type, as ATen casts the scalar to it.
+        APFloat f = fp.getValueAttr().getValue();
+        bool lost;
+        f.convert(cast<FloatType>(element).getFloatSemantics(),
+                  APFloat::rmNearestTiesToEven, &lost);
+        value = rewriter.getFloatAttr(element, f);
+      }
+    }
+    if (!value ||
+        (!element.isF16() && !element.isF32() && !element.isBF16() &&
+         !element.isSignlessInteger(32) && !element.isSignlessInteger(64)))
+      return rewriter.notifyMatchFailure(
+          op, "requires a constant scalar of the input's FP16, FP32, BF16, I32 "
+              "or I64 type");
+
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Value fill =
+        hip::ConstantOp::create(rewriter, loc, scalarType,
+                                DenseElementsAttr::get(scalarType, value))
+            ->getResult(0);
+    Value init = hip::pytorch::emptyLike(rewriter, loc, self, element);
+    auto selected = hip::WhereOp::create(rewriter, loc, *ctxOrFailure, mask,
+                                         fill, self, init);
+    rewriter.replaceOp(op, selected->getResult(0));
+    return success();
+  }
+};
+
+/// fmod.Tensor and remainder.Tensor as one hip.mod. `Fmod` selects the kernel
+/// mode: 1 is C fmod, which is torch.fmod for floats; 0 is integer modulo with
+/// the sign of the divisor, which is torch.remainder for integers. Float
+/// remainder needs a sign fix on top of fmod and is not lowered here.
+template <typename TorchOp, int64_t Fmod>
+class ModTensorLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+
+  LogicalResult
+  matchAndRewrite(TorchOp op, typename Base::OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value lhs = adaptor.getSelf();
+    Value rhs = adaptor.getOther();
+    auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
+    auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
+    auto resultType =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (!lhsType || !rhsType || !resultType || resultType.getRank() > 8)
+      return rewriter.notifyMatchFailure(op, "requires ranked tensors");
+    Type element = resultType.getElementType();
+    const bool floating = element.isF16() || element.isF32();
+    const bool integer =
+        element.isSignlessInteger(32) || element.isSignlessInteger(64);
+    if (lhsType.getElementType() != element ||
+        rhsType.getElementType() != element || (Fmod ? !floating : !integer))
+      return rewriter.notifyMatchFailure(
+          op, "requires matching FP16/FP32 (fmod) or I32/I64 (remainder)");
+    FailureOr<SmallVector<int64_t>> shape = hip::pytorch::inferBroadcast(
+        op.getLoc(), lhsType.getShape(), rhsType.getShape());
+    if (failed(shape) ||
+        !hip::isResultTypeCompatibleWithInferredShape(resultType, *shape))
+      return rewriter.notifyMatchFailure(op,
+                                         "has incompatible broadcast shapes");
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    if (failed(ctxOrFailure))
+      return failure();
+    Location loc = op.getLoc();
+    Value init;
+    if (resultType.hasStaticShape()) {
+      init = tensor::EmptyOp::create(rewriter, loc, *shape, element);
+    } else {
+      FailureOr<Value> empty = hip::createBroadcastEmptyTensor(
+          rewriter, loc, resultType, ValueRange{lhs, rhs});
+      if (failed(empty))
+        return rewriter.notifyMatchFailure(
+            op, "cannot size the dynamic broadcast result");
+      init = *empty;
+    }
+    rewriter.replaceOp(op, hip::ModOp::create(rewriter, loc, *ctxOrFailure, lhs,
+                                              rhs, init,
+                                              rewriter.getI64IntegerAttr(Fmod))
+                               ->getResult(0));
+    return success();
+  }
+};
+
 class DivFloorLowering
     : public OpConversionPattern<Torch::AtenDivTensorModeOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -1093,8 +1221,10 @@ void hip::pytorch::populateArithmeticPatterns(RewritePatternSet &patterns,
                UnaryLowering<Torch::AtenTanhOp, hip::TanhOp>,
                UnaryLowering<Torch::AtenErfOp, hip::ErfOp>,
                UnaryLowering<Torch::AtenNegOp, hip::NegOp>, GeluLowering,
-               RsqrtLowering, WhereLowering, DivFloorLowering,
-               ScalarBasePowLowering<Torch::AtenPowScalarOp>,
+               RsqrtLowering, WhereLowering, MaskedFillScalarLowering,
+               ModTensorLowering<Torch::AtenFmodTensorOp, 1>,
+               ModTensorLowering<Torch::AtenRemainderTensorOp, 0>,
+               DivFloorLowering, ScalarBasePowLowering<Torch::AtenPowScalarOp>,
                ScalarBasePowLowering<Torch::AtenPowTensorTensorOp>>(
       converter, patterns.getContext());
 }

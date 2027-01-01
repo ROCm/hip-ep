@@ -270,15 +270,69 @@ class IsFiniteLowering : public OpConversionPattern<Torch::AtenIsfiniteOp> {
   }
 };
 
-class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
-  using OpConversionPattern::OpConversionPattern;
+// isnan, isposinf and isneginf: one kernel each. The infinities compare equal
+// to a rank-0 literal, which is exact and false for NaN, as in ATen.
+enum class FloatTest { NaN, PosInf, NegInf };
+
+template <typename TorchOp, FloatTest Test>
+class FloatTestLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
   LogicalResult
-  matchAndRewrite(Torch::AtenSignOp op, OpAdaptor adaptor,
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
     auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
     auto output =
-        getTypeConverter()->convertType<RankedTensorType>(op.getResult());
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (failed(ctxOrFailure) || !input || !isBooleanTensor(output) ||
+        input.getShape() != output.getShape() || input.getRank() > 4 ||
+        (!input.getElementType().isF16() && !input.getElementType().isF32()))
+      return rewriter.notifyMatchFailure(
+          op, "requires FP16/FP32 input of rank at most four");
+    Location loc = op.getLoc();
+    Value init =
+        emptyOf(rewriter, loc, adaptor.getSelf(), output.getElementType());
+    Value result;
+    if constexpr (Test == FloatTest::NaN) {
+      result = hip::IsNaNOp::create(rewriter, loc, *ctxOrFailure,
+                                    adaptor.getSelf(), init)
+                   ->getResult(0);
+    } else {
+      auto scalar = RankedTensorType::get({}, input.getElementType());
+      APFloat infinity = APFloat::getInf(
+          cast<FloatType>(input.getElementType()).getFloatSemantics(),
+          /*Negative=*/Test == FloatTest::NegInf);
+      Value bound =
+          hip::ConstantOp::create(rewriter, loc, scalar,
+                                  DenseElementsAttr::get(scalar, infinity))
+              .getResult();
+      result = hip::EqualOp::create(rewriter, loc, *ctxOrFailure,
+                                    adaptor.getSelf(), bound, init)
+                   ->getResult(0);
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// aten.sgn is aten.sign for the real dtypes hip-ep has; complex tensors are
+// not representable.
+template <typename TorchOp>
+class SignLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto output =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
     if (failed(ctxOrFailure) || !input || input != output ||
         input.getRank() > 4)
       return rewriter.notifyMatchFailure(
@@ -317,6 +371,76 @@ class SignLowering : public OpConversionPattern<Torch::AtenSignOp> {
                    ->getResult(0);
     }
     rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+// The triangle of a constant, such as the causal mask ones(t, t).triu(1), is
+// itself a constant: folding it needs no kernel and works for every element
+// type, including the boolean masks hip.trilu does not take.
+DenseElementsAttr foldConstantTriangle(Value input, RankedTensorType type,
+                                       int64_t diagonal, bool upper) {
+  auto constant = input.getDefiningOp<hip::ConstantOp>();
+  auto value =
+      constant ? dyn_cast_or_null<DenseElementsAttr>(constant.getValueAttr())
+               : DenseElementsAttr();
+  if (!value || !type.hasStaticShape() || type.getNumElements() > (1 << 20))
+    return {};
+  int64_t rows = type.getDimSize(type.getRank() - 2);
+  int64_t cols = type.getDimSize(type.getRank() - 1);
+  Type element = type.getElementType();
+  Attribute zero = isa<FloatType>(element)
+                       ? Attribute(FloatAttr::get(element, 0.0))
+                       : Attribute(IntegerAttr::get(element, 0));
+  SmallVector<Attribute> data(value.getValues<Attribute>());
+  for (auto [index, entry] : llvm::enumerate(data)) {
+    int64_t col = static_cast<int64_t>(index) % cols;
+    int64_t row = (static_cast<int64_t>(index) / cols) % rows;
+    if (upper ? col - row < diagonal : col - row > diagonal)
+      entry = zero;
+  }
+  return DenseElementsAttr::get(type, data);
+}
+
+// tril and triu keep one triangle of the last two dimensions and zero the rest,
+// which is hip.trilu (ONNX Trilu) with k the constant diagonal offset.
+template <typename TorchOp, bool Upper>
+class TriluLowering : public OpConversionPattern<TorchOp> {
+  using Base = OpConversionPattern<TorchOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+  LogicalResult
+  matchAndRewrite(TorchOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Value> ctxOrFailure = hip::getContextArg(op, rewriter);
+    auto input = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+    auto output =
+        this->getTypeConverter()->template convertType<RankedTensorType>(
+            op.getResult());
+    if (failed(ctxOrFailure) || !input || input != output ||
+        input.getRank() < 2)
+      return rewriter.notifyMatchFailure(
+          op, "requires matching tensors of rank at least two");
+    int64_t diagonal;
+    if (!matchPattern(op.getDiagonal(), Torch::m_TorchConstantInt(&diagonal)))
+      return rewriter.notifyMatchFailure(op, "requires a constant diagonal");
+    if (DenseElementsAttr folded =
+            foldConstantTriangle(adaptor.getSelf(), input, diagonal, Upper)) {
+      rewriter.replaceOpWithNewOp<hip::ConstantOp>(op, input, folded);
+      return success();
+    }
+    Type element = input.getElementType();
+    if (!element.isF16() && !element.isBF16() && !element.isF32())
+      return rewriter.notifyMatchFailure(op, "requires FP16, BF16 or FP32");
+    Location loc = op.getLoc();
+    // SI64Attr is signed; a signless attribute fails the op's constraint.
+    auto si64 = rewriter.getIntegerType(64, /*isSigned=*/true);
+    auto result = hip::TriluOp::create(
+        rewriter, loc, output, *ctxOrFailure, adaptor.getSelf(),
+        emptyOf(rewriter, loc, adaptor.getSelf(), element),
+        rewriter.getIntegerAttr(si64, diagonal),
+        rewriter.getIntegerAttr(si64, Upper ? 1 : 0));
+    rewriter.replaceOp(op, result->getResult(0));
     return success();
   }
 };
@@ -499,7 +623,12 @@ namespace mlir::hip::pytorch {
 void populateElementwisePatterns(RewritePatternSet &patterns,
                                  const TypeConverter &converter) {
   patterns.add<
-      IsFiniteLowering, SignLowering,
+      IsFiniteLowering, FloatTestLowering<Torch::AtenIsnanOp, FloatTest::NaN>,
+      FloatTestLowering<Torch::AtenIsposinfOp, FloatTest::PosInf>,
+      FloatTestLowering<Torch::AtenIsneginfOp, FloatTest::NegInf>,
+      SignLowering<Torch::AtenSignOp>, SignLowering<Torch::AtenSgnOp>,
+      TriluLowering<Torch::AtenTriuOp, true>,
+      TriluLowering<Torch::AtenTrilOp, false>,
       IntegerExtremumLowering<Torch::AtenMaximumOp, true>,
       IntegerExtremumLowering<Torch::AtenMinimumOp, false>,
       BooleanNotLowering<Torch::AtenBitwiseNotOp>,
@@ -509,6 +638,7 @@ void populateElementwisePatterns(RewritePatternSet &patterns,
       BooleanBinaryLowering<Torch::AtenBitwiseOrTensorOp, hip::OrOp>,
       BooleanBinaryLowering<Torch::AtenBitwiseAndTensorOp, hip::AndOp>,
       BooleanBinaryLowering<Torch::Aten__And__TensorOp, hip::AndOp>,
+      BooleanBinaryLowering<Torch::Aten__Or__TensorOp, hip::OrOp>,
       BooleanXorLowering<Torch::AtenLogicalXorOp>,
       BooleanXorLowering<Torch::AtenBitwiseXorTensorOp>,
       TensorComparisonLowering<Torch::AtenEqTensorOp, ScalarComparison::Equal>,

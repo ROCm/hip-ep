@@ -3,6 +3,7 @@
  * Licensed under the MIT License.
  */
 
+#include "Conversion/TorchToHip/CompileDevice.h"
 #include "Conversion/TorchToHip/Patterns.h"
 
 #include "Conversion/TorchToHip/TorchShape.h"
@@ -223,8 +224,12 @@ class AssertTensorMetadata
   matchAndRewrite(Torch::Aten_AssertTensorMetadataOp op, OneToNOpAdaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto type = dyn_cast<Torch::ValueTensorType>(op.getA().getType());
+    // Every tensor of the graph lives on the compile device: inputs are bound
+    // there and a creation op placed elsewhere is refused. So an asserted
+    // device holds when it names the compile device, and cannot otherwise.
     if (!type || !type.hasSizes() || !type.hasDtype() ||
-        !isa<Torch::NoneType>(op.getDevice().getType()))
+        !hip::pytorch::isCompileDevice(op.getDevice(),
+                                       /*noneInheritsInput=*/true))
       return rewriter.notifyMatchFailure(
           op, "cannot prove requested device metadata");
 
@@ -268,8 +273,11 @@ class AssertTensorMetadata
     }
     if (!isa<Torch::NoneType>(op.getLayout().getType())) {
       int64_t layout;
+      // Every value tensor of the frontend is strided, so the strided layout
+      // holds for any value, not only a graph input; PyTorch asserts it on the
+      // result of a cast too.
       if (!matchPattern(op.getLayout(), Torch::m_TorchConstantInt(&layout)) ||
-          layout != 0 || !isa<BlockArgument>(op.getA()))
+          layout != 0)
         return rewriter.notifyMatchFailure(
             op, "cannot prove asserted tensor layout");
     }
