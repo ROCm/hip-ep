@@ -2302,7 +2302,7 @@ _F32_TARGET = []
 
 def _f32_target(model_runner, monkeypatch, tmp_path):
     """The arch the compiler resolved (ROCK_ARCH, else the GPU), or None when it built no rocMLIR kernel. Read once per
-    run from a direct conv, whose kernel carries it: it does not depend on any Winograd choice. Winograd is off for the
+    run from the code object of a direct conv: it does not depend on any Winograd choice. Winograd is off for the
     call only."""
     if not _F32_TARGET:
         dump_dir = tmp_path / "ir_target"
@@ -2317,7 +2317,9 @@ def _f32_target(model_runner, monkeypatch, tmp_path):
         dumps = sorted(dump_dir.glob("*.mlir"))
         assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
         text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
-        arch = re.search(r'rock\.arch = "[^"]*?(gfx[0-9a-f]+)', text)
+        # The target triple in the embedded code object, as in "-amd-amdhsa-unknown-gfx1151".
+        arch = re.search(r"-amdhsa-[a-z]*-(gfx[0-9a-f]+)", text)
+        assert arch or "@wrap_rocmlir" not in text, "no target in the rocMLIR kernel"
         _F32_TARGET.append(arch.group(1) if arch else None)
     return _F32_TARGET[0]
 
