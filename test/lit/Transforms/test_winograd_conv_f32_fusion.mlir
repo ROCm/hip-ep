@@ -38,6 +38,20 @@
 //     LeakyRelu and stores its result. Winograd. Behind an upsample it stores
 //     what the upsample reads, and only a direct conv reads through the
 //     upsample. Direct. The WINO run shows the fusion with Winograd.
+//
+// More readers of the result, and what the two fusions can take:
+// 18. SiLU written out (two readers, one module), and a Sigmoid next to a
+//     returned result: a direct conv takes the op, but a result with two
+//     readers is no tail. Winograd, by measurement.
+// 19. An add with the result of a second direct conv, whose kernel takes it.
+//     Winograd.
+// 20. A per-tensor quantize behind the conv: it fuses. Direct.
+// 21. A float mod: no rocMLIR kernel can hold it. Winograd.
+// 22. A PRelu that the conv leaves outside (keepsPReluOutOfEpilogue). Winograd.
+// 23. Such a PRelu between two convs: the second one takes it. Direct.
+// 24. A dequantize in front of the conv alone: the conv reads the int8 values.
+//     Direct. With a second reader, or at 256 filters (too many reloads), it
+//     stays outside. Winograd.
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="layout-params=gfx1151 f32=true" | FileCheck %s
@@ -734,4 +748,277 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x64x64xf32>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<1x64x128x128xf32>
   return %y : tensor<1x64x128x128xf32>
+}
+
+// -----
+
+// 18
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// CHECK: hip.sigmoid
+// FUSE: hip.conv
+// FUSE: hip.sigmoid
+// FUSE: hip.mul
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.sigmoid
+// FUSE: hip.rocmlir(
+// FUSE-NOT: hip.sigmoid
+// FUSE: return
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>)
+    -> tensor<1x64x40x40xf32> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %s = hip.sigmoid(%ctx) ins(%c : tensor<1x64x40x40xf32>) outs(%e : tensor<1x64x40x40xf32>) : tensor<1x64x40x40xf32>
+  %y = hip.mul(%ctx) ins(%c, %s : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) outs(%e : tensor<1x64x40x40xf32>) -> tensor<1x64x40x40xf32>
+  return %y : tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 18
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// CHECK: hip.sigmoid
+// FUSE: hip.conv
+// FUSE: hip.sigmoid
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.sigmoid
+// FUSE: hip.rocmlir(
+// FUSE-NOT: hip.sigmoid
+// FUSE: return
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>)
+    -> (tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %s = hip.sigmoid(%ctx) ins(%c : tensor<1x64x40x40xf32>) outs(%e : tensor<1x64x40x40xf32>) : tensor<1x64x40x40xf32>
+  return %s, %c : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 19
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.winograd_conv
+// CHECK: hip.conv
+// FUSE-LABEL: func.func @main_graph
+// WINO-LABEL: func.func @main_graph
+// WINO-NOT: hip.add
+// WINO: hip.winograd_conv
+// WINO-NOT: hip.add
+// WINO: hip.rocmlir(
+// WINO-NOT: hip.add
+// WINO: return
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>)
+    -> (tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %w1 = hip.constant {value = dense<0.5> : tensor<64x64x1x1xf32>} : tensor<64x64x1x1xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %d = hip.conv(%ctx) ins(%x, %w1 : tensor<1x64x40x40xf32>, tensor<64x64x1x1xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.add(%ctx) ins(%c, %d : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) outs(%e : tensor<1x64x40x40xf32>) -> tensor<1x64x40x40xf32>
+  return %y, %c : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 20
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+// FUSE: hip.conv
+// FUSE: hip.quantize_linear
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.quantize_linear
+// FUSE: hip.rocmlir(
+// FUSE-NOT: hip.quantize_linear
+// FUSE: return
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>)
+    -> tensor<1x64x40x40xi8> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %ei = tensor.empty() : tensor<1x64x40x40xi8>
+  %y = hip.quantize_linear(%ctx) ins(%c, %k : tensor<1x64x40x40xf32>, tensor<f32>)
+      outs(%ei : tensor<1x64x40x40xi8>)
+      {axis = 1 : i64, block_size = 0 : i64, precision = 0 : i64,
+       saturate = 1 : i64} : tensor<1x64x40x40xi8>
+  return %y : tensor<1x64x40x40xi8>
+}
+
+// -----
+
+// 21
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE: hip.rocmlir(
+// FUSE: hip.mod
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>, %m: tensor<1x64x40x40xf32>)
+    -> tensor<1x64x40x40xf32> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.mod(%ctx) ins(%c, %m : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) outs(%e : tensor<1x64x40x40xf32>) {fmod = 1 : i64} : tensor<1x64x40x40xf32>
+  return %y : tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 22
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE: hip.rocmlir(
+// FUSE: hip.prelu
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xf32>)
+    -> tensor<1x64x40x40xf32> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<1xf32>} : tensor<1xf32>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.prelu(%ctx) ins(%c, %k : tensor<1x64x40x40xf32>, tensor<1xf32>) outs(%e : tensor<1x64x40x40xf32>) : tensor<1x64x40x40xf32>
+  return %y : tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 23
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+// FUSE: hip.prelu
+// FUSE: hip.conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.prelu
+// FUSE: hip.rocmlir(
+// FUSE-NOT: hip.prelu
+// FUSE: return
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x256x32x32xf32>)
+    -> tensor<1x64x32x32xf32> {
+  %w1 = hip.constant {value = dense<0.5> : tensor<64x256x1x1xf32>} : tensor<64x256x1x1xf32>
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<1xf32>} : tensor<1xf32>
+  %e = tensor.empty() : tensor<1x64x32x32xf32>
+  %c = hip.conv(%ctx) ins(%x, %w1 : tensor<1x256x32x32xf32>, tensor<64x256x1x1xf32>)
+      outs(%e : tensor<1x64x32x32xf32>)
+      {kernel_shape = [1, 1], strides = [1, 1], pads = [0, 0, 0, 0],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf32>
+  %p = hip.prelu(%ctx) ins(%c, %k : tensor<1x64x32x32xf32>, tensor<1xf32>) outs(%e : tensor<1x64x32x32xf32>) : tensor<1x64x32x32xf32>
+  %y = hip.conv(%ctx) ins(%p, %w : tensor<1x64x32x32xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x32x32xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf32>
+  return %y : tensor<1x64x32x32xf32>
+}
+
+// -----
+
+// 24
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+// FUSE: hip.dequantize_linear
+// FUSE: hip.conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE-NOT: hip.dequantize_linear
+// FUSE: hip.rocmlir(
+// FUSE-NOT: hip.dequantize_linear
+// FUSE: return
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xi8>)
+    -> tensor<1x64x40x40xf32> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %a = hip.dequantize_linear(%ctx) ins(%x, %k : tensor<1x64x40x40xi8>, tensor<f32>)
+      outs(%e : tensor<1x64x40x40xf32>) {axis = 1 : i64, block_size = 0 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.conv(%ctx) ins(%a, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  return %y : tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 24
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE: hip.dequantize_linear
+// FUSE: hip.rocmlir(
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xi8>)
+    -> (tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>) {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %a = hip.dequantize_linear(%ctx) ins(%x, %k : tensor<1x64x40x40xi8>, tensor<f32>)
+      outs(%e : tensor<1x64x40x40xf32>) {axis = 1 : i64, block_size = 0 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.conv(%ctx) ins(%a, %w : tensor<1x64x40x40xf32>, tensor<64x64x3x3xf32>)
+      outs(%e : tensor<1x64x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x40x40xf32>
+  return %y, %a : tensor<1x64x40x40xf32>, tensor<1x64x40x40xf32>
+}
+
+// -----
+
+// 24
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.conv
+// CHECK: hip.winograd_conv
+// FUSE-LABEL: func.func @main_graph
+// FUSE: hip.dequantize_linear
+// FUSE: hip.rocmlir(
+// WINO-LABEL: func.func @main_graph
+func.func @main_graph(%ctx: !hip.context, %x: tensor<1x64x40x40xi8>)
+    -> tensor<1x256x40x40xf32> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf32>} : tensor<64x64x3x3xf32>
+  %e = tensor.empty() : tensor<1x64x40x40xf32>
+  %w2 = hip.constant {value = dense<0.5> : tensor<256x64x3x3xf32>} : tensor<256x64x3x3xf32>
+  %e2 = tensor.empty() : tensor<1x256x40x40xf32>
+  %k = hip.constant {value = dense<0.5> : tensor<f32>} : tensor<f32>
+  %a = hip.dequantize_linear(%ctx) ins(%x, %k : tensor<1x64x40x40xi8>, tensor<f32>)
+      outs(%e : tensor<1x64x40x40xf32>) {axis = 1 : i64, block_size = 0 : i64} : tensor<1x64x40x40xf32>
+  %y = hip.conv(%ctx) ins(%a, %w2 : tensor<1x64x40x40xf32>, tensor<256x64x3x3xf32>)
+      outs(%e2 : tensor<1x256x40x40xf32>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x256x40x40xf32>
+  return %y : tensor<1x256x40x40xf32>
 }

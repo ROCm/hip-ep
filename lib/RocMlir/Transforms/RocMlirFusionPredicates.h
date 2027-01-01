@@ -112,6 +112,17 @@ struct PointwiseOverViews {
 };
 std::optional<PointwiseOverViews> matchPointwiseOverViews(Operation *op);
 
+// Whether the kernel of \p anchor can hold \p op, which reads values of
+// \p fromKernel, in its epilogue. An anchor that needs split-K takes only the
+// ops that split-K keeps, and a convolution that keepsPReluOutOfEpilogue takes
+// no PRelu.
+inline bool anchorTakesEpilogueOp(Operation *anchor, Operation &op,
+                                  const DenseSet<Value> &fromKernel) {
+  if (reliesOnSplitK(anchor) && !isSplitKEpilogueOp(op, fromKernel))
+    return false;
+  return !isa<PReluOp>(op) || !keepsPReluOutOfEpilogue(anchor);
+}
+
 // Whether \p anchor, with \p op moved onto its result, takes it into its
 // kernel. \p data: the operand of \p op that the anchor computes.
 bool anchorTakesHoisted(Operation *anchor, Operation *op, Value data);

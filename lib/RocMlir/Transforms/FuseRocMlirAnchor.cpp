@@ -907,9 +907,7 @@ private:
       }
       if (isa<DequantizeLinearOp>(op) && !quantized)
         return false;
-      if (splitK && !isSplitKEpilogueOp(op, fromKernel))
-        return false;
-      if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
+      if (!anchorTakesEpilogueOp(anchor, op, fromKernel))
         return false;
       ArrayRef<int64_t> shape =
           cast<ShapedType>(op.getResult(0).getType()).getShape();

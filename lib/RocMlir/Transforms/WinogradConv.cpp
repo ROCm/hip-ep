@@ -517,47 +517,40 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
-// Whether a rocMLIR conv would fuse a pointwise op behind `conv` and its
-// epilogue that the Winograd kernel does not take: the op that alone reads the
-// result, directly or through single-reader ops that only move elements. Behind
-// a Winograd conv that op becomes a kernel of its own, which reads and writes
-// the whole output again.
-bool leavesFusableTail(ConvOp conv, bool fuseResidual) {
-  const Epilogue e = findEpilogue(conv, fuseResidual);
-  const Value tail =
-      e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
-  bool forwardViews = true;
-  for (Value value = tail; value.hasOneUse();) {
-    Operation *user = *value.getUsers().begin();
-    if (isFusablePointwise(user)) {
-      // hip-fuse-rocmlir-elementwise groups the op with the reshapes and
-      // transposes in front of it, and the conv takes the group.
-      if (forwardViews)
-        return true;
-      // Behind any other move, hip-hoist-pointwise-over-views has to put the
-      // op directly onto the conv.
-      std::optional<PointwiseOverViews> match = matchPointwiseOverViews(user);
-      return match && match->root == conv->getResult(0) &&
-             anchorTakesHoisted(conv, user, match->data->get());
-    }
-    if (!isa<ElementMoveOpInterface>(user) || user->getNumResults() != 1)
+// Whether `anchor` takes the whole pointwise module `ops`, which reads its
+// result as `value`, into its epilogue. It computes no value that a dequantize
+// of its own result widened.
+bool anchorTakesModule(Operation *anchor, Value value,
+                       ArrayRef<Operation *> ops) {
+  SmallVector<Operation *> sorted(ops);
+  llvm::sort(sorted,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  DenseSet<Value> fromKernel = {value};
+  for (Operation *op : sorted) {
+    if (llvm::none_of(op->getOperands(),
+                      [&](Value v) { return fromKernel.contains(v); }))
+      continue;
+    if (isa<DequantizeLinearOp>(op) ||
+        !anchorTakesEpilogueOp(anchor, *op, fromKernel))
       return false;
-    forwardViews &= allowsForwardView(user);
-    value = user->getResult(0);
+    fromKernel.insert(op->result_begin(), op->result_end());
   }
-  return false;
+  return true;
 }
 
-// Whether the anchor in front of `op`, a pointwise op that starts a module,
+// Whether the anchor in front of `op`, an op of the pointwise module `module`,
 // computes the module and stores its result: the op reads the anchor's result,
 // directly or through reshapes and transposes, which join the module, or
 // through these and then a crop (a decomposed ConvTranspose), over which
 // hip-hoist-pointwise-over-views moves the op. Behind any other move, such as
-// an upsample, the anchor stores what the move reads.
+// an upsample, the anchor stores what the move reads. An anchor that leaves one
+// op of the module outside (a PRelu) takes none of it.
 bool isComputedByAnchor(Operation *op, Value operand,
+                        ArrayRef<Operation *> module,
                         const DenseSet<Operation *> *fused) {
   auto takes = [&](Operation *def) {
-    return def && isAnchorOp(def) && !(fused && fused->contains(def));
+    return def && isAnchorOp(def) && !(fused && fused->contains(def)) &&
+           anchorTakesModule(def, operand, module);
   };
   Value root = operand;
   while (root.hasOneUse() && root.getDefiningOp() &&
@@ -578,19 +571,60 @@ bool isComputedByAnchor(Operation *op, Value operand,
                             match->data->get());
 }
 
+// Whether a rocMLIR conv would fuse a pointwise op behind `conv` and its
+// epilogue that the Winograd kernel does not take: the op that alone reads the
+// result, directly or through single-reader ops that only move elements. Behind
+// a Winograd conv that op becomes a kernel of its own, which reads and writes
+// the whole output again. A result with more readers does not count, although
+// the conv kernel could take one of them and store the result too: models whose
+// activation reads the result twice (a Mish or a SiLU written out) gain from
+// Winograd with that kernel included.
+bool leavesFusableTail(ConvOp conv, bool fuseResidual) {
+  const Epilogue e = findEpilogue(conv, fuseResidual);
+  const Value tail =
+      e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
+  bool forwardViews = true;
+  for (Value value = tail; value.hasOneUse();) {
+    Operation *user = *value.getUsers().begin();
+    if (!getFusableViewKind(user) && isFusablePrologue(user)) {
+      // An op that the conv leaves outside is no loss (a PRelu).
+      if (!anchorTakesModule(conv, value, user))
+        return false;
+      // hip-fuse-rocmlir-elementwise groups the op with the reshapes and
+      // transposes in front of it, and the conv takes the group.
+      if (forwardViews)
+        return true;
+      // Behind any other move, hip-hoist-pointwise-over-views has to put the
+      // op directly onto the conv.
+      std::optional<PointwiseOverViews> match = matchPointwiseOverViews(user);
+      return match && match->root == conv->getResult(0) &&
+             anchorTakesHoisted(conv, user, match->data->get());
+    }
+    if (!isa<ElementMoveOpInterface>(user) || user->getNumResults() != 1)
+      return false;
+    forwardViews &= allowsForwardView(user);
+    value = user->getResult(0);
+  }
+  return false;
+}
+
 // Whether a rocMLIR conv would compute the pointwise op that produces the input
 // of `conv` while it loads the input, so that the op is no kernel of its own.
 // The Winograd kernel reads a stored input. This follows
 // hip-fuse-rocmlir-elementwise, which puts the op into a module with the
 // pointwise ops in front of it, and the anchor fusion: an anchor in front takes
 // the module into its epilogue; else the conv takes it when nothing else reads
-// the module and its loads stay in the budget.
+// the module and its loads stay in the budget. A dequantize counts as a
+// pointwise op, and its module has to stay in the budget with one input too.
 bool losesFusedProducer(ConvOp conv, const DenseSet<Operation *> *fused) {
   auto inWinogradConv = [&](Operation *op) {
     return fused && fused->contains(op);
   };
   auto isPointwise = [&](Operation *op) {
-    return isFusablePointwise(op) && isTosaLowerableInKernel(op) &&
+    return op &&
+           (isa<DequantizeLinearOp>(op)
+                ? isTosaLowerableQdq(op)
+                : isFusablePointwise(op) && isTosaLowerableInKernel(op)) &&
            op->getNumResults() == 1 && op->getBlock() == conv->getBlock() &&
            !inWinogradConv(op);
   };
@@ -619,6 +653,9 @@ bool losesFusedProducer(ConvOp conv, const DenseSet<Operation *> *fused) {
   for (size_t i = 0; i < above.size(); ++i) {
     if (above[i]->isBeforeInBlock(first))
       first = above[i];
+    // A dequantize only starts a module.
+    if (isa<DequantizeLinearOp>(above[i]))
+      continue;
     for (Value v : dataOperands(above[i]))
       if (isPointwise(v.getDefiningOp()) && sameShape(v, above[i]))
         above.insert(v.getDefiningOp());
@@ -639,7 +676,8 @@ bool losesFusedProducer(ConvOp conv, const DenseSet<Operation *> *fused) {
       Operation *def = v.getDefiningOp();
       if (def && module.contains(def))
         continue;
-      if (sameShape(v, op) && isComputedByAnchor(op, v, fused))
+      if (sameShape(v, op) &&
+          isComputedByAnchor(op, v, module.getArrayRef(), fused))
         return false;
       inputs.insert(v);
     }
@@ -648,7 +686,7 @@ bool losesFusedProducer(ConvOp conv, const DenseSet<Operation *> *fused) {
       cast<ShapedType>(conv.getInput().getType()).getNumElements();
   return llvm::all_of(inputs, isStaticTensor) &&
          llvm::all_of(inputs, isKernelIOValue) &&
-         (inputs.size() == 1 ||
+         ((inputs.size() == 1 && !isa<DequantizeLinearOp>(first)) ||
           fitsPrologueLoadBudget(
               /*fullLoads=*/1, countFullSizeLoads(inputs.getArrayRef(), size),
               estimateActivationReloads(conv)));

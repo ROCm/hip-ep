@@ -369,10 +369,6 @@ Limits and accuracy:
   32-bit byte offsets. C and K are at most 2^20, and one launch has fewer than
   2^32 work items. The launcher returns -3 beyond that; the pass and the op
   verifier check the image size.
-- The transforms are not scaled, unlike the fp16 ones: a transformed input is up
-  to 4 times the largest input and a transformed weight up to 2.25 times the
-  largest weight. So a product can overflow where the direct conv is finite, but
-  only for results near 1e37.
 - A tile mixes the 4x4 input values it reads. So one infinity or NaN in the
   input can make all four outputs of such a tile NaN or infinite, where the
   direct conv gives an infinity or, for an output whose window does not contain
@@ -411,16 +407,22 @@ follows `HIPDNN_EP_WINOGRAD`. An fp32 conv must meet the conditions of
   one more pass over a tensor can cost more than Winograd saves. Two rules
   (structure only, no shape):
   - Tail (`leavesFusableTail`): the one op that reads the result is not a
-    pointwise op outside the epilogue. It also counts behind single-reader ops
-    that only move elements: reshapes and transposes (a LeakyRelu behind a
-    DepthToSpace), and a crop or an upsample when
-    `hip-hoist-pointwise-over-views` would move the op onto the conv.
+    pointwise op or a quantize that the conv kernel takes and the epilogue does
+    not. It also counts behind single-reader ops that only move elements:
+    reshapes and transposes (a LeakyRelu behind a DepthToSpace), and a crop or
+    an upsample when `hip-hoist-pointwise-over-views` would move the op onto the
+    conv. An op that no rocMLIR kernel holds (a float Mod) or that this conv
+    leaves outside (a PRelu) does not count. Nor does a result with more
+    readers: the direct conv could take one of them too, but models with such
+    activations (a Mish or a SiLU written out) gain from Winograd with the extra
+    kernel included.
   - Producer (`losesFusedProducer`): the input is not made by a pointwise op
-    that the conv alone reads and that rocMLIR would compute while it loads the
-    input. A pointwise op that the kernel in front takes does not count (the
-    epilogue of a Winograd conv, or an anchor, also behind the reshapes,
-    transposes and crop of a decomposed ConvTranspose), nor does one that is
-    stored anyway because its module has another reader or loads too much.
+    or a dequantize that the conv alone reads and that rocMLIR would compute
+    while it loads the input. A pointwise op that the kernel in front takes does
+    not count (the epilogue of a Winograd conv, or an anchor that takes the whole
+    module, also behind the reshapes, transposes and crop of a decomposed
+    ConvTranspose), nor does one that is stored anyway because its module has
+    another reader or loads too much.
 
 The transformed filter takes 64 bytes per 3x3 filter on the padded K, on top of
 the weights.

@@ -93,13 +93,9 @@ std::optional<PointwiseOverViews> matchPointwiseOverViews(Operation *op) {
 }
 
 bool anchorTakesHoisted(Operation *anchor, Operation *op, Value data) {
-  // An anchor that needs split-K takes only linear epilogue ops; any other op
-  // would stay a kernel of its own, now over the uncropped result.
-  if (reliesOnSplitK(anchor) && !isSplitKEpilogueOp(*op, DenseSet<Value>{data}))
-    return false;
-  // Nor does a PRelu move into the epilogue of a convolution that keeps it
-  // outside.
-  return !isa<PReluOp>(op) || !keepsPReluOutOfEpilogue(anchor);
+  // An op that the anchor leaves outside would stay a kernel of its own, now
+  // over the uncropped result.
+  return anchorTakesEpilogueOp(anchor, *op, DenseSet<Value>{data});
 }
 
 namespace {

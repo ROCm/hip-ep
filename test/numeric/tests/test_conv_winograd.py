@@ -2297,6 +2297,29 @@ _F32_ARCHS = (
     "gfx1200",
     "gfx1201",
 )
+_F32_TARGET = []
+
+
+def _f32_target(model_runner, monkeypatch, tmp_path):
+    """The arch the compiler resolved (ROCK_ARCH, else the GPU), or None when it built no rocMLIR kernel. Read once per
+    run from a direct conv, whose kernel carries it: it does not depend on any Winograd choice. Winograd is off for the
+    call only."""
+    if not _F32_TARGET:
+        dump_dir = tmp_path / "ir_target"
+        dump_dir.mkdir()
+        with monkeypatch.context() as env:
+            env.setenv("HIPDNN_EP_WINOGRAD", "0")
+            env.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            env.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            model = _make_f32_model(64, 64, 72, 84, True, "none")
+            x = np.zeros([1, 64, 72, 84], np.float32)
+            model_runner.run_sample(model, [x], name="probe_target")
+        dumps = sorted(dump_dir.glob("*.mlir"))
+        assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
+        text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
+        arch = re.search(r'rock\.arch = "[^"]*?(gfx[0-9a-f]+)', text)
+        _F32_TARGET.append(arch.group(1) if arch else None)
+    return _F32_TARGET[0]
 
 
 class TestConvWinogradF32:
@@ -2308,7 +2331,13 @@ class TestConvWinogradF32:
 
     @staticmethod
     def _run(model_runner, monkeypatch, tmp_path, model, xs, expect=1):
-        """Run with the compiled IR dumped and check the number of fp32 Winograd convs in it."""
+        """Run with the compiled IR dumped and check the number of fp32 Winograd convs in it. A case that expects one
+        skips only on a target without the kernel."""
+        target = _f32_target(model_runner, monkeypatch, tmp_path)
+        if expect and target not in _F32_ARCHS:
+            pytest.skip(
+                f"no fp32 Winograd kernel for {target}: it exists on gfx115x, gfx117x and gfx120x only"
+            )
         dump_dir = tmp_path / "ir"
         dump_dir.mkdir(exist_ok=True)
         monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
@@ -2321,14 +2350,6 @@ class TestConvWinogradF32:
             len(re.findall(r"hip\.winograd_conv\([^\n]*xf32", s))
             for s in text.split("// IR Dump After")
         )
-        if (
-            expect
-            and not found
-            and os.environ.get("ROCK_ARCH", "").split(":")[0] not in _F32_ARCHS
-        ):
-            pytest.skip(
-                "no fp32 Winograd conv in the compiled IR: the kernel exists on gfx115x, gfx117x and gfx120x only"
-            )
         assert found == expect, (
             f"expected {expect} fp32 Winograd conv(s), the compiled IR has {found}"
         )
