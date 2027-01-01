@@ -18,7 +18,9 @@ namespace mlir {
 namespace hip {
 namespace {
 
-/// onnx.Attention (ONNX opset 23/24) -> hip.gqa
+/// onnx.Attention (ONNX opset 23/24) -> hip.gqa, or hip.multi_head_attention
+/// for the bidirectional form its flash kernel takes (see
+/// fitsBidirectionalFlash)
 ///
 /// General lowering of the standard ONNX scaled-dot-product attention op onto
 /// the existing hip.gqa runtime.  RoPE is expected to be applied upstream
@@ -222,6 +224,40 @@ mlir::LogicalResult lowerNonpadAttention(
   rewriter.replaceAllUsesWith(op->getResult(0), out);
   rewriter.eraseOp(op);
   return mlir::success();
+}
+
+/// Whether attention over the rank-3 [B, S, N * d] operands, with no mask, no
+/// past and is_causal = 0, runs on the flash kernel of
+/// hip.multi_head_attention:
+///
+///   %y = onnx.Attention(%q, %k, %v) {is_causal = 0, q_num_heads = N,
+///                                    kv_num_heads = N, scale = s}
+///     -> hip.multi_head_attention(%ctx) ins(%q, %k, %v)
+///            {num_heads = N, scale = s}
+///
+/// hip.gqa's flash kernels are causal, so its runtime writes the scores of
+/// this form to memory and runs matmul, softmax, matmul over them. The
+/// conditions are those of the BSND kernel in wrap_multi_head_attention: fp16,
+/// more than one query, one KV head per query head and a head dim that is a
+/// multiple of 8 up to 160. Another head dim would run a kernel that sums the
+/// output in fp16, which overflows over a long key range. Static shapes make
+/// this known here. A scale of 0 means 1/sqrt(d) to both ops.
+bool fitsBidirectionalFlash(mlir::Value query, mlir::Value key,
+                            mlir::Value value, int64_t qNumHeads,
+                            int64_t kvNumHeads, float scale) {
+  auto q = mlir::cast<mlir::RankedTensorType>(query.getType());
+  auto k = mlir::cast<mlir::RankedTensorType>(key.getType());
+  if (!q.hasStaticShape() || !k.hasStaticShape() || value.getType() != k ||
+      !q.getElementType().isF16() || !k.getElementType().isF16())
+    return false;
+  const int64_t hidden = q.getDimSize(2);
+  if (q.getDimSize(0) != k.getDimSize(0) || k.getDimSize(2) != hidden ||
+      q.getDimSize(1) <= 1 || k.getDimSize(1) < 1 || qNumHeads != kvNumHeads ||
+      hidden % qNumHeads != 0)
+    return false;
+  const int64_t headDim = hidden / qNumHeads;
+  return headDim > 0 && headDim % 8 == 0 && headDim <= 160 && scale >= 0.0f &&
+         std::isfinite(scale);
 }
 
 mlir::LogicalResult
@@ -473,6 +509,34 @@ OnnxAttentionToHip::matchAndRewrite(mlir::Operation *op,
     q3 = *q3Or;
     k3 = *k3Or;
     v3 = *v3Or;
+  }
+
+  if (noCausal && !attnMask && !pastKey && softcap == 0.0f &&
+      llvm::all_of(op->getResults().drop_front(),
+                   [](mlir::Value v) { return v.use_empty(); }) &&
+      fitsBidirectionalFlash(q3, k3, v3, qNumHeads, kvNumHeads, scale)) {
+    auto outType = mlir::cast<mlir::RankedTensorType>(q3.getType());
+    mlir::Value init = createEmptyTensor(rewriter, loc, outType, q3);
+    auto attention = mlir::hip::MultiHeadAttentionOp::create(
+        rewriter, loc, outType, context, q3, k3, v3, /*bias=*/nullptr,
+        /*key_padding_mask=*/nullptr, /*attention_bias=*/nullptr,
+        /*past_key=*/nullptr, /*past_value=*/nullptr,
+        /*past_sequence_length=*/nullptr, /*cache_indirection=*/nullptr,
+        /*row_ids=*/nullptr, /*col_ids=*/nullptr, init,
+        /*present_key=*/nullptr, /*present_value=*/nullptr, /*qk=*/nullptr,
+        rewriter.getI64IntegerAttr(qNumHeads),
+        rewriter.getF32FloatAttr(-10000.0f), rewriter.getF32FloatAttr(scale),
+        rewriter.getI64IntegerAttr(0));
+    mlir::Value out = attention->getResult(0);
+    if (rank4)
+      out = bshdToBnsd(out, queryType);
+    // Shape inference may have left dims of Y dynamic.
+    if (out.getType() != op->getResult(0).getType())
+      out = mlir::tensor::CastOp::create(rewriter, loc,
+                                         op->getResult(0).getType(), out);
+    rewriter.replaceAllUsesWith(op->getResult(0), out);
+    rewriter.eraseOp(op);
+    return mlir::success();
   }
 
   // === seqlens_k / total_seq_len ======================================
