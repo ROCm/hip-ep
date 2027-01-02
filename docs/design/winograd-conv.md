@@ -28,8 +28,8 @@ layouts to accept, applies its own profitability gate and rewrites the graph.
 
 Without rocMLIR, only an explicit `HIPDNN_EP_WINOGRAD=1` enables
 `hip-default-winograd-conv`. The default flow has no device query: only
-enable it on a GPU with instances, or the first launch fails. Its single
-fit was measured on gfx1151. It runs after batch-norm folding and before
+enable it on a GPU with compiled Winograd kernels, or the first Winograd
+launch fails. The pass runs after batch-norm folding and before
 constant externalization, configures each new op and its input guard there,
 and shares the guard pass, lowering and kernels below. Resize is a separate
 producer. This path uses NCHW, not layout promotion, view reads or odd-class.
@@ -39,10 +39,23 @@ Slice-only consumers do not disqualify a conv: this flow does not merge
 sibling convolutions.
 
 `HIPDNN_EP_WINOGRAD_GATE=default` (also when unset) keeps direct convolution
-when both channel counts are at least 1024 and
-`N * ceil(H / 2) * ceil(W / 2) < 128`. It also keeps direct convolution for
-`N = 2`, `C = 2560`, `K = 1280` at exactly `16x16` and `32x32`. The same
-sizes with `C = 1920` still use Winograd. `none` skips profitability only.
+when `min(C, K) >= 1024 && BatchTiles < 128`, where
+`BatchTiles = N * ceil(H / 2) * ceil(W / 2)`. Only this base rule was
+[fitted on gfx1151](https://github.com/ROCm/hip-ep/commit/59fa45ac4911a99ce7c6d0bf4ac753d725811e38)
+with the transformed filter stored in blocks of 16 K by 16 C.
+
+The current kernel uses a linear store. Separate measurements with this
+kernel favored direct convolution for `N = 2`, `C = 2560`, `K = 1280` at
+`16x16` and `32x32`. The gate excludes exactly those two additional shapes;
+the same sizes with `C = 1920` still use Winograd. The measurements do not
+isolate the effect of the filter layout.
+
+The gate still admits VAE convolutions with `N = 1`, `C = K = 512` at
+`256x256` and `512x512`, where Winograd with the linear store ran slower
+than direct convolution. When refitting the gate with the blocked store,
+retest both shapes and use direct convolution where Winograd remains slower.
+
+`none` skips profitability only.
 Other values, including `rocmlir`, fail compilation before the default
 pipeline is built. The standalone pass also rejects invalid gates.
 The fit requests eight waves at `N * C * K >= 1500000`, four otherwise,
@@ -58,6 +71,28 @@ across steps and inferences to avoid recomputing the transform and frees it
 when the runtime state is destroyed. The measured increase in dedicated GPU
 memory depends on the shapes, which ops run Winograd and allocator reuse,
 so it need not match the sum of the buffer sizes.
+
+### Plan for enabling Winograd by default
+
+Winograd is still opt-in in the default flow.
+[Issue #2585](https://github.com/ROCm/hip-ep/issues/2585) tracks the
+proposed steps to enable it by default:
+
+1. Check GPU support at compile time. Keep regular convolution if the GPU
+   is unknown or lacks compiled Winograd kernels.
+2. After the blocked filter store lands, refit the gate. Tabulate latency
+   and GPU memory per shape against regular convolution. Exclude shapes
+   where Winograd is slower and drop each 2560-to-1280 exception that no
+   longer shows a regression.
+3. Keep only one copy of each filter in GPU memory unless another op needs
+   the original.
+4. On the final configuration, compare SD1.5 and SDXL latency, GPU memory,
+   PSNR and CLIP across multiple seeds. Check other fp16 3x3 workloads,
+   including FLUX.2 and vision models, for latency, memory or accuracy
+   regressions.
+5. Enable Winograd by default only on GPUs that pass the numeric suite and
+   performance checks, starting with gfx1151. Other GPUs with compiled
+   kernels stay opt-in until validated.
 
 ## rocMLIR pipeline
 

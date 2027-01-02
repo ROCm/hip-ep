@@ -194,8 +194,8 @@ static std::string build_metadata_json(const CompilationArtifact &artifact,
   // artifact and cannot drive the load decision).
   metadata.set_artifact_format(
       artifact.format == ArtifactFormat::NATIVE ? "NATIVE" : "LLVM_IR");
-  // The same session settings the compile that just ran used, so this is the
-  // arch CompilerDriver embedded rocMLIR kernels for (empty if it did not).
+  // Record the target for the session settings used to compile this artifact.
+  // Even without rocMLIR, opting into Winograd records its gate and fit.
   metadata.set_rocmlir_arch(
       hip::compiler::rocMlirArtifactTarget(config.rocMlir));
   metadata.set_pool_domain_resolution_disabled(

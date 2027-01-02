@@ -84,11 +84,11 @@ struct OnnxToHipPipelineOptions
       llvm::cl::init(true)};
   Option<bool> winograd{
       *this, "winograd",
-      llvm::cl::desc("Default flow: run eligible fp16 3x3 convs as the "
-                     "ahead-of-time Winograd F(2x2, 3x3) kernels "
-                     "(hip-default-winograd-conv in the tail). The kernels are "
-                     "measured on gfx1151; gfx117x and gfx12 build them "
-                     "untested, and on any other GPU the first launch fails. "
+      llvm::cl::desc("Default flow: opt in to ahead-of-time Winograd "
+                     "F(2x2, 3x3) kernels for eligible fp16 3x3 convs "
+                     "(hip-default-winograd-conv in the tail). The compiler "
+                     "does not check the device. On a GPU without compiled "
+                     "Winograd kernels, the first Winograd launch fails. "
                      "The rocMLIR flow rewrites convs in its fusion passes "
                      "and leaves this off"),
       llvm::cl::init(false)};
