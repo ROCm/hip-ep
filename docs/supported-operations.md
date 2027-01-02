@@ -6,7 +6,7 @@ Licensed under the MIT License.
 
 This reference summarizes ONNX operations handled by the built-in ONNX-to-HIP pipeline. Support may be provided by a vendor library, a custom HIP kernel, decomposition into other operations, or standard MLIR tensor transformations.
 
-The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. uint32 and uint64 tensors are taken only by the operations that copy elements (Transpose, Reshape, Slice, Concat, Gather, Scatter without a reduction, Where, Pad, nearest Resize and so on), and by the bitwise operations, Equal and NonZero, which do not depend on the sign. A model with any other operation on such a tensor does not compile (`onnx-check-unsigned-integers`) and runs on another execution provider.
+The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. uint32 and uint64 tensors are taken only by the operations that copy elements (Transpose, Reshape, Slice, Concat, Gather, Scatter without a reduction, Where, Pad, nearest Resize and Upsample, and so on), and by the bitwise operations, Equal and NonZero, which do not depend on the sign. A model with any other operation on such a tensor does not compile (`onnx-check-unsigned-integers`) and runs on another execution provider.
 
 Individual operations may have data-type, rank, attribute, or dynamic-shape restrictions that are documented in their conversion and test files.
 

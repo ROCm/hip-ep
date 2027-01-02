@@ -61,8 +61,7 @@ struct TriluToHip : public mlir::RewritePattern {
       return rewriter.notifyMatchFailure(op, "ranked tensor of rank >= 2");
     mlir::Type elementType = inputType.getElementType();
     if (!mlir::isa<mlir::FloatType>(elementType) &&
-        !elementType.isUnsignedInteger(32) &&
-        !elementType.isUnsignedInteger(64))
+        !isWideUnsignedInteger(elementType))
       return rewriter.notifyMatchFailure(
           op, "float, uint32 or uint64 element type required");
 

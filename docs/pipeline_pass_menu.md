@@ -209,7 +209,7 @@ the selected perfConfig string are printed only with `--verbose`.
 
 | Name | Anchor | One-liner |
 |---|---|---|
-| `onnx-check-unsigned-integers` | module | Fails on a uint32 or uint64 op that has no exact kernel. The driver runs it on each ONNX module before the built-in pipeline. A pipeline from `HIPDNN_EP_PIPELINE` has to name it, if it has no kernels of its own for these types. |
+| `onnx-check-unsigned-integers` | module | Fails on a uint32 or uint64 op that has no exact kernel. It is the first pass of the built-in ONNX-to-HIP pipeline. A pipeline from `HIPDNN_EP_PIPELINE` that is not made of the built-in ones has to name it, if it has no kernels of its own for these types. |
 | `simplify-onnx` | module | Pre-lowering ONNX cleanups (`CastLike`→`Cast`, drop dead type-donor args, f64→f32 demotion inside functions with no f64 boundary; opt out with `demote-f64=false`). |
 | `hip-add-context-arg` | module | Inject the `!hip.context` argument into functions. |
 | `onnx-loop-outline` | module | Outline `onnx.Loop` bodies into separate `func.func` ops. |
@@ -369,6 +369,7 @@ truth: `lib/Dialect/Hip/Transforms/Pipelines.cpp`.
 
 ```
 ONNX → HIP  (buildOnnxToHipPipeline)
+  onnx-check-unsigned-integers
   simplify-onnx
   «slot: AfterSimplifyOnnx»
   hip-add-context-arg

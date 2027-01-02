@@ -116,3 +116,48 @@ func.func @castlike_converts(%a: tensor<4xi32>, %b: tensor<1xui32>) -> tensor<4x
   %0 = "onnx.CastLike"(%a, %b) : (tensor<4xi32>, tensor<1xui32>) -> tensor<4xui32>
   return %0 : tensor<4xui32>
 }
+
+// -----
+
+// Nearest sampling copies, and it is the default mode.
+// CHECK-LABEL: func.func @nearest
+// CHECK: onnx.Resize
+// CHECK: onnx.Upsample
+func.func @nearest(%a: tensor<1x1x2x2xui32>, %none: none, %s: tensor<4xf32>)
+    -> tensor<1x1x8x8xui32> {
+  %0 = "onnx.Resize"(%a, %none, %s) {mode = "nearest"} : (tensor<1x1x2x2xui32>, none, tensor<4xf32>) -> tensor<1x1x4x4xui32>
+  %1 = "onnx.Upsample"(%0, %s) : (tensor<1x1x4x4xui32>, tensor<4xf32>) -> tensor<1x1x8x8xui32>
+  return %1 : tensor<1x1x8x8xui32>
+}
+
+// -----
+
+func.func @resize_linear(%a: tensor<1x1x2x2xui32>, %none: none, %s: tensor<4xf32>)
+    -> tensor<1x1x4x4xui32> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.Resize' on element type 'ui32'}}
+  %0 = "onnx.Resize"(%a, %none, %s) {mode = "linear"} : (tensor<1x1x2x2xui32>, none, tensor<4xf32>) -> tensor<1x1x4x4xui32>
+  return %0 : tensor<1x1x4x4xui32>
+}
+
+// -----
+
+func.func @upsample_linear(%a: tensor<1x1x2x2xui64>, %s: tensor<4xf32>)
+    -> tensor<1x1x4x4xui64> {
+  // expected-error @+1 {{no GPU kernel for 'onnx.Upsample' on element type 'ui64'}}
+  %0 = "onnx.Upsample"(%a, %s) {mode = "linear"} : (tensor<1x1x2x2xui64>, tensor<4xf32>) -> tensor<1x1x4x4xui64>
+  return %0 : tensor<1x1x4x4xui64>
+}
+
+// -----
+
+// An op in the body of a Loop is refused, although the Loop passes the value.
+func.func @loop_body(%n: tensor<i64>, %c: tensor<ui8>, %a: tensor<4xui32>)
+    -> tensor<4xui32> {
+  %r = "onnx.Loop"(%n, %c, %a) ({
+  ^bb0(%i: tensor<i64>, %ci: tensor<ui8>, %v: tensor<4xui32>):
+    // expected-error @+1 {{no GPU kernel for 'onnx.Add' on element type 'ui32'}}
+    %0 = "onnx.Add"(%v, %v) : (tensor<4xui32>, tensor<4xui32>) -> tensor<4xui32>
+    "onnx.Yield"(%ci, %0) : (tensor<ui8>, tensor<4xui32>) -> ()
+  }) : (tensor<i64>, tensor<ui8>, tensor<4xui32>) -> tensor<4xui32>
+  return %r : tensor<4xui32>
+}

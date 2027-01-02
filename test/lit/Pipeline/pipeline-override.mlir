@@ -7,7 +7,7 @@
 // When HIPDNN_EP_PIPELINE is set, the driver skips the built-in
 // ONNX->HIP->LLVM pipeline and instead parses the env value as a textual pass
 // pipeline, resolving names from MLIR's global registry (populated by
-// registerAllPasses()). The three RUN lines below cover the behaviours a
+// registerAllPasses()). The first three RUN lines cover the behaviours a
 // downstream relies on:
 //
 //   1. parse failure   -- an unknown pass name is rejected up front with a
@@ -21,7 +21,7 @@
 //      path registers the complete pass set, not just the pipeline-builder
 //      subset.
 //
-// All three fail before any LLVM codegen / linking, so this test needs no GPU
+// All fail before any LLVM codegen / linking, so this test needs no GPU
 // or ROCm toolchain. See lib/Compiler/CompilerDriver.cpp::runMLIRPasses,
 // include/hip/InitAllPasses.h, and docs/pipeline_pass_menu.md.
 //===----------------------------------------------------------------------===//
@@ -64,6 +64,20 @@
 
 // UNSIGNED-NOT: no GPU kernel
 // UNSIGNED: did not produce an 'inference_compute'
+
+// The built-in pipelines start with the check. The message that the driver
+// gives to ONNX Runtime names the op.
+// RUN: env HIPDNN_EP_ROCMLIR=1 \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=BUILTIN %s
+// RUN: env HIPDNN_EP_ROCMLIR=0 \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=BUILTIN %s
+// RUN: not hip-mlir-opt --onnx-to-hip-pipeline %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NAMED %s
+
+// BUILTIN: error: {{.*}} failed: no GPU kernel for 'onnx.Less' on element type 'ui32'
+// NAMED: error: no GPU kernel for 'onnx.Less' on element type 'ui32'
 
 func.func @unsigned(%a: tensor<4xui32>, %b: tensor<4xui32>) -> tensor<4xui8> {
   %0 = "onnx.Less"(%a, %b) : (tensor<4xui32>, tensor<4xui32>) -> tensor<4xui8>

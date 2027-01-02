@@ -97,7 +97,8 @@ struct ResizeOpLowering : public ConvertOpToLLVMPattern<ResizeOp> {
                     dataType == HIPDNN_EP_DATATYPE_UINT8;
     if (!floatType && !int8Type)
       return rewriter.notifyMatchFailure(
-          op, "Resize: float, int8, or uint8 element type");
+          op, "Resize: float, int8, uint8, or nearest uint32 or uint64 "
+              "element type");
 
     Value statePtr = adaptor.getCtx();
     Value inputPtr =

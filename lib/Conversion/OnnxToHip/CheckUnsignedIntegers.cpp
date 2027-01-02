@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "hip/Conversion/OnnxToHip/Passes.h"
+#include "OnnxToHipUtils.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -25,8 +25,7 @@ namespace mlir::hip {
 namespace {
 
 bool isWideUnsigned(Type type) {
-  Type element = getElementTypeOrSelf(type);
-  return element.isUnsignedInteger(32) || element.isUnsignedInteger(64);
+  return isWideUnsignedInteger(getElementTypeOrSelf(type));
 }
 
 // The ops that give the exact result without an unsigned form of their kernel:
@@ -42,7 +41,7 @@ bool takesWideUnsigned(Operation *op) {
   // With a reduction a scatter computes, and so does an interpolation.
   if (name == "onnx.ScatterElements" || name == "onnx.ScatterND")
     return stringIs("reduction", "none");
-  if (name == "onnx.Resize")
+  if (name == "onnx.Resize" || name == "onnx.Upsample")
     return stringIs("mode", "nearest");
   if (name == "onnx.Cast" || name == "onnx.CastLike")
     return getElementTypeOrSelf(op->getOperand(0).getType()) ==
@@ -89,6 +88,7 @@ struct OnnxCheckUnsignedIntegersPass
   }
 
   void runOnOperation() override {
+    markAllAnalysesPreserved();
     WalkResult result = getOperation().walk([](Operation *op) {
       // The second operand of CastLike only names a type.
       bool castLike = op->getName().getStringRef() == "onnx.CastLike";

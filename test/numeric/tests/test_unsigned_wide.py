@@ -53,6 +53,12 @@ def _session(backend, model, fallback):
     return ort.InferenceSession(model.SerializeToString(), sess_options=options)
 
 
+@pytest.fixture(autouse=True)
+def _no_strict(monkeypatch):
+    """A refused model is the expected result here, so it must not abort."""
+    monkeypatch.delenv("HIPDNN_EP_STRICT", raising=False)
+
+
 def _check_refused(model_runner, model, feeds):
     backend = model_runner.backend
     if not hasattr(backend, "_ep_device"):
@@ -267,7 +273,15 @@ MOVES = {
         (4, 6),
         {"m": _MASK[0]},
     ),
-    "trilu": ([_node("Trilu", ["X"], ["Y"], upper=0)], (5, 6)),
+    "trilu_lower": ([_node("Trilu", ["X"], ["Y"], upper=0)], (5, 6)),
+    # Row 0, with the special values, is kept.
+    "trilu_upper": ([_node("Trilu", ["X"], ["Y"], upper=1)], (5, 6)),
+    "trilu_k": (
+        [_node("Trilu", ["X", "k"], ["Y"], upper=0)],
+        (5, 6),
+        {},
+        {"k": np.array(4)},
+    ),
     "pad_zero": (
         [_node("Pad", ["X", "p"], ["Y"])],
         (4, 6),
@@ -303,7 +317,8 @@ MOVES = {
         ],
         (6,),
         {"q": _i64(0, 2, 1)},
-        {"b": _i64(0), "e": _i64(2), "d": np.array(4)},
+        # The bits of a NaN and the largest value: no float type keeps both.
+        {"b": _i64(2), "e": _i64(4), "d": np.array(4)},
     ),
     "constant_of_shape": (
         [
@@ -357,9 +372,12 @@ def _special(values):
     that equals X in half of the places."""
     bits = values.dtype.itemsize * 8
     top = 1 << (bits - 1)
-    nan = 0x7FC00001 if bits == 32 else 0x7FF8000000000001
+    # A float operation changes a signalling NaN into a quiet one.
+    signalling = 0x7F800001 if bits == 32 else 0x7FF0000000000001
+    quiet = 0x7FC00001 if bits == 32 else 0x7FF8000000000001
+    special = [0, top, signalling, 2 * top - 1, quiet, 1, top + 1]
     x = values.copy()
-    x.flat[:6] = [0, top, nan, 2 * top - 1, 1, top + 1]
+    x.flat[: len(special)] = np.array(special, x.dtype)[: x.size]
     b = np.where(np.arange(x.size).reshape(x.shape) % 2 == 0, x, values)
     b.flat[1] = 0
     return x, b
@@ -431,6 +449,38 @@ def test_exact_on_gpu(model_runner, name, dynamic, dtype):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@pytest.mark.parametrize("opset", [8, 9])
+def test_upsample_nearest(model_runner, opset, dynamic, dtype):
+    """Opset 8 has the scales in an attribute, opset 9 in an input. The spatial
+    dimensions are static, as the lowering needs them."""
+    backend = model_runner.backend
+    if not hasattr(backend, "_ep_device"):
+        pytest.skip("requires the ORT EP backend")
+    elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    rng = np.random.default_rng(5)
+    top = np.iinfo(dtype).max
+    x, _ = _special(rng.integers(0, top, (2, 3, 4, 6), dtype, endpoint=True))
+    scales = np.array([1, 1, 2, 3], np.float32)
+    if opset == 8:
+        node, inits = _node("Upsample", ["X"], ["Y"], scales=scales.tolist()), []
+    else:
+        node = _node("Upsample", ["X", "s"], ["Y"])
+        inits = [numpy_helper.from_array(scales, "s")]
+    batch = ["n", "c"] if dynamic else [2, 3]
+    model = make_model_from_nodes(
+        [node],
+        [helper.make_tensor_value_info("X", elem, [*batch, 4, 6])],
+        [helper.make_tensor_value_info("Y", elem, [*batch, 8, 18])],
+        initializers=inits,
+        opset=opset,
+    )
+    actual = _session(backend, model, fallback=False).run(None, {"X": x})
+    expected = np.repeat(np.repeat(x, 2, axis=2), 3, axis=3)
+    np.testing.assert_array_equal(actual[0], expected, strict=True)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_scatter_reduction(model_runner, dtype):
     """With a reduction a scatter computes, so it is refused."""
     elem = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
@@ -468,7 +518,8 @@ def test_onehot_indices(model_runner, capfd, dtype):
     # ONNX Runtime CPU may have no kernel either, hence the second text.
     with pytest.raises(Exception, match="fallback|is not set"):
         _session(backend, model, fallback=False)
-    assert "no GPU kernel for 'onnx.OneHot'" in capfd.readouterr().err
+    # The message that the EP gives to ONNX Runtime names the op.
+    assert "failed: no GPU kernel for 'onnx.OneHot'" in capfd.readouterr().err
 
 
 def _control_flow(kind, dtype):

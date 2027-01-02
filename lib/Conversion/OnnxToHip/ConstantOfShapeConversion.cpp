@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -131,6 +132,13 @@ static mlir::DenseElementsAttr getCompileTimeConstantTensor(mlir::Value value) {
   return nullptr;
 }
 
+/// A uint32 or uint64 fill has no arith.constant, so only
+/// ConstantOfShapeWideUnsigned takes it.
+static bool isWideUnsignedFill(mlir::Operation *op) {
+  return isWideUnsignedInteger(
+      mlir::getElementTypeOrSelf(op->getResult(0).getType()));
+}
+
 /// Build the scalar fill value for ConstantOfShape, respecting the optional
 /// `value` ONNX attribute and the spec default (fp32 zero, retyped to the
 /// result element type when they differ).
@@ -220,6 +228,8 @@ struct ConstantOfShapeAsScalar : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 result");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
     mlir::Value result = op->getResult(0);
 
     // Only fold when every consumer is `onnx.Where`.  Future broadcasts
@@ -268,6 +278,8 @@ struct ConstantOfShapeFold : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumOperands() != 1 || op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
 
     mlir::Value shapeInput = op->getOperand(0);
     mlir::DenseElementsAttr shapeAttr =
@@ -370,18 +382,24 @@ struct ConstantOfShapeWideUnsigned : public mlir::RewritePattern {
       return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
     auto resultType =
         mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
-    if (!resultType || (!resultType.getElementType().isUnsignedInteger(32) &&
-                        !resultType.getElementType().isUnsignedInteger(64)))
+    if (!resultType || !isWideUnsignedInteger(resultType.getElementType()))
       return rewriter.notifyMatchFailure(op, "not a ranked uint32 or uint64");
     auto value = op->getAttrOfType<mlir::DenseElementsAttr>("value");
-    if (!value || value.getElementType() != resultType.getElementType())
+    if (!value || value.getElementType() != resultType.getElementType() ||
+        value.getNumElements() != 1)
       return rewriter.notifyMatchFailure(op, "no fill of the result type");
+    mlir::Value shape = op->getOperand(0);
+    auto shapeType = mlir::dyn_cast<mlir::RankedTensorType>(shape.getType());
+    if (!shapeType || shapeType.getRank() != 1 ||
+        (!shapeType.getElementType().isInteger(64) &&
+         !shapeType.getElementType().isInteger(32)))
+      return rewriter.notifyMatchFailure(
+          op, "shape input must be a rank-1 int32 or int64 tensor");
     auto ctx = getContextArg(op, rewriter);
     if (mlir::failed(ctx))
       return mlir::failure();
 
     mlir::Location loc = op->getLoc();
-    mlir::Value shape = op->getOperand(0);
     llvm::SmallVector<mlir::Value> dynSizes;
     for (int64_t i : llvm::seq<int64_t>(resultType.getRank())) {
       if (!resultType.isDynamicDim(i))
@@ -421,6 +439,8 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumOperands() != 1 || op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
 
     mlir::Value shapeInput = op->getOperand(0);
     auto shapeTensorType =

@@ -469,8 +469,7 @@ struct ResizeToHip : public mlir::RewritePattern {
     bool int8Elem = elemType.isInteger(8);
     auto modeName = op->getAttrOfType<mlir::StringAttr>("mode");
     bool nearest = !modeName || modeName.getValue() == "nearest";
-    bool wideUnsigned = nearest && (elemType.isUnsignedInteger(32) ||
-                                    elemType.isUnsignedInteger(64));
+    bool wideUnsigned = nearest && isWideUnsignedInteger(elemType);
     if ((!floatElem && !int8Elem && !wideUnsigned) ||
         elemType != outputType.getElementType())
       return rewriter.notifyMatchFailure(

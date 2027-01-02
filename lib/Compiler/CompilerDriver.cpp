@@ -35,6 +35,7 @@
 
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
@@ -676,17 +677,24 @@ bool CompilerDriver::runMLIRPasses(
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
 
-  // The list of this check is what the built-in lowering computes exactly for
-  // uint32 and uint64. A replaced pipeline can have other kernels, so there the
-  // check is its own choice, by name: onnx-check-unsigned-integers.
-  if (!hipInput && !overridePipeline) {
-    mlir::PassManager checkPm(module.getContext());
-    checkPm.addPass(mlir::hip::createOnnxCheckUnsignedIntegersPass());
-    if (mlir::failed(checkPm.run(module))) {
-      error_message = "the model has a uint32 or uint64 op with no GPU kernel";
-      return false;
-    }
-  }
+  // Runs the passes. On a failure error_message is `what` and the first error,
+  // which names the op; ONNX Runtime shows only error_message.
+  auto runPasses = [&](mlir::PassManager &passes, llvm::StringRef what) {
+    std::string firstError;
+    mlir::ScopedDiagnosticHandler handler(
+        module.getContext(), [&](mlir::Diagnostic &diag) {
+          if (firstError.empty() &&
+              diag.getSeverity() == mlir::DiagnosticSeverity::Error)
+            firstError = diag.str();
+          return mlir::failure(); // The next handler prints it.
+        });
+    if (mlir::succeeded(passes.run(module)))
+      return true;
+    error_message = what.str();
+    if (!firstError.empty())
+      error_message += ": " + firstError;
+    return false;
+  };
 
   // All built-in pipelines share the same pooling tail.
   mlir::hip::OnnxToHipPipelineOptions tailOpts;
@@ -821,10 +829,9 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::AutotuneSpace int4Space;
       fuseOpts.int4Weights =
           mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
-      if (mlir::failed(headPm.run(module))) {
-        error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
+      if (!runPasses(headPm,
+                     "ONNX->HIP passes before the rocMLIR fusion failed"))
         return false;
-      }
       dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
@@ -1154,8 +1161,7 @@ bool CompilerDriver::runMLIRPasses(
     }
   }
 
-  if (mlir::failed(pm.run(module))) {
-    error_message = "MLIR pass pipeline failed";
+  if (!runPasses(pm, "MLIR pass pipeline failed")) {
     if (options.verbose) {
       llvm::errs() << "\n=== Failed Module IR ===\n";
       module.print(llvm::errs());

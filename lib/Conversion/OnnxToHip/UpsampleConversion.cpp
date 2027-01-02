@@ -149,10 +149,15 @@ struct UpsampleToResize : public mlir::RewritePattern {
     if (spatialRank < 1 || spatialRank > 3)
       return rewriter.notifyMatchFailure(
           op, "only 1D / 2D / 3D spatial Upsample supported");
-    if (!mlir::isa<mlir::FloatType>(inputType.getElementType()) ||
-        inputType.getElementType() != outputType.getElementType())
+    mlir::Type elemType = inputType.getElementType();
+    auto modeName = op->getAttrOfType<mlir::StringAttr>("mode");
+    bool nearest = !modeName || modeName.getValue() == "nearest";
+    if ((!mlir::isa<mlir::FloatType>(elemType) &&
+         !(nearest && isWideUnsignedInteger(elemType))) ||
+        elemType != outputType.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "Upsample runtime supports only matching float types");
+          op, "Upsample runtime supports matching float types, or nearest on "
+              "matching uint32/uint64");
     std::optional<llvm::SmallVector<double>> scaleValues;
     if (scalesAreInput) {
       mlir::Value scales = op->getOperand(1);

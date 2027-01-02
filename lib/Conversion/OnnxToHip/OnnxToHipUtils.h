@@ -56,6 +56,13 @@ namespace hip {
 // Helpers
 //===----------------------------------------------------------------------===//
 
+/// True for uint32 and uint64. The runtime names both by their signed form
+/// (getHipdnnDataType), so only an op that copies its elements, or whose result
+/// does not depend on the sign, takes them (--onnx-check-unsigned-integers).
+inline bool isWideUnsignedInteger(mlir::Type type) {
+  return type.isUnsignedInteger(32) || type.isUnsignedInteger(64);
+}
+
 /// Create a tensor.empty for a DPS init operand.  Dynamic dimension sizes
 /// are extracted from \p source using tensor.dim at each dynamic index.
 /// Suitable for ops where the output shape aligns positionally with one input

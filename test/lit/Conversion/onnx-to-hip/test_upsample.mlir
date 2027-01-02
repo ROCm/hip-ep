@@ -46,6 +46,20 @@ module {
     return %y : tensor<1x21x512x512xf32>
   }
 
+  // Nearest copies, so uint32 and uint64 take the same path as the floats.
+  func.func @upsample_nearest_unsigned(%arg0: tensor<1x4x8x8xui64>)
+      -> tensor<1x4x16x16xui64> {
+    // CHECK-LABEL: func.func @upsample_nearest_unsigned
+    %scales = "onnx.Constant"() {value = dense<[1.0, 1.0, 2.0, 2.0]> : tensor<4xf32>}
+        : () -> tensor<4xf32>
+    %y = "onnx.Upsample"(%arg0, %scales) {mode = "nearest"}
+        : (tensor<1x4x8x8xui64>, tensor<4xf32>) -> tensor<1x4x16x16xui64>
+    // CHECK-NOT: onnx.Upsample
+    // CHECK: hip.resize
+    // CHECK-SAME: mode = 0
+    return %y : tensor<1x4x16x16xui64>
+  }
+
   // Default mode is nearest, which uses floor.
   func.func @upsample_nearest_default(%arg0: tensor<1x4x8x8xf16>)
       -> tensor<1x4x16x16xf16> {

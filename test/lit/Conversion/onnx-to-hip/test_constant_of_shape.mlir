@@ -175,4 +175,40 @@ module {
     %c = "onnx.ConstantOfShape"(%s) {value = dense<18446744073709551615> : tensor<1xui64>}
       : (tensor<2xi64>) -> tensor<2x3xui64>
     return %c : tensor<2x3xui64>
-  }}
+  }
+
+  // The op stays if its shape is not a ranked vector, or if the fill is not
+  // one value.
+  // CHECK-LABEL: func.func @unsigned_fill_unranked_shape
+  // CHECK: onnx.ConstantOfShape
+  func.func @unsigned_fill_unranked_shape(%s: tensor<*xi64>) -> tensor<2x3xui32> {
+    %c = "onnx.ConstantOfShape"(%s) {value = dense<7> : tensor<1xui32>}
+      : (tensor<*xi64>) -> tensor<2x3xui32>
+    return %c : tensor<2x3xui32>
+  }
+
+  // CHECK-LABEL: func.func @unsigned_fill_rank_2_shape
+  // CHECK: onnx.ConstantOfShape
+  func.func @unsigned_fill_rank_2_shape(%s: tensor<1x2xi64>) -> tensor<?x?xui32> {
+    %c = "onnx.ConstantOfShape"(%s) {value = dense<7> : tensor<1xui32>}
+      : (tensor<1x2xi64>) -> tensor<?x?xui32>
+    return %c : tensor<?x?xui32>
+  }
+
+  // CHECK-LABEL: func.func @unsigned_fill_of_two_values
+  // CHECK: onnx.ConstantOfShape
+  func.func @unsigned_fill_of_two_values(%s: tensor<2xi64>) -> tensor<?x?xui32> {
+    %c = "onnx.ConstantOfShape"(%s) {value = dense<[7, 8]> : tensor<2xui32>}
+      : (tensor<2xi64>) -> tensor<?x?xui32>
+    return %c : tensor<?x?xui32>
+  }
+
+  // CHECK-LABEL: func.func @unsigned_fill_of_no_value
+  // CHECK: onnx.ConstantOfShape
+  func.func @unsigned_fill_of_no_value() -> tensor<2x3xui32> {
+    %s = "onnx.Constant"() {value = dense<[2, 3]> : tensor<2xi64>} : () -> tensor<2xi64>
+    %c = "onnx.ConstantOfShape"(%s) {value = dense<[]> : tensor<0xui32>}
+      : (tensor<2xi64>) -> tensor<2x3xui32>
+    return %c : tensor<2x3xui32>
+  }
+}
