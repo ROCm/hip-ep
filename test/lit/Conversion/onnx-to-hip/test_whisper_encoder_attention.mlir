@@ -97,6 +97,39 @@ module {
     return %0 : tensor<1x1500x1280xf16>
   }
 
+  // A batch of 16 is the largest that stays an arith.constant.
+  // CHECK-LABEL: func.func @attn_unidirectional_batch_16
+  func.func @attn_unidirectional_batch_16(%x: tensor<16x4x32xf16>,
+                                          %qkv_w: tensor<32x96xf16>,
+                                          %qkv_b: tensor<96xf16>)
+      -> tensor<16x4x32xf16> {
+    %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
+         domain_name = "com.microsoft", num_heads = 4 : i64,
+         unidirectional = 1 : i64}
+         : (tensor<16x4x32xf16>, tensor<32x96xf16>, tensor<96xf16>)
+         -> tensor<16x4x32xf16>
+    // CHECK: arith.constant dense<-1> : tensor<16xi32>
+    // CHECK: hip.gqa
+    return %0 : tensor<16x4x32xf16>
+  }
+
+  // A batch above 16: seqlens_k is a hip.constant, because the runtime copies
+  // it from the device, and an arith.constant of this size is host memory.
+  // CHECK-LABEL: func.func @attn_unidirectional_batch_17
+  func.func @attn_unidirectional_batch_17(%x: tensor<17x4x32xf16>,
+                                          %qkv_w: tensor<32x96xf16>,
+                                          %qkv_b: tensor<96xf16>)
+      -> tensor<17x4x32xf16> {
+    %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
+         domain_name = "com.microsoft", num_heads = 4 : i64,
+         unidirectional = 1 : i64}
+         : (tensor<17x4x32xf16>, tensor<32x96xf16>, tensor<96xf16>)
+         -> tensor<17x4x32xf16>
+    // CHECK: hip.constant {value = dense<-1> : tensor<17xi32>}
+    // CHECK: hip.gqa
+    return %0 : tensor<17x4x32xf16>
+  }
+
   // CHECK-LABEL: func.func @attn_infers_qkv_sizes
   func.func @attn_infers_qkv_sizes(%x: tensor<2x4x32xf16>,
                                    %qkv_w: tensor<32x96xf16>,

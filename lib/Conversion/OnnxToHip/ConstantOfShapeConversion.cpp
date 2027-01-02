@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -37,18 +38,19 @@ namespace {
 //
 //   2. ConstantOfShapeFold (benefit=2): when the shape input is a recognised
 //      compile-time constant AND the result type is fully static, the op
-//      collapses to a single splat `arith.constant`. No runtime work; the
-//      whole computation is materialised at compile time. This is the
-//      common case for transformer-style "allocate a zero KV/mask tensor"
-//      patterns once shape inference + constant folding have run.
+//      collapses to a single splat constant (see createTensorConstant). No
+//      runtime work; the whole computation is materialised at compile time.
+//      This is the common case for transformer-style "allocate a zero KV/mask
+//      tensor" patterns once shape inference + constant folding have run.
 //
 //   3. ConstantOfShapeDynamic (benefit=1): fallback for non-constant shape
 //      input OR a result type with at least one dynamic dim. Each dynamic
 //      dim is materialised from the shape input via `tensor.extract` +
 //      `arith.index_cast` and the fill value is built as a scalar
 //      `arith.constant`. A dynamic-shaped result is filled on the device by
-//      `hip.expand` of a rank-0 fill value; a static result (or an element
-//      type the expand kernel lacks) is produced via `tensor.splat`.
+//      `hip.expand` of a rank-0 fill value; a static result becomes a splat
+//      constant, as in the fold. Trilu consumers get a `tensor.splat`, whose
+//      scalar they read.
 
 /// Return the dense-elements attribute backing \p value if it can be
 /// determined at compile time (the same forms recognised by ReshapeConversion
@@ -301,7 +303,7 @@ struct ConstantOfShapeFold : public mlir::RewritePattern {
       return rewriter.notifyMatchFailure(op, "result must be ranked tensor");
     mlir::Type elemType = resultType.getElementType();
 
-    // The fold path replaces the op with a `arith.constant` whose type
+    // The fold path replaces the op with a constant whose type
     // is `tensor<outShape x elemType>`. If the original result type has
     // dynamic dims, the SSA value type would mismatch its uses and IR
     // verification would fail. Defer to the dynamic-shape pattern in
@@ -348,9 +350,8 @@ struct ConstantOfShapeFold : public mlir::RewritePattern {
       }
     }
 
-    mlir::Value cst =
-        mlir::arith::ConstantOp::create(rewriter, op->getLoc(), splatAttr);
-    rewriter.replaceOp(op, cst);
+    rewriter.replaceOp(op,
+                       createTensorConstant(rewriter, op->getLoc(), splatAttr));
     return mlir::success();
   }
 };
@@ -436,6 +437,17 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
         rewriter.replaceOp(op, expand->getResult(0));
         return mlir::success();
       }
+    }
+
+    // The canonicalizer folds a static tensor.splat to an arith.constant, which
+    // ends in host memory.
+    mlir::Attribute fillAttr;
+    if (resultType.hasStaticShape() && !onlyTriluUsers &&
+        mlir::matchPattern(scalar, mlir::m_Constant(&fillAttr))) {
+      rewriter.replaceOp(op, createTensorConstant(rewriter, loc,
+                                                  mlir::DenseElementsAttr::get(
+                                                      resultType, fillAttr)));
+      return mlir::success();
     }
 
     // tensor.splat broadcasts a scalar to a ranked (possibly dynamic) shape;

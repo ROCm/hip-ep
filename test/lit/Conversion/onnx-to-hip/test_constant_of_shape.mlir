@@ -7,7 +7,9 @@
 //      ops that broadcast a scalar (today onnx.Where) -> a rank-0 fill-value
 //      buffer (tensor.empty + linalg.fill), elide the full-size buffer.
 //   2. ConstantOfShapeFold: shape input is a compile-time constant AND result
-//      type is fully static -> single splat arith.constant; no runtime work.
+//      type is fully static -> single splat constant; no runtime work. Up to
+//      16 elements it is an arith.constant; a larger one is a hip.constant,
+//      because a kernel cannot read the host global of an arith.constant.
 //   3. ConstantOfShapeDynamic (fallback): shape input is non-constant OR
 //      result has at least one dynamic dim -> dynamic dim sizes are read out
 //      of the shape tensor at runtime via tensor.extract + arith.index_cast,
@@ -59,6 +61,68 @@ module {
     // CHECK: arith.constant dense<7> : tensor<3xi64>
 
     return %r : tensor<3xi64>
+  }
+
+  // Test 3a: 16 elements are the most that stay an arith.constant; 17 make a
+  // hip.constant.
+  func.func @test_constant_of_shape_16_elements() -> tensor<16xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_16_elements
+    // CHECK-NOT: hip.constant
+    // CHECK: arith.constant dense<2.000000e+00> : tensor<16xf32>
+    // CHECK-NOT: hip.constant
+    %shape = arith.constant dense<16> : tensor<1xi64>
+    %r = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<1xi64>) -> tensor<16xf32>
+    return %r : tensor<16xf32>
+  }
+
+  func.func @test_constant_of_shape_17_elements() -> tensor<17xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_17_elements
+    // CHECK-NOT: arith.constant dense<2.0
+    // CHECK: hip.constant {value = dense<2.000000e+00> : tensor<17xf32>}
+    // CHECK-NOT: arith.constant dense<2.0
+    %shape = arith.constant dense<17> : tensor<1xi64>
+    %r = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<1xi64>) -> tensor<17xf32>
+    return %r : tensor<17xf32>
+  }
+
+  // Test 3b: more than 16 elements -> hip.constant, which is uploaded to the
+  // device.
+  func.func @test_constant_of_shape_large(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_large
+    %shape = arith.constant dense<[4, 8]> : tensor<2xi64>
+    %c = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<2xi64>) -> tensor<4x8xf32>
+    %r = "onnx.Add"(%x, %c) : (tensor<4x8xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+
+    // CHECK-NOT: onnx.ConstantOfShape
+    // CHECK-NOT: arith.constant dense<2.0
+    // CHECK: %[[C:.*]] = hip.constant {value = dense<2.000000e+00> : tensor<4x8xf32>}
+    // CHECK: hip.add({{.*}}) ins({{.*}}, %[[C]] : tensor<4x8xf32>, tensor<4x8xf32>)
+
+    return %r : tensor<4x8xf32>
+  }
+
+  // Test 3c: a static result type makes the result a constant even when the
+  // shape input is not known. A tensor.splat here would fold to a host
+  // arith.constant.
+  func.func @test_constant_of_shape_static_result(%shape: tensor<2xi64>, %x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_static_result
+    %c = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<2xi64>) -> tensor<4x8xf32>
+    %r = "onnx.Add"(%x, %c) : (tensor<4x8xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+
+    // CHECK-NOT: onnx.ConstantOfShape
+    // CHECK-NOT: tensor.splat
+    // CHECK: %[[C:.*]] = hip.constant {value = dense<2.000000e+00> : tensor<4x8xf32>}
+    // CHECK: hip.add({{.*}}) ins({{.*}}, %[[C]] : tensor<4x8xf32>, tensor<4x8xf32>)
+
+    return %r : tensor<4x8xf32>
   }
 
   // Note: the canonical "Shape -> ConstantOfShape" composition test

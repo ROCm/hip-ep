@@ -277,8 +277,9 @@ in `test/python/tests/test_shape_ops.py` covers both legs.
 ### 3.8 ConstantOfShape and the pre-fold ordering
 
 `ConstantOfShape` is the only op in this round that produces NO
-runtime kernel — `ConstantOfShapeConversion.cpp` folds it to an
-`arith.constant` splat at compile time. The fold has two
+runtime kernel — `ConstantOfShapeConversion.cpp` folds it to a splat
+constant at compile time: a `hip.constant`, which is uploaded to the
+device, or an `arith.constant` up to 16 elements. The fold has two
 non-obvious requirements:
 
 1. **It must run BEFORE `lowerOnnxConstants`**, while the producer is

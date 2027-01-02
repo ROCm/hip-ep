@@ -47,7 +47,13 @@ VARIANT_SHAPES = [(384, 6), (512, 8), (768, 12), (1024, 16), (1280, 20)]
 
 
 def _make_encoder_attention_model(
-    batch, seq_len, hidden, num_heads, seed=0xA77, np_dtype=np.float16
+    batch,
+    seq_len,
+    hidden,
+    num_heads,
+    seed=0xA77,
+    np_dtype=np.float16,
+    unidirectional=0,
 ):
     """Build a single-op com.microsoft.Attention model (fused QKV, bidirectional).
 
@@ -92,7 +98,7 @@ def _make_encoder_attention_model(
         domain="com.microsoft",
         num_heads=num_heads,
         qkv_hidden_sizes=[hidden, hidden, hidden],
-        unidirectional=0,
+        unidirectional=unidirectional,
         do_rotary=0,
         past_present_share_buffer=0,
         rotary_embedding_dim=0,
@@ -208,6 +214,32 @@ class TestWhisperEncoderAttention:
         expected = [_bidirectional_mha_ref(x, qkv_w, qkv_b, num_heads)]
 
         compare_outputs(actual, expected, atol=2e-3, rtol=2e-3, cos_threshold=0.9999)
+
+    @pytest.mark.parametrize("batch", [16, 20])
+    def test_causal_batch_fp32(self, model_runner, batch):
+        """Causal attention reads one length per batch item. Above 16 items the
+        lengths are a device constant, not host scalars."""
+        seq_len, hidden, num_heads = 6, 32, 4
+        model, _, _ = _make_encoder_attention_model(
+            batch, seq_len, hidden, num_heads, np_dtype=np.float32, unidirectional=1
+        )
+        rng = np.random.default_rng(batch)
+        x = rng.standard_normal((batch, seq_len, hidden)).astype(np.float32)
+        actual, expected = model_runner.run_sample(model, [x])
+        compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
+
+    def test_bidirectional_batch(self, model_runner):
+        """Batch above 16. The lengths stay a host constant here: bidirectional
+        attention does not read them."""
+        batch, seq_len, hidden, num_heads = 20, 6, 128, 2
+        model, qkv_w, qkv_b = _make_encoder_attention_model(
+            batch, seq_len, hidden, num_heads
+        )
+        rng = np.random.default_rng(batch)
+        x = (rng.standard_normal((batch, seq_len, hidden)) * 0.5).astype(np.float16)
+        actual = model_runner.backend.run(_persist(model_runner, model), [x])
+        expected = [_bidirectional_mha_ref(x, qkv_w, qkv_b, num_heads)]
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
 
 
 def _persist(model_runner, model):

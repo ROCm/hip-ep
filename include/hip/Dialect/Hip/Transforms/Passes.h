@@ -29,6 +29,11 @@ enum class ConstantMetadataSourceKind : int32_t {
   DiskFile = 4,
 };
 
+/// Largest static buffer, in elements, that hip-materialize-host-scalars places
+/// in host-mapped scratch. A larger constant global stays in host memory, which
+/// a kernel cannot read.
+inline constexpr int64_t kMaxHostScalarElements = 16;
+
 #define GEN_PASS_DECL
 #include "hip/Dialect/Hip/Transforms/Passes.h.inc"
 

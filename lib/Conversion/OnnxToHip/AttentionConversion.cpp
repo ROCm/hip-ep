@@ -481,7 +481,7 @@ AttentionToHip::matchAndRewrite(mlir::Operation *op,
     } else {
       auto attr = mlir::DenseElementsAttr::get(
           seqlensKType, rewriter.getIntegerAttr(i32Ty, -1));
-      seqlensK = mlir::arith::ConstantOp::create(rewriter, loc, attr);
+      seqlensK = createTensorConstant(rewriter, loc, attr);
     }
   } else if (!batchDyn && !seqDyn) {
     llvm::SmallVector<llvm::APInt, 1> seqlensVals(

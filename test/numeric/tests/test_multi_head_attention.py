@@ -232,6 +232,16 @@ class TestMultiHeadAttention:
         actual, expected = model_runner.run_sample(model, [q, k, v])
         compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
 
+    @pytest.mark.parametrize("seq_q", [1, 6])
+    def test_batched_cross_attention(self, model_runner, seq_q):
+        """Cross attention with a batch above 16. The lengths stay a host
+        constant: bidirectional attention does not read them."""
+        batch, seq_kv, num_heads, head_dim = 20, 9, 2, 64
+        model = _make_mha_model(batch, seq_q, seq_kv, num_heads, head_dim)
+        q, k, v = _qkv_inputs(batch, seq_q, seq_kv, num_heads, head_dim)
+        actual, expected = model_runner.run_sample(model, [q, k, v])
+        compare_outputs(actual, expected, atol=1e-2, rtol=1e-2, cos_threshold=0.999)
+
     def test_batched_self_attention(self, model_runner):
         """Batch > 1, exercising the strided-batched GEMM batch dimension."""
         batch, seq, num_heads, head_dim = 2, 8, 4, 32
