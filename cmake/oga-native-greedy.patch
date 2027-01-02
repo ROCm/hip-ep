@@ -1,0 +1,224 @@
+diff --git a/src/decoding/standard_decoding_strategy.cpp b/src/decoding/standard_decoding_strategy.cpp
+index ac21b4dc..1ad4d064 100644
+--- a/src/decoding/standard_decoding_strategy.cpp
++++ b/src/decoding/standard_decoding_strategy.cpp
+@@ -118,7 +118,8 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
+       search.no_repeat_ngram_size != 0 || g.sampling_method_ == Generator::SamplingMethod::kTopP)
+     return false;
+   const bool greedy = g.sampling_method_ == Generator::SamplingMethod::kGreedy;
+-  if (!AMDGPU::IsTokenSelectionEnabled(!greedy))
++  const auto option = GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1);
++  if (!option || (!option->empty() && *option != "1"))
+     return false;
+   const bool hip_profile = std::any_of(decoder.session_options.provider_options.begin(),
+                                        decoder.session_options.provider_options.end(), [](const auto& options) {
+@@ -152,13 +153,14 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
+   const bool mask_eos = length < search.min_length;
+   const auto masked_eos = mask_eos ? std::span<const int32_t>(eos) : std::span<const int32_t>{};
+   const float top_p = g.sampling_method_ == Generator::SamplingMethod::kTopK ? 0.0f : search.top_p;
+-  ++amdgpu_selection_attempts_;
+   auto next_tokens = g.search_->GetNextTokens();
+-  const auto exchange = !greedy && GetEnv("ORTGENAI_ENABLE_AMDGPU_TOKEN_SELECTION", 1) == ""
+-                            ? AMDGPU::GetNativeSamplingExchange()
+-                            : nullptr;
++  const auto exchange = option->empty() && !in_graph ? AMDGPU::GetNativeSamplingExchange(greedy) : nullptr;
+   HipEpNativeSamplingV1 native_request{};
+-  const bool native = exchange && logits->BeginNativeSampling(length, next_tokens, native_request);
++  const bool native = exchange && logits->BeginNativeSampling(length, next_tokens, native_request, exchange);
++  // Do not introduce a second ORT session on older backends for greedy search.
++  if (greedy && option->empty() && !native)
++    return false;
++  ++amdgpu_selection_attempts_;
+   if (!native && !(in_graph ? logits->BeginInGraphArgMax(mask_eos, length, next_tokens) : logits->BeginDeviceSelection(candidate_count)))
+     return false;
+   struct Reset {
+@@ -169,23 +171,17 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
+   std::optional<std::mt19937> trial_rng;
+   if (native) {
+     ++amdgpu_native_attempts_;
+-    trial_rng.emplace(g.rng_);
+     native_request.vocab = vocab_size;
+-    native_request.top_k = k;
++    native_request.top_k = greedy ? 1 : k;
+     native_request.mask_count = static_cast<int32_t>(masked_eos.size());
+     std::copy(masked_eos.begin(), masked_eos.end(), native_request.masked);
+     native_request.top_p = top_p;
+     native_request.temperature = search.temperature;
+-    native_request.draw = std::uniform_real_distribution<double>{}(*trial_rng);
+-  }
+-  struct RestoreSampler {
+-    AMDGPU::ExchangeNativeSampling exchange{};
+-    HipEpNativeSamplingV1* previous{};
+-    ~RestoreSampler() {
+-      if (exchange)
+-        exchange(previous);
++    if (!greedy) {
++      trial_rng.emplace(g.rng_);
++      native_request.draw = std::uniform_real_distribution<double>{}(*trial_rng);
+     }
+-  } restore{native ? exchange : nullptr, native ? exchange(&native_request) : nullptr};
++  }
+
+   const auto bindings_before = logits->TokenHandoffs();
+   const auto cpu_logits = g.RunWithRopeCache(next_tokens);
+@@ -201,7 +197,8 @@ bool StandardDecodingStrategy::TryAMDGPUTokenSelection(Generator& g) {
+     const auto selected = *native_request.host_token;
+     if (selected >= 0 && selected < vocab_size) {
+       token = selected;
+-      g.rng_ = *trial_rng;
++      if (trial_rng)
++        g.rng_ = *trial_rng;
+     }
+   } else if (in_graph) {
+     token = logits->InGraphArgMaxToken();
+diff --git a/src/ep/amdgpu/logit_reductions.cpp b/src/ep/amdgpu/logit_reductions.cpp
+index da57e4d5..51328c55 100644
+--- a/src/ep/amdgpu/logit_reductions.cpp
++++ b/src/ep/amdgpu/logit_reductions.cpp
+@@ -146,14 +146,16 @@ bool IsTokenSelectionEnabled(bool sampled) {
+   return option && (*option == "1" || (option->empty() && sampled));
+ }
+
+-ExchangeNativeSampling GetNativeSamplingExchange() {
++ExchangeNativeSampling GetNativeSamplingExchange(bool greedy) {
+ #if defined(_WIN32) && defined(_MSC_VER)
+   if (const auto module = GetModuleHandleW(L"hipgpu.dll")) {
+     using GetSamplingExchange = ExchangeNativeSampling (*)();
+     const auto get_exchange = reinterpret_cast<GetSamplingExchange>(
+-        GetProcAddress(module, "HipEpGetNativeSamplingV1"));
++        GetProcAddress(module, greedy ? "HipEpGetNativeGreedyV1" : "HipEpGetNativeSamplingV1"));
+     return get_exchange ? get_exchange() : nullptr;
+   }
++#else
++  (void)greedy;
+ #endif
+   return nullptr;
+ }
+diff --git a/src/ep/amdgpu/logit_reductions.h b/src/ep/amdgpu/logit_reductions.h
+index ca0f5347..3d63bb01 100644
+--- a/src/ep/amdgpu/logit_reductions.h
++++ b/src/ep/amdgpu/logit_reductions.h
+@@ -27,7 +27,7 @@ inline constexpr char kArgMaxDeviceTokenOutput[] = "__oga_argmax_device_token";
+ // Sampled selection is automatic for eligible HIP decoders and search options.
+ bool IsTokenSelectionEnabled(bool sampled);
+ using ExchangeNativeSampling = HipEpNativeSamplingV1* (*)(HipEpNativeSamplingV1*);
+-ExchangeNativeSampling GetNativeSamplingExchange();
++ExchangeNativeSampling GetNativeSamplingExchange(bool greedy = false);
+
+ // Prepare the model's configured sampler while loading the decoder so
+ // compiling its small reduction session does not interrupt token streaming.
+diff --git a/src/models/decoder_only.cpp b/src/models/decoder_only.cpp
+index 610e733f..d89e32ee 100644
+--- a/src/models/decoder_only.cpp
++++ b/src/models/decoder_only.cpp
+@@ -240,7 +240,10 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>&
+     State::Run(*model_.session_decoder_, true, seq_len, graph_capture_variant);
+     recurrent_state_->RestoreAfterGraphCapture(graph_id);
+   }
+-  State::Run(*model_.session_decoder_, graph_capture_this_run, seq_len, graph_capture_variant);
++  {
++    Logits::NativeScope native{logits_};
++    State::Run(*model_.session_decoder_, graph_capture_this_run, seq_len, graph_capture_variant);
++  }
+   if (recurrent_state_) recurrent_state_->SetForwardLength(seq_len);
+   if (ple_state_) ple_state_->SetForwardLength(seq_len);
+
+diff --git a/src/models/io/logits.cpp b/src/models/io/logits.cpp
+index 57f80adb..da78e57a 100644
+--- a/src/models/io/logits.cpp
++++ b/src/models/io/logits.cpp
+@@ -55,8 +55,10 @@ bool Logits::SupportsNativeSampling() const {
+          AMDGPU::GetNativeSamplingExchange();
+ }
+
+-bool Logits::BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request) {
+-  if (!state_.IsRunSynchronous() || !SupportsNativeSampling())
++bool Logits::BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request,
++                                 AMDGPU::ExchangeNativeSampling exchange) {
++  if (!state_.IsRunSynchronous() || shape_[0] != 1 || type_ != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
++      model_.p_device_->GetType() != DeviceType::AMDGPU || !model_.p_device_->GetHostAccessibleAllocator())
+     return false;
+
+   constexpr int64_t scratch_bytes = 192 * 1024;
+@@ -81,6 +83,8 @@ bool Logits::BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, Hi
+   request.scratch = native_sampling_scratch_->GetTensorMutableRawData();
+   request.scratch_bytes = scratch_bytes;
+   *request.host_token = -1;
++  native_request_ = &request;
++  native_exchange_ = exchange;
+   state_.device_logits_selection_ = true;
+   return true;
+ }
+@@ -124,6 +128,8 @@ void Logits::EnsureDeviceSelectionRow() {
+ }
+
+ void Logits::EndDeviceSelection() {
++  native_request_ = nullptr;
++  native_exchange_ = nullptr;
+   state_.device_logits_selection_ = false;
+   mask_eos_ = false;
+   device_input_token_ = nullptr;
+diff --git a/src/models/io/logits.h b/src/models/io/logits.h
+index a1e0fae0..758d98aa 100644
+--- a/src/models/io/logits.h
++++ b/src/models/io/logits.h
+@@ -2,7 +2,7 @@
+ // Licensed under the MIT License.
+ #pragma once
+
+-#include "ep/amdgpu/native_sampling_abi.h"
++#include "ep/amdgpu/logit_reductions.h"
+
+ namespace Generators {
+
+@@ -16,7 +16,24 @@ struct Logits {
+
+   bool BeginDeviceSelection(int candidate_count);
+   bool SupportsNativeSampling() const;
+-  bool BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request);
++  bool BeginNativeSampling(int length, DeviceSpan<int32_t> next_tokens, HipEpNativeSamplingV1& request,
++                           AMDGPU::ExchangeNativeSampling exchange);
++  // Arm only the final decoder forward. Capture fixups, embeddings and
++  // auxiliary sessions must never consume a pending request.
++  struct NativeScope {
++    explicit NativeScope(Logits& logits)
++        : exchange_{logits.native_exchange_},
++          previous_{exchange_ ? exchange_(logits.native_request_) : nullptr} {}
++    NativeScope(const NativeScope&) = delete;
++    NativeScope& operator=(const NativeScope&) = delete;
++    ~NativeScope() {
++      if (exchange_)
++        exchange_(previous_);
++    }
++   private:
++    AMDGPU::ExchangeNativeSampling exchange_;
++    HipEpNativeSamplingV1* previous_;
++  };
+   void RetainNativeToken(int length, int32_t token) {
+     native_retained_length_ = length;
+     native_retained_token_ = token;
+@@ -63,6 +80,8 @@ struct Logits {
+   std::unique_ptr<OrtValue> argmax_score_output_;
+   std::array<std::unique_ptr<OrtValue>, 2> device_token_slots_;
+   std::unique_ptr<OrtValue> native_sampling_scratch_;
++  AMDGPU::ExchangeNativeSampling native_exchange_{};
++  HipEpNativeSamplingV1* native_request_{};
+   std::unique_ptr<OrtValue> native_sampling_host_token_;
+   std::array<std::unique_ptr<OrtValue>, 2> native_sampling_tokens_;
+   size_t native_sampling_slot_{};
+diff --git a/src/models/multi_modal.cpp b/src/models/multi_modal.cpp
+index 72bbc0c9..6235b996 100644
+--- a/src/models/multi_modal.cpp
++++ b/src/models/multi_modal.cpp
+@@ -649,7 +649,10 @@ DeviceSpan<float> DecoderState::Run(int current_length, DeviceSpan<int32_t>& nex
+     State::Run(*model_.decoder_session_, true, seq_len, graph_capture_variant);
+     recurrent_state_->RestoreAfterGraphCapture(graph_id);
+   }
+-  State::Run(*model_.decoder_session_, graph_capture_this_run, seq_len, graph_capture_variant);
++  {
++    Logits::NativeScope native{logits_};
++    State::Run(*model_.decoder_session_, graph_capture_this_run, seq_len, graph_capture_variant);
++  }
+   if (recurrent_state_) recurrent_state_->SetForwardLength(seq_len);
+   if (ple_state_) ple_state_->SetForwardLength(seq_len);
+   return logits_.Get();

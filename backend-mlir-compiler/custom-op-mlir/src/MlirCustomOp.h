@@ -9,6 +9,7 @@
 #include "metadata.pb.h"
 #include "morphizen/morphizen.hpp"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -44,6 +45,11 @@ public:
   void Compute(const OrtApi *api, OrtKernelContext *context) const override;
 
 private:
+  // A single compiled partition owns one output allocator, scratch bank,
+  // and completion/error state. These must follow the same Run even when
+  // the provider allows concurrent calls on a shared ORT session.
+  mutable std::mutex compute_mutex_;
+
   // Output-allocator dispatch (2-arg inference_compute). Installs a per-Compute
   // callback that allocates each graph output in-graph, then performs any
   // host-output device->host copies.
