@@ -193,6 +193,16 @@ transpose, reshape or slice (which the rocMLIR conv reads as a view), or when
 every reader of its result is a `tensor.extract_slice` (a sibling group merged
 by `hip-rocmlir-merge-sibling-anchors`, whose slices rocMLIR reads in place).
 
+One form of slice is the exception for fp16: a channel slice of a batch-1
+tensor. Stored channels-first it is one contiguous run, which
+`hip-promote-strided-operands` lets the kernel read in place, so nothing is
+copied. A conv that reads such a slice goes to the gate like any other conv. So
+does a merged conv when all its slices have this form, one of them feeds a
+Winograd conv, and the kernel takes every pointwise op in front of them. Without
+a Winograd reader all readers slice the merged tensor inside their kernels, and
+the group stays in that (channels-last) chain. fp32 convs keep the rule without
+the exception: it was not measured for them.
+
 ### Reading a view in place
 
 With `view-read` (the kinds `d2s` and `up2` are on with the channels-last

@@ -27,6 +27,10 @@
 //                     N * C * K >= 1.5M (8 waves) and C % 16 != 0 there is
 //                     no view instance for the conv's configuration, so the
 //                     conv is left alone; with C % 16 == 0 it reads S
+// 11. up2_sliced_residual - a view read takes no residual, so the add in front
+//                     of the slices would stay a kernel over the whole result:
+//                     the conv is left alone
+// 12. up2_sliced    - the same conv without the add reads S
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv="view-read=d2s,up2" | FileCheck %s --check-prefixes=CHECK,VIEW
@@ -323,4 +327,75 @@ func.func @up2_eight_wave_c16(%ctx: !hip.context, %s: tensor<12x1008x6x6xf16>)
       {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
        dilations = [1, 1], group = 1 : i64} : tensor<12x128x12x12xf16>
   return %c : tensor<12x128x12x12xf16>
+}
+
+// -----
+
+// The add keeps the group on rocMLIR; only the conv that reads the slice changes.
+// CHECK-LABEL: func.func @up2_sliced_residual(
+// CHECK-SAME: %[[S:[a-z0-9]+]]: tensor<1x64x36x42xf16>
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.resize(
+// CHECK: %[[C:.*]] = hip.conv(
+// CHECK: %[[A:.*]] = hip.add(%{{.*}}) ins(%[[C]],
+// CHECK: tensor.extract_slice %[[A]][0, 0, 0, 0]
+func.func @up2_sliced_residual(%ctx: !hip.context, %s: tensor<1x64x36x42xf16>,
+    %r: tensor<1x64x72x84xf16>) -> tensor<1x32x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i1 = tensor.empty() : tensor<1x64x72x84xf16>
+  %u = hip.resize(%ctx) ins(%s : tensor<1x64x36x42xf16>)
+      outs(%i1 : tensor<1x64x72x84xf16>)
+      {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<1x64x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x64x72x84xf16>
+  %c = hip.conv(%ctx) ins(%u, %w, %b : tensor<1x64x72x84xf16>,
+      tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>
+  %i2 = tensor.empty() : tensor<1x64x72x84xf16>
+  %a = hip.add(%ctx) ins(%c, %r : tensor<1x64x72x84xf16>, tensor<1x64x72x84xf16>)
+      outs(%i2 : tensor<1x64x72x84xf16>) -> tensor<1x64x72x84xf16>
+  %v = tensor.extract_slice %a[0, 0, 0, 0] [1, 32, 72, 84] [1, 1, 1, 1]
+      : tensor<1x64x72x84xf16> to tensor<1x32x72x84xf16>
+  %w1 = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %i3 = tensor.empty() : tensor<1x32x72x84xf16>
+  %y = hip.conv(%ctx) ins(%v, %w1 : tensor<1x32x72x84xf16>,
+      tensor<32x32x3x3xf16>) outs(%i3 : tensor<1x32x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x72x84xf16>
+  return %y : tensor<1x32x72x84xf16>
+}
+
+// -----
+
+// Without the add the group reads S, and its slice is read in place.
+// CHECK-LABEL: func.func @up2_sliced(
+// CHECK-SAME: %[[S:[a-z0-9]+]]: tensor<1x64x36x42xf16>
+// CHECK-NOT: hip.resize
+// CHECK-NOT: hip.conv(
+// CHECK: %[[C:.*]] = hip.winograd_conv(%{{.*}}) ins(%[[S]], {{.*}} {input_view = "up2"}
+// CHECK: %[[V:.*]] = tensor.extract_slice %[[C]][0, 0, 0, 0]
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[V]],
+func.func @up2_sliced(%ctx: !hip.context, %s: tensor<1x64x36x42xf16>,
+    %r: tensor<1x64x72x84xf16>) -> tensor<1x32x72x84xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %b = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i1 = tensor.empty() : tensor<1x64x72x84xf16>
+  %u = hip.resize(%ctx) ins(%s : tensor<1x64x36x42xf16>)
+      outs(%i1 : tensor<1x64x72x84xf16>)
+      {coord_transform = 1 : i64, mode = 0 : i64, nearest_mode = 2 : i64} : tensor<1x64x72x84xf16>
+  %i0 = tensor.empty() : tensor<1x64x72x84xf16>
+  %c = hip.conv(%ctx) ins(%u, %w, %b : tensor<1x64x72x84xf16>,
+      tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x72x84xf16>
+  %v = tensor.extract_slice %c[0, 0, 0, 0] [1, 32, 72, 84] [1, 1, 1, 1]
+      : tensor<1x64x72x84xf16> to tensor<1x32x72x84xf16>
+  %w1 = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %i3 = tensor.empty() : tensor<1x32x72x84xf16>
+  %y = hip.conv(%ctx) ins(%v, %w1 : tensor<1x32x72x84xf16>,
+      tensor<32x32x3x3xf16>) outs(%i3 : tensor<1x32x72x84xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x72x84xf16>
+  return %y : tensor<1x32x72x84xf16>
 }

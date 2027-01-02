@@ -1731,6 +1731,71 @@ class TestConvWinogradViewReadChain:
         assert rel <= 3e-3, f"rel_l2 {rel:.3e}"
 
 
+def _make_sibling_model(c, ka, kb, h, w, seed=41):
+    """relu(x) -> two sibling convs 3x3 (c -> ka and c -> kb, bias, LeakyRelu), which the compiler merges into one
+    conv and two channel slices; a conv 3x3 reads each of them: ka -> ka with a LeakyRelu, kb -> 3 with a Tanh."""
+    rng = np.random.default_rng(seed)
+    inits, nodes = [], [helper.make_node("Relu", ["x"], ["r"])]
+
+    def conv(tag, src, cin, cout, act, **attrs):
+        weights = rng.standard_normal((cout, cin, 3, 3)) / np.sqrt(cin * 9)
+        bias = rng.uniform(-0.5, 0.5, (cout,))
+        inits.append(numpy_helper.from_array(weights.astype(np.float16), f"w{tag}"))
+        inits.append(numpy_helper.from_array(bias.astype(np.float16), f"b{tag}"))
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                [src, f"w{tag}", f"b{tag}"],
+                [f"c{tag}"],
+                kernel_shape=[3, 3],
+                pads=[1, 1, 1, 1],
+            )
+        )
+        nodes.append(helper.make_node(act, [f"c{tag}"], [tag], **attrs))
+
+    conv("s0", "r", c, ka, "LeakyRelu", alpha=0.1)
+    conv("s1", "r", c, kb, "LeakyRelu", alpha=0.1)
+    conv("y0", "s0", ka, ka, "LeakyRelu", alpha=0.1)
+    conv("y1", "s1", kb, 3, "Tanh")
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, c, h, w])],
+        [
+            helper.make_tensor_value_info("y0", TensorProto.FLOAT16, [1, ka, h, w]),
+            helper.make_tensor_value_info("y1", TensorProto.FLOAT16, [1, 3, h, w]),
+        ],
+        initializers=inits,
+    )
+    return model, rng.uniform(-1, 1, (1, c, h, w)).astype(np.float16)
+
+
+class TestConvWinogradChannelSlice:
+    """A merged sibling conv and a conv that reads one of its channel slices both run as Winograd convs; the slice is
+    read in place, also one that does not start at channel 0 (`kb` -> 3 channels)."""
+
+    @pytest.mark.parametrize("switch", ["0", "force:4"])
+    @pytest.mark.parametrize(
+        "c,ka,kb,h,w",
+        [
+            (32, 32, 24, 64, 64),
+            (96, 72, 48, 48, 60),  # the channels of a real model
+            (32, 40, 24, 35, 37),  # odd H and W
+        ],
+    )
+    def test_merged_siblings(
+        self, model_runner, monkeypatch, tmp_path, c, ka, kb, h, w, switch
+    ):
+        model, x = _make_sibling_model(c, ka, kb, h, w)
+        tag = f"siblings_{c}_{ka}_{kb}_{h}x{w}_{switch[:5]}"
+        _, lines = _run_dumped(
+            model_runner, monkeypatch, tmp_path, model, x, tag, switch
+        )
+        if not lines and not _winograd_required():
+            pytest.skip("no Winograd conv in the compiled IR")
+        for filters in (f"{ka + kb}x{c}", f"{ka}x{ka}", f"3x{kb}"):
+            assert sum(f"<{filters}x3x3xf16>" in op for op in lines) == 1, lines
+
+
 def _layout_chain_model(n, cin, ca, cb, cout, h, w, tail=None, seed=43, scale=1.0):
     """Four 3x3 convs that all run as Winograd convs: conv0 (cin -> ca, LeakyRelu) = a; conv1 (ca -> cb, Relu) = b;
     conv2 (cb -> ca) with the residual tail `tail` adding a (None: a LeakyRelu, no residual) = r; conv3 (ca -> cout,

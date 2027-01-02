@@ -72686,6 +72686,13 @@
       "m": 64,
       "n": 43264,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 64 -H 208 -W 208 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=exp,addf,log,tanh,mulf,addf -outputFusions=addf,exp,addf,log,tanh,mulf -supportsSplitK false"
+    },
+    {
+      "config": 195,
+      "k": 864,
+      "m": 120,
+      "n": 147456,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 96 -H 384 -W 384 -k 120 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,mulf,maxnumf -supportsSplitK false"
     }
   ],
   "rocm_version": 0,

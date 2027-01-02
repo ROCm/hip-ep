@@ -104,6 +104,10 @@ struct ViewReadKinds {
   // The convs in front of the one asked about that become Winograd convs, and
   // the ops of their epilogues (fp32 rule losesFusedProducer). Null: none.
   const DenseSet<Operation *> *fused = nullptr;
+  // Whether the convs that read a slice are eligible, as far as
+  // keepsSlicesInPlace asked. Only valid while the IR does not change. Null:
+  // not kept.
+  DenseMap<Operation *, bool> *sliceReaders = nullptr;
   // Ops a caller is about to erase (hip-split-conv-over-concat asks about a
   // conv as it will be once they are gone): not counted as readers.
   ArrayRef<Operation *> leaving;
@@ -151,6 +155,42 @@ bool isAbsorbedView(Value input, bool linearIsProducer = false) {
     return !linearIsProducer || isNearestRepeatResize(resize);
   return isa<TransposeOp, tensor::ExtractSliceOp, tensor::ExpandShapeOp,
              tensor::CollapseShapeOp>(def);
+}
+
+// Whether `value` is a channel slice that the Winograd kernel reads in place: a
+// static slice along C with unit strides of one image (batch 1). Stored
+// channels-first it is one run of its source, so hip-promote-strided-operands
+// makes no copy. The source stays channels-first, because
+// hip-rocmlir-channels-last does not take a tensor that a slice of main_graph
+// reads. The run has to start on the 16 bytes that pass asks for.
+bool isChannelRun(Value value) {
+  auto slice = value.getDefiningOp<tensor::ExtractSliceOp>();
+  if (!slice)
+    return false;
+  auto source = dyn_cast<RankedTensorType>(slice.getSource().getType());
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!source || !type || source.getRank() != 4 || type.getRank() != 4 ||
+      !source.hasStaticShape() || !type.hasStaticShape() ||
+      source.getDimSize(0) != 1 || type.getDimSize(2) != source.getDimSize(2) ||
+      type.getDimSize(3) != source.getDimSize(3) ||
+      !llvm::all_of(slice.getStaticStrides(),
+                    [](int64_t stride) { return stride == 1; }))
+    return false;
+  const int64_t offset = slice.getStaticOffsets()[1];
+  return !ShapedType::isDynamic(offset) &&
+         offset * source.getDimSize(2) * source.getDimSize(3) *
+                 type.getElementTypeBitWidth() % 128 ==
+             0;
+}
+
+// isAbsorbedView for an fp16 conv: a channel run is read in place, unless it
+// is a slice of a view, which would have to be stored first.
+bool needsStoredView(Value input, bool linearIsProducer) {
+  if (isChannelRun(input))
+    return isAbsorbedView(
+        input.getDefiningOp<tensor::ExtractSliceOp>().getSource(),
+        linearIsProducer);
+  return isAbsorbedView(input, linearIsProducer);
 }
 
 // The source S of `value` when `value` is the DepthToSpace of S with
@@ -236,6 +276,8 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view,
 // a concat copies or the function returns -- at the conv or behind the
 // activation, pad, resize and pool ops on the way to its producer, which
 // either keep the layout of what they read or run as kernels of their own.
+// A channel run counts too: its rocMLIR conv has the filter order of a
+// channels-first input, which is no faster behind a channels-last one.
 // Also an input that another conv reads which becomes a Winograd conv
 // without a channels-last load (K not a multiple of 8): one reader that does
 // not take the tensor keeps it channels-first for all. Anything else can be
@@ -245,7 +287,8 @@ bool inputStaysChannelsFirst(ConvOp conv, const ViewReadKinds &kinds) {
   Value input = conv.getInput();
   auto type = dyn_cast<RankedTensorType>(input.getType());
   if (!type || type.getRank() != 4 || !type.hasStaticShape() ||
-      type.getDimSize(2) * type.getDimSize(3) < kinds.minSpatial)
+      type.getDimSize(2) * type.getDimSize(3) < kinds.minSpatial ||
+      isChannelRun(input))
     return true;
   for (OpOperand &use : input.getUses()) {
     auto reader = dyn_cast<ConvOp>(use.getOwner());
@@ -501,8 +544,9 @@ Epilogue findEpilogue(ConvOp conv, bool fuseResidual, bool anyShape = false) {
 // A conv whose result, after the pointwise ops that alone read it, is read
 // only through slices is the merged result of a sibling group: rocMLIR fuses
 // those pointwise ops into the conv and its readers take the slices in place,
-// and the group is wide only in K, so it stays on rocMLIR. Any other op on
-// the way ends the walk, and the conv is then not such a group.
+// and the group is wide only in K, so it stays on rocMLIR, but for the fp16
+// groups of keepsSlicesInPlace. Any other op on the way ends the walk, and the
+// conv is then not such a group.
 bool isSlicedGroup(ConvOp conv) {
   Value result = conv->getResult(0);
   while (Operation *user = soleReader(result)) {
@@ -515,6 +559,47 @@ bool isSlicedGroup(ConvOp conv) {
            auto slice = dyn_cast<tensor::ExtractSliceOp>(user);
            return slice && slice.getSource() == result;
          });
+}
+
+// Whether the fp16 conv `conv` of a sliced group runs as a Winograd conv that
+// costs its readers nothing: every slice is a channel run, and the kernel takes
+// all the pointwise ops in front of the slices. An op it leaves would become a
+// kernel of its own, which reads and writes the whole merged result again. A
+// conv that reads a view (\p readsView) takes no residual.
+// One slice has to feed a Winograd conv. Without one, all readers are rocMLIR
+// kernels that slice a channels-last tensor themselves, and the group stays in
+// that chain: as a Winograd conv, 384 -> 3 x 384 at 8x8 with 1x1 readers made
+// the model 1.5% slower on gfx1201.
+bool keepsSlicesInPlace(ConvOp conv, const ViewReadKinds &kinds,
+                        bool readsView) {
+  const Epilogue e = findEpilogue(conv, kinds.fuseResidual && !readsView);
+  const Value result =
+      e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
+  // The reader can be a sliced group too, which asks about its own readers.
+  // With the answers kept, a chain of such convs asks about each conv once.
+  auto isWinogradReader = [&](ConvOp reader) {
+    if (kinds.sliceReaders)
+      if (auto it = kinds.sliceReaders->find(reader);
+          it != kinds.sliceReaders->end())
+        return it->second;
+    ViewRead view;
+    const bool eligible = isEligible(reader, kinds, view);
+    if (kinds.sliceReaders)
+      kinds.sliceReaders->insert({reader, eligible});
+    return eligible;
+  };
+  bool feedsWinograd = false;
+  for (Operation *user : result.getUsers()) {
+    if (!isa<tensor::ExtractSliceOp>(user) || !isChannelRun(user->getResult(0)))
+      return false;
+    feedsWinograd =
+        feedsWinograd || llvm::any_of(user->getUsers(), [&](Operation *reader) {
+          auto next = dyn_cast<ConvOp>(reader);
+          return next && next.getInput() == user->getResult(0) &&
+                 isWinogradReader(next);
+        });
+  }
+  return feedsWinograd;
 }
 
 // Whether `anchor` takes the whole pointwise module `ops`, which reads its
@@ -786,9 +871,10 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view,
        !winogradFormKeepsInstance(*kinds.params, input.getDimSize(0),
                                   input.getDimSize(1), weights.getDimSize(0))))
     view = {};
-  if (view.kind == "none" && isAbsorbedView(conv.getInput(), kinds.linear))
+  if (view.kind == "none" && needsStoredView(conv.getInput(), kinds.linear))
     return false;
-  if (isSlicedGroup(conv))
+  if (isSlicedGroup(conv) &&
+      !keepsSlicesInPlace(conv, kinds, view.kind != "none"))
     return false;
   // The kernel reads a few bytes around its input, so the input must sit in
   // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
@@ -889,6 +975,8 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     kinds.fuseResidual = fuseResidual;
     DenseSet<Operation *> fused;
     kinds.fused = &fused;
+    DenseMap<Operation *, bool> sliceReaders;
+    kinds.sliceReaders = &sliceReaders;
     // Whether a conv reads a view is decided here; what it reads is matched
     // again when the conv is rewritten, because the rewrite of another conv
     // replaces values (a view's source can be that conv's result).
@@ -910,6 +998,8 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
       for (Operation *taken : findEpilogue(op, fuseResidual && !readsView).ops)
         fused.insert(taken);
     });
+    // The rewrites below erase convs.
+    kinds.sliceReaders = nullptr;
     if (verbose)
       printF32Counts(llvm::errs(), getOperation().getSymName(), f32Counts);
     // The view reads first: the LeakyRelu such a rewrite moves onto the
