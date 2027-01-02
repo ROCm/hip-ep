@@ -41,7 +41,7 @@ own; a test reaches a single part through the pass options
 
 | Part | Needs | What it does |
 |---|---|---|
-| KYXC filters | - | a reader of a channels-last tensor takes its constant filter OHWI |
+| KYXC filters | - | a reader of a channels-last tensor (stored by this feature or by the model) takes its constant filter OHWI |
 | carriers | - | pad, resize, tiling pool and the absorbed nearest view keep a chain going |
 | concat split | - | a conv of a two-input concat runs as one conv per input, each reading its producer directly |
 | conv merges | - | the sum of two convs runs as one conv over the concat of their inputs; a conv that a concat or several kernels read joins the merged group of the convs on its input |
@@ -165,6 +165,29 @@ The set is found by removing tensors that break a rule until none does.
 that run i8 on matrix cores. The layout only moves their integer data, so an
 int8 result is bitwise equal with the layout on and off. An i8 `hip.pool` is
 not a carrier: the channels-last pool kernel takes float types only.
+
+### Channels-last tensors of the model
+
+A model can store a tensor channels-last itself, with a Transpose in front of
+the convolution (for example a normalization that runs channels-last). The
+anchor fusion takes that Transpose into the convolution kernel, so the kernel
+already reads the tensor channels-last. An input in that order with an OIHW
+filter is slow: the convolution walks its input channels first, and the filter
+loads are then single elements. So such a kernel takes its constant filter
+OHWI too, when
+
+- the convolution's input is the Transpose (perm [0, 3, 1, 2]) of a kernel
+  argument;
+- the tensor passes the type rule above (element type, whole vector loads,
+  smallest height x width);
+- the convolution is not grouped, one dispatch calls the kernel, and the
+  filter is a constant that the convolution alone uses in the kernel;
+- the filter is larger than 1x1 (a 1x1 filter is the same bytes in both
+  orders).
+
+Only the filter changes. The tensor, the other operands and the fused ops stay,
+and a Winograd conv is not touched. A filter that a channels-first convolution
+reads too is stored in both orders.
 
 ### Carriers
 

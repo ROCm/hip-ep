@@ -36,6 +36,7 @@ from framework.conv_layout_params import (
     loads_nhwc,
 )
 from framework.onnx_utils import make_model_from_nodes
+from framework.rocmlir import rocmlir_path_active
 
 
 def _chain_model(cin, mid, cout, h, w):
@@ -281,6 +282,115 @@ class TestChannelsLastInt8:
             else:
                 assert _kernel_transposes(on[1]) > 0, "no int8 edge is stored NHWC"
         assert bitwise_equal(on[0], off[0]), "the layout changed an int8 result"
+
+
+def _model_transpose_model(cin, cout, h, w, kernel, stride, int8):
+    """Transpose (NHWC -> NCHW) -> Conv of a channels-last graph input, as a model with channels-last activations has
+    it. With `int8` the conv is in QDQ form, with exact power-of-two scales."""
+    rng = np.random.default_rng(37)
+    pad = kernel // 2
+    conv = {
+        "kernel_shape": [kernel, kernel],
+        "pads": [pad] * 4,
+        "strides": [stride, stride],
+    }
+    nodes = [helper.make_node("Transpose", ["x"], ["t"], perm=[0, 3, 1, 2])]
+    shape = (cout, cin, kernel, kernel)
+    if int8:
+        inits = [
+            numpy_helper.from_array(np.array(2.0**-6, dtype=np.float32), "s"),
+            numpy_helper.from_array(np.array(2.0**-8, dtype=np.float32), "ws"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "z"),
+            numpy_helper.from_array(
+                rng.integers(-127, 128, shape, dtype=np.int8), "w0"
+            ),
+        ]
+        nodes += [
+            helper.make_node("DequantizeLinear", ["t", "s", "z"], ["tf"]),
+            helper.make_node("DequantizeLinear", ["w0", "ws", "z"], ["wf"]),
+            helper.make_node("Conv", ["tf", "wf"], ["c"], **conv),
+            helper.make_node("QuantizeLinear", ["c", "s", "z"], ["y"]),
+        ]
+        element = TensorProto.INT8
+        feed = rng.integers(-128, 128, (1, h, w, cin), dtype=np.int8)
+    else:
+        weights = rng.standard_normal(shape) / np.sqrt(cin * kernel * kernel)
+        inits = [
+            numpy_helper.from_array(weights.astype(np.float16), "w0"),
+            numpy_helper.from_array(
+                rng.uniform(-0.1, 0.1, (cout,)).astype(np.float16), "b0"
+            ),
+        ]
+        nodes += [
+            helper.make_node("Conv", ["t", "w0", "b0"], ["c"], **conv),
+            helper.make_node("Relu", ["c"], ["y"]),
+        ]
+        element = TensorProto.FLOAT16
+        feed = rng.uniform(-1, 1, (1, h, w, cin)).astype(np.float16)
+    oh, ow = ((side + 2 * pad - kernel) // stride + 1 for side in (h, w))
+    model = make_model_from_nodes(
+        nodes,
+        [helper.make_tensor_value_info("x", element, [1, h, w, cin])],
+        [helper.make_tensor_value_info("y", element, [1, cout, oh, ow])],
+        initializers=inits,
+        opset=13,
+    )
+    return model, [feed]
+
+
+class TestChannelsLastModelTranspose:
+    """A conv behind a Transpose of the model reads a channels-last tensor, so its filter goes KYXC; the values must
+    not change."""
+
+    @pytest.mark.parametrize("int8", [False, True], ids=["fp16", "int8"])
+    @pytest.mark.parametrize(
+        "cin,cout,h,w,kernel,stride",
+        [
+            (32, 32, 32, 32, 3, 1),  # NHWC type == NCHW type
+            (64, 48, 16, 24, 3, 1),
+            (64, 96, 33, 40, 3, 2),
+            (32, 3, 24, 40, 5, 1),
+            (48, 64, 24, 40, 1, 1),  # 1x1: the same bytes in both orders, stays OIHW
+            (12, 32, 24, 40, 3, 1),  # not whole vector loads: the filter stays OIHW
+        ],
+    )
+    def test_filter_order_keeps_the_values(
+        self,
+        request,
+        model_runner,
+        monkeypatch,
+        tmp_path,
+        cin,
+        cout,
+        h,
+        w,
+        kernel,
+        stride,
+        int8,
+    ):
+        model, feeds = _model_transpose_model(cin, cout, h, w, kernel, stride, int8)
+        # The conv must be a rocMLIR kernel: a Winograd conv has no kernel in the report.
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "0")
+        name = f"cl_model_{'i8' if int8 else 'f16'}_{cin}_{cout}_{h}x{w}_k{kernel}s{stride}"
+        off, on = _run_off_on(
+            model_runner, monkeypatch, tmp_path, model, feeds, name, "16"
+        )
+        assert len(np.unique(off[0])) > 8, "the output is nearly constant"
+        if rocmlir_path_active(
+            request.config.getoption("--ep-dll"),
+            request.config.getoption("--ep-option"),
+        ):
+            assert on[1] is not None and off[1] is not None, "no fusion report"
+            turned = _kernel_transposes(on[1]) - _kernel_transposes(off[1])
+            assert turned == (0 if cin == 12 or kernel == 1 else 1), (
+                f"{turned} filters are stored KYXC"
+            )
+        if int8:
+            assert bitwise_equal(on[0], off[0]), "the filter order changed a value"
+        else:
+            rel = _rel_l2(on[0], off[0])
+            print(f"KYXC filter vs OIHW: rel_l2 {rel:.3e}")
+            assert rel <= 1e-3, f"the filter order moved the output: rel_l2 {rel:.3e}"
 
 
 def _winograd_chain_model(cin, mid, cout, h, w):
