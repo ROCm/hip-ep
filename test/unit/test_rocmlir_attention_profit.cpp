@@ -196,6 +196,13 @@ void testProfit(mlir::MLIRContext &context) {
   wideV.headDimV = 256;
   check(!mlir::hip::attentionKernelProfit(wideV, kMeasured).pays(),
         "a wide head of V does not pay");
+  AttentionDesc wideQK = plain(context, nullptr, 1, 4096, 4096, Type::F32);
+  wideQK.headDimQK = 256;
+  check(!mlir::hip::attentionKernelProfit(wideQK, kMeasured).pays(),
+        "a wide head of Q and K does not pay");
+  check(mlir::hip::attentionKernelProfit(wideV, kMeasured).headDim == 256 &&
+            mlir::hip::attentionKernelProfit(wideQK, kMeasured).headDim == 256,
+        "the head of the rule is the wider one");
   // The keys of a past count as keys.
   AttentionDesc past = plain(context, nullptr, 12, 384, 384, Type::F32);
   past.seqPast = 2000;

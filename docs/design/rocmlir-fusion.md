@@ -917,9 +917,19 @@ this `d` and every smaller one:
   on gfx1152 (`20, 1500, 1500`). The wins at 32 and 48 rest on quick tuning.
 
 The limit falls as the memory bandwidth for each compute unit rises: storing
-the scores then costs less. All other chips take 64, the value with the
-smallest worst case. On the measured chips, 64 costs at most about 30% for a
-shape on the wrong side of the limit, 128 up to 80%.
+the scores then costs less. All other chips take 64. That is a guess by the
+smallest worst case, not a measurement. The table holds the largest loss, in
+the shapes above, if a chip had the limit of the column: the slower form over
+the faster one, for the shapes on the wrong side.
+
+| Chip | Limit 48 | Limit 64 | Limit 128 |
+|---|---|---|---|
+| gfx1151 | 202% | 29% | 0% |
+| gfx1152 | 1% | 30% | 80% |
+| gfx1170 | 10% | 7% | 66% |
+| gfx1200 | 64% | 10% | 12% |
+| gfx1201 | 32% | 0% | 47% |
+| Worst | 202% | 30% | 80% |
 
 With scores of 1 GiB the separate form had 2 GiB more memory in use. So had an
 image encoder with such an attention; in the matching decoder the peak did not

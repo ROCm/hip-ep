@@ -384,8 +384,9 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
     // the HIP runtime.
     // With them, HIPDNN_EP_ROCMLIR_FORCE_ATTENTION takes the kernels of the
     // attentions in pieces that the fusion would decline as unprofitable.
-    // What it declines otherwise follows from the arch and the CU count
-    // above.
+    // What it declines otherwise follows from the arch and the CU count above
+    // and from the rule of this build, which the target does not name: an
+    // artifact that an older rule wrote still loads and keeps its kernels.
     if (!target.empty() && hip_env_is_on("HIPDNN_EP_ROCMLIR_NO_ATTENTION"))
       target += "+no-attention";
     else if (!target.empty() &&

@@ -17,6 +17,7 @@
 //   - `hip` and `tosa` match case-insensitively and write only their own kind;
 //   - repeated compiles write new files, numbered across both kinds, and leave
 //     the earlier ones in place;
+//   - the f32 head limit of the arch reaches the attention fusion;
 //   - a dump that cannot be written is reported and does not fail the
 //     compile, and its number is not reused.
 //
@@ -395,6 +396,22 @@ int main() {
   CompileResult rwOff = compileOnce(scratch);
   check(rwOff.ok && !contains(rwOff.log, "problem cache"),
         "problem cache rw unset: the driver says nothing about it");
+
+  // The driver passes the f32 head limit of the arch to the fusion: of the two
+  // attentions of the model, a kernel takes the one at the limit only.
+  const fs::path report = scratch / "fusion.jsonl";
+  setEnv("HIPDNN_EP_ROCMLIR_FUSION_REPORT", report.string());
+  CompileResult heads =
+      compileOnce(scratch, slurp(ATTENTION_HEAD_LIMIT_MODEL).c_str());
+  unsetEnv("HIPDNN_EP_ROCMLIR_FUSION_REPORT");
+  check(heads.ok, "attention head limit: the compile succeeds");
+  const std::string records = slurp(report);
+  check(contains(records, "\"max_f32_head\":128"),
+        "attention head limit: the report names the limit of gfx1151");
+  check(contains(records, "\"decision\":\"taken\",\"groups\":1,\"head\":128") &&
+            contains(records,
+                     "\"decision\":\"declined\",\"groups\":1,\"head\":129"),
+        "attention head limit: a head of 128 is taken and one of 129 is not");
 
   // No FileSystem is injected here, so the driver must not read a memory
   // address: with the channels-last layout on, the KYXC copy of the filter
