@@ -8,9 +8,16 @@
 // eight-wave threshold. Every pick must be a compiled configuration
 // (waves,fold_at_end,full_transform 4,1,0 or 8,1,0). And the rule that keeps
 // a conv on that instance in every layout (winogradFormKeepsInstance).
+// Also check the final attributes written by configureWinogradOp.
 
 #include "hip/Compiler/WinogradKernel.h"
+#include "hip/Dialect/Hip/IR/HipDialect.h"
+#include "hip/Dialect/Hip/Transforms/WinogradOpConfig.h"
+#include "hip/artifact_abi.h"
 
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -67,9 +74,53 @@ void expect(bool ok, const std::string &what) {
   ++g_failures;
 }
 
+void checkOpConfigs() {
+  using namespace mlir;
+  MLIRContext context;
+  context.loadDialect<hip::HipDialect>();
+  llvm::StringSet<> logged;
+  // At C = 125, N * C * K is exactly the eight-wave threshold.
+  constexpr int64_t n = 25, k = 480;
+  auto check = [&](const char *name, int64_t c, int64_t h, int64_t w,
+                   bool residual, bool oddClass, unsigned waves, bool odd) {
+    Block block;
+    OpBuilder builder(&context);
+    builder.setInsertionPointToEnd(&block);
+    Location loc = builder.getUnknownLoc();
+    auto buffer = [&](ArrayRef<int64_t> shape) {
+      return block.addArgument(MemRefType::get(shape, builder.getF16Type()),
+                               loc);
+    };
+    Value ctx = block.addArgument(hip::ContextType::get(&context), loc);
+    Value input = buffer({n, c, h, w});
+    Value weights = buffer({k, c, 3, 3});
+    Value bias = buffer({k});
+    Value skip = residual ? buffer({n, k, h, w}) : Value();
+    auto op = hip::WinogradConvOp::create(
+        builder, loc, TypeRange{}, ctx, input, weights, bias, skip,
+        buffer({n, k, h, w}), "none", 0.0, 1.0, "none", 0.0);
+    if (failed(verify(op)) || op.getWaves() != 0) {
+      expect(false, std::string(name) + ": invalid unconfigured op");
+      return;
+    }
+    hip::configureWinogradOp(op, 1500000, oddClass, nullptr, logged);
+    expect(op.getWaves() == waves && op.getOddClass() == odd &&
+               op.getShapeClass() && op.getFoldAtEnd() &&
+               !op.getFullTransform() &&
+               op.getInputGuardBytes() == hipdnn::abi::kWinogradInputGuardBytes,
+           name);
+  };
+  check("regular, even H and W", 125, 8, 8, false, true, 8, false);
+  check("residual fallback", 125, 8, 8, true, false, 4, false);
+  check("odd W, general", 125, 8, 9, false, false, 8, false);
+  check("odd W, odd-class fallback", 125, 8, 9, false, true, 4, true);
+  check("odd H, odd-class C16", 128, 9, 8, false, true, 8, true);
+}
+
 } // namespace
 
 int main() {
+  checkOpConfigs();
   // Four waves: small and medium work, including small C over a large image.
   expectPick(1, 64, 576, 672, 64, "4,1,0");
   expectPick(1, 640, 72, 84, 128, "4,1,0");

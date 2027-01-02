@@ -19,7 +19,7 @@
 #define HIP_DIALECT_HIP_TRANSFORMS_CONVLAYOUTPARAMS_H
 
 #include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
-#include "hip/RocMlir/Transforms/WinogradGate.h"
+#include "hip/Dialect/Hip/Transforms/WinogradGate.h"
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringRef.h>

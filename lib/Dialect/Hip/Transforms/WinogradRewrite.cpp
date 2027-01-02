@@ -7,6 +7,7 @@
 
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/Transforms/FusionPredicates.h"
+#include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
 #include "hip/artifact_abi.h"
 
 #include <mlir/Dialect/Func/IR/FuncOps.h>
@@ -34,6 +35,9 @@ bool isCandidate(ConvOp conv) {
   if (!input || !weights || !output || !input.hasStaticShape() ||
       !weights.hasStaticShape() || !output.hasStaticShape() ||
       input.getRank() != 4 || weights.getRank() != 4)
+    return false;
+  // The launcher requires positive N, C, H and W even with the gate off.
+  if (llvm::is_contained(input.getShape(), 0))
     return false;
   if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
       !output.getElementType().isF16())
@@ -66,7 +70,7 @@ bool isCandidate(ConvOp conv) {
     return false;
   // The output and the filter store are indexed with 32-bit offsets too.
   if (output.getNumElements() >= (int64_t{1} << 31) ||
-      12 * weights.getDimSize(0) * input.getDimSize(1) >= (int64_t{1} << 31))
+      !winogradFilterFits(weights.getDimSize(0), input.getDimSize(1)))
     return false;
   return true;
 }

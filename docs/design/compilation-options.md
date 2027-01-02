@@ -103,6 +103,11 @@ set.
 | `HIPDNN_EP_WINOGRAD` | Eligible fp16 3x3 convolutions run as Winograd kernels ([winograd-conv.md](winograd-conv.md)). | `+winograd+lp=<key>.<fit>` (the parameter set and its fit) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | The tensors between convolution kernels are stored channels-last ([rocmlir-channels-last.md](rocmlir-channels-last.md)). | `+cl=force:<n>` |
 
+Without rocMLIR, `HIPDNN_EP_WINOGRAD=1` opts into the
+[default flow](winograd-conv.md#default-flow). `HIPDNN_EP_WINOGRAD_GATE`
+selects `default` or `none`; the target is `hip+winograd=<gate>+fit=<fit>`
+before any `+no-demote-f64` suffix.
+
 The level-1 pass resolves both provider options once per session
 (`hip::compiler::resolveRocMlirSettings`) and sends the result to the compiler
 as the `rocmlir` table of `CompilationOptions` (`enabled`, `autotune`,
