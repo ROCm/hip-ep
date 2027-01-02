@@ -57,6 +57,24 @@ module {
     return %0#0, %0#1 : tensor<1x4x8xf16>, tensor<1xi32>
   }
 
+  // More than 16 default positions: a hip.constant, which the gather kernel can
+  // read. An arith.constant of this size stays in host memory.
+  func.func @default_positions_long(%ids: tensor<1x20xi32>,
+                                    %word: tensor<16x8xf16>,
+                                    %position: tensor<32x8xf16>,
+                                    %gamma: tensor<8xf16>,
+                                    %beta: tensor<8xf16>)
+      -> (tensor<1x20x8xf16>, tensor<1xi32>) {
+    %none = "onnx.NoValue"() {value} : () -> none
+    %0:2 = "onnx.Custom"(%ids, %none, %word, %position, %none, %gamma, %beta) {
+      function_name = "EmbedLayerNormalization",
+      domain_name = "com.microsoft",
+      epsilon = 1.000000e-12 : f32
+    } : (tensor<1x20xi32>, none, tensor<16x8xf16>, tensor<32x8xf16>, none,
+         tensor<8xf16>, tensor<8xf16>) -> (tensor<1x20x8xf16>, tensor<1xi32>)
+    return %0#0, %0#1 : tensor<1x20x8xf16>, tensor<1xi32>
+  }
+
   // The third result is the pre-normalization sum. Batch stays dynamic, and
   // the position-id row broadcasts across it.
   func.func @embedding_sum(%ids: tensor<?x4xi32>,
@@ -113,6 +131,11 @@ module {
 // CHECK: hip.layer_norm({{.*}})
 // CHECK: linalg.fill
 // CHECK-NOT: hip.reduce_sum
+// CHECK-NOT: onnx.Custom
+
+// CHECK-LABEL: func.func @default_positions_long
+// CHECK: %[[IOTAL:.*]] = hip.constant {value = dense<{{.*}}> : tensor<1x20xi32>}
+// CHECK: hip.gather({{.*}}) ins({{.*}}, %[[IOTAL]] : tensor<32x8xf16>, tensor<1x20xi32>)
 // CHECK-NOT: onnx.Custom
 
 // CHECK-LABEL: func.func @embedding_sum

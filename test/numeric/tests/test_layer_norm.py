@@ -1708,14 +1708,17 @@ class TestEmbedLayerNorm:
         )
         compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
 
-    def test_embed_layer_norm_default_positions(self, model_runner):
-        batch, seq, hidden = 1, 5, 8
+    # Up to 16 positions are host scalars; more are a device constant.
+    @pytest.mark.parametrize("seq", [5, 16, 17, 40])
+    def test_embed_layer_norm_default_positions(self, model_runner, seq):
+        batch, hidden = 1, 8
         model = _make_embed_layer_norm_model(
             batch, seq, hidden, with_position_ids=False
         )
         rng = np.random.default_rng(23)
         ids = rng.integers(0, 32, size=[batch, seq], dtype=np.int32)
         segments = rng.integers(0, 2, size=[batch, seq], dtype=np.int32)
-        mask = np.array([[1, 1, 1, 0, 0]], dtype=np.int32)
+        mask = np.ones([batch, seq], dtype=np.int32)
+        mask[:, 3:] = 0
         actual, expected = model_runner.run_sample(model, [ids, segments, mask])
         compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)

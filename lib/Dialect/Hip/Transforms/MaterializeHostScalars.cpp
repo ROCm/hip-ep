@@ -247,7 +247,7 @@ static bool isHostScalarCandidate(memref::AllocOp allocOp) {
   MemRefType type = allocOp.getType();
   if (!type.hasStaticShape())
     return false;
-  if (type.getNumElements() > 16)
+  if (type.getNumElements() > kMaxHostScalarElements)
     return false;
   Type elem = type.getElementType();
   bool isFloat = isa<FloatType>(elem);
@@ -268,7 +268,7 @@ static bool isHostScalarCandidate(memref::AllocOp allocOp) {
 static DenseElementsAttr getHostConstantCandidate(memref::GetGlobalOp op) {
   MemRefType type = op.getType();
   if (!type.hasStaticShape() || !type.getLayout().isIdentity() ||
-      type.getNumElements() > 16)
+      type.getNumElements() > kMaxHostScalarElements)
     return {};
   // arith.constant only produces signless integers. A signed or unsigned
   // element is filled below through a same-width signless constant and a cast

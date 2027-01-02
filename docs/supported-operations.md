@@ -197,7 +197,7 @@ These operations are handled through standard MLIR transformations and generally
 | Concat | `hip.concat` or `tensor.empty` + `tensor.insert_slice` | A static concat with more than one row before the axis and at least 4096 output elements is one `hip.concat` launch. Other concats bufferize to destination subviews and copies; `hip-forward-concat-slots` then has the producer of a packed slot (one row before the axis) write the slot in place, including a `hip.concat` or `hip.reverse` result |
 | Shape | `tensor.dim` + `tensor.from_elements` | Static shapes fold to constants; dynamic dimensions remain runtime SSA |
 | Constant | `arith.constant` or external constants file | Large values are externalized |
-| ConstantOfShape | `arith.constant` when foldable | Produces a splat constant for constant shape inputs |
+| ConstantOfShape | `hip.constant` when foldable | Produces a splat constant for a static result shape; up to 16 elements stay an `arith.constant` |
 | Identity | SSA value forwarding | No runtime operation |
 | Flatten | `tensor.collapse_shape` and, where needed, `tensor.expand_shape` | Metadata-only where representable |
 | DepthToSpace | `tensor.expand_shape`, `hip.transpose`, `tensor.collapse_shape` | Rank-4 NCHW. `blocksize >= 1`, `C` divisible by `blocksize^2`, and output `[N, C / blocksize^2, H * blocksize, W * blocksize]`. Modes `DCR` (default) and `CRD`. `blocksize == 1` is the input |

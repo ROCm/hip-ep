@@ -1197,9 +1197,8 @@ EmbedLayerNormToHip::matchAndRewrite(mlir::Operation *op,
     llvm::SmallVector<int32_t> iota(static_cast<size_t>(seq));
     for (int64_t i : llvm::seq<int64_t>(0, seq))
       iota[static_cast<size_t>(i)] = static_cast<int32_t>(i);
-    positionIds = mlir::arith::ConstantOp::create(
-        rewriter, loc, iotaType,
-        mlir::DenseIntElementsAttr::get(iotaType, iota));
+    positionIds = createTensorConstant(
+        rewriter, loc, mlir::DenseIntElementsAttr::get(iotaType, iota));
   }
 
   auto wordOr = gatherEmbeddingRows(rewriter, loc, context, wordEmbedding,

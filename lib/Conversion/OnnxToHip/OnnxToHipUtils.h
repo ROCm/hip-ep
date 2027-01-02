@@ -169,6 +169,22 @@ readConstantInts8(mlir::Value value) {
   return out;
 }
 
+/// A constant that kernels can read.
+///
+/// An arith.constant bufferizes to a global in host memory. The
+/// hip-materialize-host-scalars pass moves that to memory the GPU can read only
+/// up to kMaxHostScalarElements elements, so a larger one must be a
+/// hip.constant, which is uploaded to the device. A tiny one stays an
+/// arith.constant: shape arithmetic on the host folds and reads it.
+inline mlir::Value createTensorConstant(mlir::OpBuilder &builder,
+                                        mlir::Location loc,
+                                        mlir::DenseElementsAttr value) {
+  if (value.getNumElements() <= kMaxHostScalarElements)
+    return mlir::arith::ConstantOp::create(builder, loc, value);
+  return mlir::hip::ConstantOp::create(
+      builder, loc, mlir::cast<mlir::RankedTensorType>(value.getType()), value);
+}
+
 /// A hip.constant of \p type holding \p values (row-major). \p type must be a
 /// static ranked tensor with \p values.size() elements of an integer type.
 template <typename T>
