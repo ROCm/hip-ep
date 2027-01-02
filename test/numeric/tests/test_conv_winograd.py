@@ -2325,7 +2325,7 @@ def _f32_target(model_runner, monkeypatch, tmp_path):
 
 
 class TestConvWinogradF32:
-    """fp32 convs, opt-in with HIPDNN_EP_WINOGRAD=1 on gfx115x, gfx117x and gfx120x (docs/design/winograd-conv.md, "fp32 kernel")."""
+    """fp32 convs, on with HIPDNN_EP_WINOGRAD=1 on gfx115x, gfx117x and gfx120x, by default on gfx1151, gfx1200 and gfx1201 (docs/design/winograd-conv.md, "fp32 kernel")."""
 
     @pytest.fixture(autouse=True)
     def _opt_in(self, monkeypatch):
@@ -2390,6 +2390,26 @@ class TestConvWinogradF32:
             .astype(np.float32)
         )
         actual, expected = self._run(model_runner, monkeypatch, tmp_path, model, [x])
+        compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
+
+    def test_default(self, model_runner, monkeypatch, tmp_path):
+        """With the variable unset, fp32 Winograd is on where whole models were measured."""
+        target = _f32_target(model_runner, monkeypatch, tmp_path)
+        monkeypatch.delenv("HIPDNN_EP_WINOGRAD")
+        model = _make_f32_model(64, 64, 72, 84, True, "leaky")
+        x = (
+            np.random.default_rng(7)
+            .uniform(-1.0, 1.0, [1, 64, 72, 84])
+            .astype(np.float32)
+        )
+        actual, expected = self._run(
+            model_runner,
+            monkeypatch,
+            tmp_path,
+            model,
+            [x],
+            expect=int(target in ("gfx1151", "gfx1200", "gfx1201")),
+        )
         compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
 
     def test_gate_refuses(self, model_runner, monkeypatch, tmp_path):

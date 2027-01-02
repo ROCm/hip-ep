@@ -604,12 +604,15 @@ void checkF32Points() {
   for (const ConvShape &shape :
        {ConvShape{32, 32, 46, 50}, ConvShape{64, 64, 34, 34}})
     expect(winogradGateF32(big, shape), "gfx1201 admits " + text(shape));
-  // The set none has no fp32 list, and fp32 is opt-in in every other set.
+  // The set none has no fp32 list. fp32 is on by default in the sets whose
+  // whole models were measured, and opt-in in the others.
   expect(!winogradGateF32(convLayoutParamsNone(), {64, 64, 128, 128}),
          "no fp32 gate in the set none");
   for (const ConvLayoutParams &set : convLayoutParamsTable()) {
     expect(set.gateF32.has_value(), set.key + ": fp32 list");
-    expect(!set.winogradF32DefaultOn, set.key + ": fp32 is opt-in");
+    const bool on =
+        set.key == "gfx1151" || set.key == "gfx1200" || set.key == "gfx120x";
+    expect(set.winogradF32DefaultOn == on, set.key + ": fp32 default");
     expect(!set.gateF32 || !set.fitF32.empty(),
            set.key + ": an fp32 list has a fit");
   }

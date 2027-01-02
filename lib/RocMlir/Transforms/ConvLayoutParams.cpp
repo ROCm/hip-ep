@@ -365,13 +365,14 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
-  // Opt-in until whole models are measured.
+  // On by default: of 223 whole models with such convs, one was slower by more
+  // than 3%, for direct convs without a tuned row.
   gfx1151.gateF32 = gateF32Gfx1151();
   // 48 and 24 filters pad by a third and win (0.55 to 0.85 above the bound of
   // the small images).
   gfx1151.f32MaxRowPadding = {4, 3};
   gfx1151.fitF32 = "20270102";
-  gfx1151.winogradF32DefaultOn = false;
+  gfx1151.winogradF32DefaultOn = true;
   table.push_back(std::move(gfx1151));
 
   // The gfx120x family (gfx1201, and gfx1200 but for the fp32 gate). Fitted on
@@ -399,12 +400,13 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx120x.loadBehindWinograd = false;
   // Not fitted on the family: the gfx1151 value.
   gfx120x.eightWaveWork = kEightWaveWorkGfx1151;
-  // Opt-in until whole models are measured. 48 and 24 filters pad by a third
+  // On by default: of 223 whole models with such convs on gfx1201 and 222 on
+  // gfx1200, none was slower by more than 3%. 48 and 24 filters pad by a third
   // and win (0.52 to 0.78 above the bound of the small images).
   gfx120x.gateF32 = gateF32Gfx1201();
   gfx120x.f32MaxRowPadding = {4, 3};
   gfx120x.fitF32 = "20270102n";
-  gfx120x.winogradF32DefaultOn = false;
+  gfx120x.winogradF32DefaultOn = true;
   // gfx1200: the values of the family but for the fp32 gate.
   ConvLayoutParams gfx1200 = gfx120x;
   gfx1200.key = "gfx1200";
