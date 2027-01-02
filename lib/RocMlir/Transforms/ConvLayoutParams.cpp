@@ -440,7 +440,8 @@ std::vector<ConvLayoutParams> buildTable() {
   layoutOnly.gateF32 = gateF32Gfx1151();
   layoutOnly.f32MaxRowPadding = {4, 3};
   layoutOnly.fitF32 = "20270102p";
-  // gfx1152 and gfx1170: the values of layout-only but for the fp32 gate. 48
+  // gfx1152 and gfx1170: the values of layout-only but for the fp32 gate, and
+  // fp32 Winograd on by default. fp16 Winograd stays off. 48
   // filters pad by a third: 0.79 and 0.79 at 48x48@96x96 (gfx1152, gfx1170),
   // 0.81 and 0.97 at 64x48@150x160.
   ConvLayoutParams gfx1152 = layoutOnly;
@@ -448,11 +449,13 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1152.family = layoutOnly.key;
   gfx1152.gateF32 = gateF32Gfx1152();
   gfx1152.fitF32 = "20270102k";
+  gfx1152.winogradF32DefaultOn = true;
   ConvLayoutParams gfx1170 = layoutOnly;
   gfx1170.key = "gfx1170";
   gfx1170.family = layoutOnly.key;
   gfx1170.gateF32 = gateF32Gfx1170();
   gfx1170.fitF32 = "20270102q";
+  gfx1170.winogradF32DefaultOn = true;
   table.push_back(std::move(gfx1152));
   table.push_back(std::move(gfx1170));
   table.push_back(std::move(layoutOnly));

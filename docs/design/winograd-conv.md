@@ -304,7 +304,7 @@ of `+inf` is `+inf` and ReLU of `-inf` is 0.
 
 | Variable | Effect |
 |---|---|
-| `HIPDNN_EP_WINOGRAD` | one switch for fp16 and fp32 convs. Unset: on where the arch's parameter set says so (gfx1151, gfx1200 and gfx1201, for fp16 and fp32); empty or `0`: off; otherwise on wherever the kernels exist (fp16 also on gfx1170-gfx1172 and the other gfx12 parts, fp32 on gfx1150-gfx1153, gfx1170-gfx1172, gfx1200 and gfx1201) |
+| `HIPDNN_EP_WINOGRAD` | one switch for fp16 and fp32 convs. Unset: on where the arch's parameter set says so (gfx1151, gfx1200 and gfx1201 for fp16 and fp32, gfx1152 and gfx1170 for fp32 alone); empty or `0`: off; otherwise on wherever the kernels exist (fp16 also on gfx1170-gfx1172 and the other gfx12 parts, fp32 on gfx1150-gfx1153, gfx1170-gfx1172, gfx1200 and gfx1201) |
 | `HIPDNN_EP_ROCMLIR_CHANNELS_LAST` | the channels-last layout, which adds the channels-last forms, the view reads and the odd class of the Winograd kernel and its gate lists ([rocmlir-channels-last.md](rocmlir-channels-last.md)); `0` keeps the channels-first gate and the general instances |
 
 On an arch without a fitted parameter set (gfx117x and gfx125x today) Winograd is
@@ -331,12 +331,12 @@ input, filter and output. They have no WMMA: the products are fp32
 multiply-adds. So the kernel exists for gfx1150-gfx1153, gfx1170-gfx1172, gfx1200
 and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153: there
 `HIPDNN_EP_WINOGRAD=1` turns on fp32 alone, and the artifact target gets
-`+wf32=<fit>` without `+winograd`). It is on by default on gfx1151, gfx1200 and
-gfx1201, where whole models were measured, and opt-in on the others. gfx1152 and
-gfx1170 have gates of their own. On gfx1150, gfx1153, gfx1171 and gfx1172 the
-gate is provisional, the list of gfx1151; nothing was measured there, and the
-list admits four shapes that lose on gfx1152 (1.05 to 1.30, large images with
-many channels). All gfx115x but gfx1151 and all gfx117x have 1024 VGPRs per
+`+wf32=<fit>` without `+winograd`). It is on by default on gfx1151, gfx1152,
+gfx1170, gfx1200 and gfx1201, where whole models were measured, and opt-in on the
+others. gfx1152 and gfx1170 have gates of their own, and only fp32 is on there
+by default. On gfx1150, gfx1153, gfx1171 and gfx1172 the gate is provisional, the
+list of gfx1151; nothing was measured there, and the list admits four shapes that
+lose on gfx1152 (1.05 to 1.30, large images with many channels). All gfx115x but gfx1151 and all gfx117x have 1024 VGPRs per
 SIMD, so a WGP runs two groups of the kernel at a time, not three. Each slice has
 the kernel once, compiled for the target of the slice: with the release slices a gfx1151 runs the
 gfx11-generic code, which is not slower there than code compiled for gfx1151 (a

@@ -610,8 +610,7 @@ void checkF32Points() {
          "no fp32 gate in the set none");
   for (const ConvLayoutParams &set : convLayoutParamsTable()) {
     expect(set.gateF32.has_value(), set.key + ": fp32 list");
-    const bool on =
-        set.key == "gfx1151" || set.key == "gfx1200" || set.key == "gfx120x";
+    const bool on = set.key != "layout-only";
     expect(set.winogradF32DefaultOn == on, set.key + ": fp32 default");
     expect(!set.gateF32 || !set.fitF32.empty(),
            set.key + ": an fp32 list has a fit");

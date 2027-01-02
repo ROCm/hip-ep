@@ -2325,7 +2325,7 @@ def _f32_target(model_runner, monkeypatch, tmp_path):
 
 
 class TestConvWinogradF32:
-    """fp32 convs, on with HIPDNN_EP_WINOGRAD=1 on gfx115x, gfx117x and gfx120x, by default on gfx1151, gfx1200 and gfx1201 (docs/design/winograd-conv.md, "fp32 kernel")."""
+    """fp32 convs, on with HIPDNN_EP_WINOGRAD=1 on gfx115x, gfx117x and gfx120x, by default on gfx1151, gfx1152, gfx1170, gfx1200 and gfx1201 (docs/design/winograd-conv.md, "fp32 kernel")."""
 
     @pytest.fixture(autouse=True)
     def _opt_in(self, monkeypatch):
@@ -2408,7 +2408,9 @@ class TestConvWinogradF32:
             tmp_path,
             model,
             [x],
-            expect=int(target in ("gfx1151", "gfx1200", "gfx1201")),
+            expect=int(
+                target in ("gfx1151", "gfx1152", "gfx1170", "gfx1200", "gfx1201")
+            ),
         )
         compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
 

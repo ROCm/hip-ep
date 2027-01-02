@@ -231,8 +231,8 @@ the same bytes as before and adds no copy.
   none slower by more than 2%, and 0.815 on gfx1170). gfx1150, gfx1152 and
   gfx1153 have the smaller register file, on which the Winograd instances
   spill, so they have no fp16 Winograd kernels and `HIPDNN_EP_WINOGRAD=1` turns on
-  fp32 Winograd alone there. gfx117x has the kernels, but with the `gfx120x` rules Winograd
-  measured slower than the layout alone; `HIPDNN_EP_WINOGRAD=1` turns it on
+  fp32 Winograd alone there (the default on gfx1152). gfx117x has the kernels, but
+  with the `gfx120x` rules Winograd measured slower than the layout alone; `HIPDNN_EP_WINOGRAD=1` turns it on
   there with the values of `none` (a gfx117x fit is pending). The
   other gfx12 parts (gfx125x) are not in the family and take `none`. The
   passes take the set by name (`layout-params=<key>`). `WinogradGateUnit`
