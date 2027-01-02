@@ -2363,7 +2363,7 @@ class TestConvWinogradF32:
             (64, 64, 72, 84, True, "leaky"),
             (32, 48, 50, 46, False, "relu"),  # partial blocks in K and in the image
             (40, 80, 64, 64, True, "none"),  # C % 16 == 8, blocks of 80 K rows
-            (32, 96, 40, 52, True, "leaky"),  # blocks of 32 K rows
+            (32, 96, 48, 52, True, "leaky"),  # blocks of 32 K rows
             (64, 60, 48, 128, False, "residual"),  # no bias, K not a multiple of 8
             (64, 64, 72, 84, True, "residual"),
             (256, 512, 12, 12, True, "relu"),  # few tiles
