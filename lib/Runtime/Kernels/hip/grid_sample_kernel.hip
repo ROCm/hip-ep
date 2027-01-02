@@ -117,8 +117,8 @@ constexpr int64_t kMinGridSampleThreads = 32768;
 // One thread per (channel group, output pixel (n, oh, ow)), pixels fastest;
 // loops over the group's channels [group * c_per_group, +c_per_group).
 template <typename T, int MODE, int PAD>
-__global__ void
-grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
+__device__ __forceinline__ void
+grid_sample_device(const T *__restrict__ input, const T *__restrict__ grid,
                    T *__restrict__ output, int64_t C, int64_t inH, int64_t inW,
                    int64_t outH, int64_t outW, int align_corners,
                    int64_t pixels, int64_t c_per_group, int64_t threads) {
@@ -182,6 +182,17 @@ grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
                 v10 * (1.0f - dx) * dy + v11 * dx * dy;
     *out = from_float<T>(val);
   }
+}
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename T, int MODE, int PAD>
+__global__ void
+grid_sample_kernel(const T *__restrict__ input, const T *__restrict__ grid,
+                   T *__restrict__ output, int64_t C, int64_t inH, int64_t inW,
+                   int64_t outH, int64_t outW, int align_corners,
+                   int64_t pixels, int64_t c_per_group, int64_t threads) {
+  grid_sample_device<T, MODE, PAD>(input, grid, output, C, inH, inW, outH, outW,
+                                   align_corners, pixels, c_per_group, threads);
 }
 
 template <typename T, int MODE>
@@ -289,3 +300,33 @@ extern "C" int hip_grid_sample(void *stream, const void *input, const void *grid
   }
   return static_cast<int>(err);
 }
+#else // defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_GRID_SAMPLE_ENTRY(msuf, MODE, psuf, PAD, dsuf, T)         \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_grid_sample_##msuf##_##psuf##_##dsuf(                           \
+      const T *__restrict__ input, const T *__restrict__ grid,                 \
+      T *__restrict__ output, int64_t C, int64_t inH, int64_t inW,             \
+      int64_t outH, int64_t outW, int align_corners, int64_t pixels,           \
+      int64_t c_per_group, int64_t threads) {                                  \
+    grid_sample_device<T, MODE, PAD>(input, grid, output, C, inH, inW, outH,   \
+                                     outW, align_corners, pixels, c_per_group, \
+                                     threads);                                 \
+  }
+
+#define HIPEP_NATIVE_GRID_SAMPLE_MODES(dsuf, T)                                \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(nearest, 0, zeros, 0, dsuf, T)                \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(nearest, 0, border, 1, dsuf, T)               \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(nearest, 0, reflection, 2, dsuf, T)           \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(bilinear, 1, zeros, 0, dsuf, T)               \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(bilinear, 1, border, 1, dsuf, T)              \
+  HIPEP_NATIVE_GRID_SAMPLE_ENTRY(bilinear, 1, reflection, 2, dsuf, T)
+
+HIPEP_NATIVE_GRID_SAMPLE_MODES(f16, __half)
+HIPEP_NATIVE_GRID_SAMPLE_MODES(bf16, __hip_bfloat16)
+HIPEP_NATIVE_GRID_SAMPLE_MODES(f32, float)
+
+#undef HIPEP_NATIVE_GRID_SAMPLE_MODES
+#undef HIPEP_NATIVE_GRID_SAMPLE_ENTRY
+#endif // !defined(HIP_EP_DEVICE_ONLY)

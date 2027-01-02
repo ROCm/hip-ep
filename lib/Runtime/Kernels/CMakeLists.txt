@@ -567,11 +567,20 @@ option(HIP_EP_BUILD_ET_REL_KERNELS
     OFF)
 if(HIP_EP_BUILD_ET_REL_KERNELS)
     set(_et_rel_ops
-        rms_norm skip_rms_norm swiglu cast slice gather rope matmul_nbits gqa)
+        rms_norm skip_rms_norm swiglu cast slice gather scatter_nd rope
+        matmul_nbits gqa
+        grid_sample group_norm conv multi_head_attention concat resize pad
+        kquant/kquant_get_rows kquant/kquant_matmul kquant/kquant_mmq
+        row_program/row_program
+        token_major_gqa/token_major_gqa)
     set(_et_rel_headers
+        ${PROJECT_SOURCE_DIR}/include/hip/kquant_abi.h
+        ${PROJECT_SOURCE_DIR}/include/hip/kquant_iquant_grids.h
+        ${PROJECT_SOURCE_DIR}/include/hip/row_program_abi.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_custom_kernels.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_arch_compat.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_descriptor_plan.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/hip_qdq_io.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/debug_log.h)
     set(_et_rel_cc "")
     set(_et_rel_platform_flags "-x" "hip")
@@ -598,10 +607,12 @@ if(HIP_EP_BUILD_ET_REL_KERNELS)
         set(_et_rel_objs "")
         set(_et_rel_dir "${CMAKE_CURRENT_BINARY_DIR}/et_rel/${_arch}")
         foreach(_op IN LISTS _et_rel_ops)
+            get_filename_component(_op_base "${_op}" NAME)
+            string(REPLACE "/" "_" _op_flat "${_op}")
             set(_src "${CMAKE_CURRENT_SOURCE_DIR}/hip/${_op}_kernel.hip")
-            set(_scratch "${_et_rel_dir}/scratch_${_op}")
-            set(_raw_obj "${_scratch}/${_op}_kernel-hip-amdgcn-amd-amdhsa-${_arch}.o")
-            set(_obj "${_et_rel_dir}/${_op}_kernel.o")
+            set(_scratch "${_et_rel_dir}/scratch_${_op_flat}")
+            set(_raw_obj "${_scratch}/${_op_base}_kernel-hip-amdgcn-amd-amdhsa-${_arch}.o")
+            set(_obj "${_et_rel_dir}/${_op_base}_kernel.o")
             add_custom_command(
                 OUTPUT "${_obj}"
                 COMMAND ${CMAKE_COMMAND} -E make_directory "${_scratch}"
@@ -611,6 +622,7 @@ if(HIP_EP_BUILD_ET_REL_KERNELS)
                     "--save-temps"
                     "-DHIP_EP_DEVICE_ONLY=1" "-DHIP_EP_STATIC_LDS=1"
                     "-std=c++17" "-O3" "-Wno-ignored-attributes"
+                    "-I" "${PROJECT_SOURCE_DIR}/include"
                     "-I" "${CMAKE_CURRENT_SOURCE_DIR}/include"
                     "-c" "${_src}" "-o" "${_scratch}/bundled.o"
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_raw_obj}" "${_obj}"

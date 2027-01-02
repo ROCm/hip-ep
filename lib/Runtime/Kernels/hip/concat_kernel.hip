@@ -40,8 +40,8 @@ template <typename IndexT> struct ConcatParams {
 };
 
 template <typename T, typename IndexT>
-__global__ void __launch_bounds__(CC_BLOCK)
-    concat_kernel(T *__restrict__ dst, ConcatParams<IndexT> p) {
+__device__ __forceinline__ void
+concat_device(T *__restrict__ dst, const ConcatParams<IndexT> &p) {
   const IndexT window = p.begins[p.numInputs];
   const IndexT total = p.outer * window;
   const IndexT tile = (IndexT)CC_BLOCK * CC_ELEMS_PER_THREAD;
@@ -64,6 +64,64 @@ __global__ void __launch_bounds__(CC_BLOCK)
           src[row * width + (col - p.begins[i])];
     }
   }
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_CONCAT8_ENTRY(bsuf, T, isuf, IndexT)                      \
+  extern "C" __global__ __launch_bounds__(CC_BLOCK) void                       \
+  hipep_native_concat8_##bsuf##_##isuf(                                        \
+      const T *__restrict__ s0, const T *__restrict__ s1,                      \
+      const T *__restrict__ s2, const T *__restrict__ s3,                      \
+      const T *__restrict__ s4, const T *__restrict__ s5,                      \
+      const T *__restrict__ s6, const T *__restrict__ s7,                      \
+      T *__restrict__ dst, int numInputs, IndexT outer, IndexT dstWidth,       \
+      IndexT colOffset, IndexT b0, IndexT b1, IndexT b2, IndexT b3, IndexT b4, \
+      IndexT b5, IndexT b6, IndexT b7, IndexT b8) {                            \
+    ConcatParams<IndexT> p{};                                                  \
+    p.srcs[0] = s0;                                                            \
+    p.srcs[1] = s1;                                                            \
+    p.srcs[2] = s2;                                                            \
+    p.srcs[3] = s3;                                                            \
+    p.srcs[4] = s4;                                                            \
+    p.srcs[5] = s5;                                                            \
+    p.srcs[6] = s6;                                                            \
+    p.srcs[7] = s7;                                                            \
+    p.begins[0] = b0;                                                          \
+    p.begins[1] = b1;                                                          \
+    p.begins[2] = b2;                                                          \
+    p.begins[3] = b3;                                                          \
+    p.begins[4] = b4;                                                          \
+    p.begins[5] = b5;                                                          \
+    p.begins[6] = b6;                                                          \
+    p.begins[7] = b7;                                                          \
+    p.begins[8] = b8;                                                          \
+    p.numInputs = numInputs;                                                   \
+    p.outer = outer;                                                           \
+    p.dstWidth = dstWidth;                                                     \
+    p.colOffset = colOffset;                                                   \
+    concat_device<T, IndexT>(dst, p);                                          \
+  }
+
+HIPEP_NATIVE_CONCAT8_ENTRY(b1, uint8_t, i32, int32_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b2, uint16_t, i32, int32_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b4, uint32_t, i32, int32_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b8, uint64_t, i32, int32_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b16, uint4, i32, int32_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b1, uint8_t, i64, int64_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b2, uint16_t, i64, int64_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b4, uint32_t, i64, int64_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b8, uint64_t, i64, int64_t)
+HIPEP_NATIVE_CONCAT8_ENTRY(b16, uint4, i64, int64_t)
+#undef HIPEP_NATIVE_CONCAT8_ENTRY
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
+template <typename T, typename IndexT>
+__global__ void __launch_bounds__(CC_BLOCK)
+    concat_kernel(T *__restrict__ dst, ConcatParams<IndexT> p) {
+  concat_device<T, IndexT>(dst, p);
 }
 
 constexpr int64_t CC_TILE = int64_t(CC_BLOCK) * CC_ELEMS_PER_THREAD;
@@ -205,3 +263,4 @@ extern "C" int hip_concat(void *stream, void *dst, int num_inputs,
   }
   return (int)err;
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)

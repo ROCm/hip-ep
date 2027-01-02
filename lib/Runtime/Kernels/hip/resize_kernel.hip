@@ -200,10 +200,10 @@ __device__ inline int lane_stride() {
 }
 
 template <typename T, int VEC>
-__global__ void resize_nearest_rows_kernel(const T* __restrict__ input,
-                                           T* __restrict__ output, RowShape s,
-                                           int coord_transform,
-                                           int nearest_mode) {
+__device__ __forceinline__ void
+resize_nearest_rows_device(const T* __restrict__ input, T* __restrict__ output,
+                           const RowShape& s, int coord_transform,
+                           int nearest_mode) {
   // The W samples depend only on the lane, so a thread maps them once and
   // reuses them for each of its rows.
   for (int64_t lane = first_lane(); lane < s.lanes; lane += lane_stride()) {
@@ -232,6 +232,17 @@ __global__ void resize_nearest_rows_kernel(const T* __restrict__ input,
     }
   }
 }
+
+#if !defined(HIP_EP_DEVICE_ONLY)
+template <typename T, int VEC>
+__global__ void resize_nearest_rows_kernel(const T* __restrict__ input,
+                                           T* __restrict__ output, RowShape s,
+                                           int coord_transform,
+                                           int nearest_mode) {
+  resize_nearest_rows_device<T, VEC>(input, output, s, coord_transform,
+                                     nearest_mode);
+}
+#endif // !defined(HIP_EP_DEVICE_ONLY)
 
 // Every product and sum rounds to f32 on its own: with contraction, which
 // product the compiler fuses into an FMA changes the last bit.
@@ -290,11 +301,11 @@ __device__ inline LinearTap linear_tap_ct(int o, int out_dim, int in_dim,
 }
 
 template <typename T, int VEC, int kCT>
-__global__ void __launch_bounds__(256)
-resize_linear_flat_kernel(const T* __restrict__ input, T* __restrict__ output,
-                          RowShape s, int spatial_rank, LinearAxes ax,
-                          uint32_t lane_slots, int rows_per_thread,
-                          int row_step, uint32_t items) {
+__device__ __forceinline__ void
+resize_linear_flat_device(const T* __restrict__ input, T* __restrict__ output,
+                          const RowShape& s, int spatial_rank,
+                          const LinearAxes& ax, uint32_t lane_slots,
+                          int rows_per_thread, int row_step, uint32_t items) {
   const int64_t plane = static_cast<int64_t>(s.in_h) * s.in_w;
   const uint32_t stride = gridDim.x * blockDim.x;
   for (uint32_t g = blockIdx.x * blockDim.x + threadIdx.x; g < items;
@@ -366,11 +377,10 @@ __device__ inline VecOf<T, VEC> load_vec(const T* p) {
 }
 
 template <typename T, int VEC>
-__global__ void resize_nearest_passthrough_kernel(const T* __restrict__ input,
-                                                  T* __restrict__ output,
-                                                  RowShape s,
-                                                  int coord_transform,
-                                                  int nearest_mode) {
+__device__ __forceinline__ void
+resize_nearest_passthrough_device(const T* __restrict__ input,
+                                  T* __restrict__ output, const RowShape& s,
+                                  int coord_transform, int nearest_mode) {
   for (int64_t row = first_row(); row < s.rows; row += row_stride()) {
     int nc, od, oh;
     decode_row(s, static_cast<int>(row), nc, od, oh);
@@ -392,10 +402,10 @@ __global__ void resize_nearest_passthrough_kernel(const T* __restrict__ input,
 // Blends H, then D, in the same f32 order as resize_linear_flat_kernel; the
 // skipped innermost blend has weight 0 there.
 template <typename T, int VEC>
-__global__ void resize_linear_passthrough_kernel(const T* __restrict__ input,
-                                                 T* __restrict__ output,
-                                                 RowShape s, int spatial_rank,
-                                                 int coord_transform) {
+__device__ __forceinline__ void
+resize_linear_passthrough_device(const T* __restrict__ input,
+                                 T* __restrict__ output, const RowShape& s,
+                                 int spatial_rank, int coord_transform) {
   const int64_t plane = static_cast<int64_t>(s.in_h) * s.in_w;
   for (int64_t row = first_row(); row < s.rows; row += row_stride()) {
     int nc, od, oh;
@@ -437,6 +447,130 @@ __global__ void resize_linear_passthrough_kernel(const T* __restrict__ input,
       *reinterpret_cast<VecOf<T, VEC>*>(dst + w0) = out;
     }
   }
+}
+
+#if defined(HIP_EP_DEVICE_ONLY)
+} // namespace
+
+#define HIPEP_NATIVE_RESIZE_NEAREST_VEC(bsuf, T, VEC)                          \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_resize_nearest_rows_##bsuf##_v##VEC(                            \
+      const T* __restrict__ input, T* __restrict__ output, int in_d, int in_h, \
+      int in_w, int out_d, int out_h, int out_w, int rows, int lanes,          \
+      float s_d, float s_h, float s_w, int coord_transform,                    \
+      int nearest_mode) {                                                      \
+    RowShape s{in_d, in_h, in_w, out_d, out_h, out_w, rows, lanes, s_d, s_h,   \
+               s_w};                                                           \
+    resize_nearest_rows_device<T, VEC>(input, output, s, coord_transform,      \
+                                       nearest_mode);                          \
+  }                                                                            \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_resize_nearest_pass_##bsuf##_v##VEC(                            \
+      const T* __restrict__ input, T* __restrict__ output, int in_d, int in_h, \
+      int in_w, int out_d, int out_h, int out_w, int rows, int lanes,          \
+      float s_d, float s_h, float s_w, int coord_transform,                    \
+      int nearest_mode) {                                                      \
+    RowShape s{in_d, in_h, in_w, out_d, out_h, out_w, rows, lanes, s_d, s_h,   \
+               s_w};                                                           \
+    resize_nearest_passthrough_device<T, VEC>(input, output, s,                \
+                                              coord_transform, nearest_mode);  \
+  }
+
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b1, uint8_t, 1)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b1, uint8_t, 2)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b1, uint8_t, 4)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b1, uint8_t, 8)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b1, uint8_t, 16)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b2, uint16_t, 1)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b2, uint16_t, 2)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b2, uint16_t, 4)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b2, uint16_t, 8)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b4, uint32_t, 1)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b4, uint32_t, 2)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b4, uint32_t, 4)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b8, uint64_t, 1)
+HIPEP_NATIVE_RESIZE_NEAREST_VEC(b8, uint64_t, 2)
+
+#define HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT(dsuf, T, VEC, CT)                   \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_resize_linear_flat_##dsuf##_v##VEC##_ct##CT(                    \
+      const T* __restrict__ input, T* __restrict__ output, int in_d, int in_h, \
+      int in_w, int out_d, int out_h, int out_w, int rows, int lanes,          \
+      float s_d, float s_h, float s_w, int spatial_rank, float ax_sd,          \
+      float ax_sh, float ax_sw, float ax_id, float ax_ih, float ax_iw,         \
+      uint32_t lane_slots, int rows_per_thread, int row_step,                  \
+      uint32_t items) {                                                        \
+    RowShape s{in_d, in_h, in_w, out_d, out_h, out_w, rows, lanes, s_d, s_h,   \
+               s_w};                                                           \
+    LinearAxes ax{{ax_sd, ax_sh, ax_sw}, {ax_id, ax_ih, ax_iw}};               \
+    resize_linear_flat_device<T, VEC, CT>(input, output, s, spatial_rank, ax,  \
+                                          lane_slots, rows_per_thread,         \
+                                          row_step, items);                    \
+  }
+
+#define HIPEP_NATIVE_RESIZE_LINEAR_VEC(dsuf, T, VEC)                           \
+  HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT(dsuf, T, VEC, 0)                          \
+  HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT(dsuf, T, VEC, 1)                          \
+  HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT(dsuf, T, VEC, 2)                          \
+  HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT(dsuf, T, VEC, 3)                          \
+  extern "C" __global__ __launch_bounds__(256) void                            \
+  hipep_native_resize_linear_pass_##dsuf##_v##VEC(                             \
+      const T* __restrict__ input, T* __restrict__ output, int in_d, int in_h, \
+      int in_w, int out_d, int out_h, int out_w, int rows, int lanes,          \
+      float s_d, float s_h, float s_w, int spatial_rank,                       \
+      int coord_transform) {                                                   \
+    RowShape s{in_d, in_h, in_w, out_d, out_h, out_w, rows, lanes, s_d, s_h,   \
+               s_w};                                                           \
+    resize_linear_passthrough_device<T, VEC>(input, output, s, spatial_rank,   \
+                                             coord_transform);                 \
+  }
+
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f16, __half, 1)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f16, __half, 2)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f16, __half, 4)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f16, __half, 8)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(bf16, hip_bfloat16, 1)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(bf16, hip_bfloat16, 2)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(bf16, hip_bfloat16, 4)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(bf16, hip_bfloat16, 8)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f32, float, 1)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f32, float, 2)
+HIPEP_NATIVE_RESIZE_LINEAR_VEC(f32, float, 4)
+
+#undef HIPEP_NATIVE_RESIZE_LINEAR_VEC
+#undef HIPEP_NATIVE_RESIZE_LINEAR_FLAT_CT
+#undef HIPEP_NATIVE_RESIZE_NEAREST_VEC
+
+#else // !defined(HIP_EP_DEVICE_ONLY)
+
+template <typename T, int VEC, int kCT>
+__global__ void __launch_bounds__(256)
+resize_linear_flat_kernel(const T* __restrict__ input, T* __restrict__ output,
+                          RowShape s, int spatial_rank, LinearAxes ax,
+                          uint32_t lane_slots, int rows_per_thread,
+                          int row_step, uint32_t items) {
+  resize_linear_flat_device<T, VEC, kCT>(input, output, s, spatial_rank, ax,
+                                         lane_slots, rows_per_thread, row_step,
+                                         items);
+}
+
+template <typename T, int VEC>
+__global__ void resize_nearest_passthrough_kernel(const T* __restrict__ input,
+                                                  T* __restrict__ output,
+                                                  RowShape s,
+                                                  int coord_transform,
+                                                  int nearest_mode) {
+  resize_nearest_passthrough_device<T, VEC>(input, output, s, coord_transform,
+                                            nearest_mode);
+}
+
+template <typename T, int VEC>
+__global__ void resize_linear_passthrough_kernel(const T* __restrict__ input,
+                                                 T* __restrict__ output,
+                                                 RowShape s, int spatial_rank,
+                                                 int coord_transform) {
+  resize_linear_passthrough_device<T, VEC>(input, output, s, spatial_rank,
+                                           coord_transform);
 }
 
 // a * b into out; false when the product overflows int64.
@@ -858,3 +992,4 @@ extern "C" int hip_resize_scaled(void* stream,
                          coord_transform, nearest_mode, scale0, scale1,
                          scale2);
 }
+#endif // !defined(HIP_EP_DEVICE_ONLY)
