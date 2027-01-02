@@ -14,6 +14,7 @@
 #include <llvm/ADT/SetVector.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace mlir::hip {
 
@@ -97,6 +98,42 @@ inline bool reliesOnSplitK(Operation *anchor) {
   return columns <= kSplitKMaxColumns &&
          depth >= kSplitKMinDepthPerColumn * columns;
 }
+
+// A pointwise op that maps each element of one tensor on its own, behind
+// single-reader ops that only move elements, such as the reshape, transpose and
+// reshape of a DepthToSpace. It commutes with those moves, so
+// hip-hoist-pointwise-over-views can run it on `root`, what the first one
+// reads. Where `root` is larger than the op's operand (a crop on the way), it
+// is by at most half.
+struct PointwiseOverViews {
+  OpOperand *data = nullptr;                 // the operand of the op
+  SmallVector<ElementMoveOpInterface> chain; // at least one, the last one first
+  Value root;                                // read by the chain alone
+};
+std::optional<PointwiseOverViews> matchPointwiseOverViews(Operation *op);
+
+// Whether the kernel of \p anchor can hold \p op, which reads values of
+// \p fromKernel, in its epilogue. An anchor that needs split-K takes only the
+// ops that split-K keeps, and a convolution that keepsPReluOutOfEpilogue takes
+// no PRelu. No anchor takes an op that broadcasts a value of the kernel:
+// rocMLIR cannot invert that.
+inline bool anchorTakesEpilogueOp(Operation *anchor, Operation &op,
+                                  const DenseSet<Value> &fromKernel) {
+  if (reliesOnSplitK(anchor) && !isSplitKEpilogueOp(op, fromKernel))
+    return false;
+  if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
+    return false;
+  ArrayRef<int64_t> shape =
+      cast<ShapedType>(op.getResult(0).getType()).getShape();
+  return llvm::all_of(op.getOperands(), [&](Value v) {
+    return !fromKernel.contains(v) ||
+           cast<ShapedType>(v.getType()).getShape() == shape;
+  });
+}
+
+// Whether \p anchor, with \p op moved onto its result, takes it into its
+// kernel. \p data: the operand of \p op that the anchor computes.
+bool anchorTakesHoisted(Operation *anchor, Operation *op, Value data);
 
 // Whether hip-winograd-conv's gate admits an fp16 3x3 stride-1 pad-1 conv of
 // this [N, inC, height, width] input and outC filters (WinogradConv.cpp), by

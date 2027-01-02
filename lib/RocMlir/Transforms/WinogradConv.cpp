@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "KernelOutline.h"
 #include "RocMlirFusionPredicates.h"
 #include "hip/Dialect/Hip/IR/HipConstantData.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -33,10 +34,16 @@
 #include <mlir/Dialect/Tensor/IR/Tensor.h>
 #include <mlir/IR/PatternMatch.h>
 
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace mlir::hip {
@@ -89,9 +96,32 @@ struct ViewReadKinds {
   // here because the view analysis asks the gate about a view's producer).
   const ConvLayoutParams *params = &convLayoutParamsNone();
   bool channelsLastGate = false;
+  // The pass's f16 and f32 options: which convs are candidates.
+  bool f16 = true;
+  bool f32 = false;
+  // The pass's fuse-residual option, as the rules of the fp32 convs see it.
+  bool fuseResidual = true;
+  // The convs in front of the one asked about that become Winograd convs, and
+  // the ops of their epilogues (fp32 rule losesFusedProducer). Null: none.
+  const DenseSet<Operation *> *fused = nullptr;
   // Ops a caller is about to erase (hip-split-conv-over-concat asks about a
   // conv as it will be once they are gone): not counted as readers.
   ArrayRef<Operation *> leaving;
+};
+
+// What the pass decides for an fp32 conv of the form the kernel computes (3x3,
+// stride 1, pad 1, a constant filter): it becomes a Winograd conv, or the
+// check that keeps it on rocMLIR.
+enum class F32Outcome : unsigned {
+  Admitted,
+  Shape,       // not a shape or a place the kernel takes
+  ViewInput,   // rocMLIR reads the input as a view
+  SlicedGroup, // a merged sibling group
+  Gate,        // gateF32
+  RowPadding,  // f32MaxRowPadding alone
+  Tail,        // leavesFusableTail
+  Producer,    // losesFusedProducer
+  Count
 };
 
 ViewReadKinds parseViewReadKinds(StringRef text) {
@@ -195,7 +225,8 @@ struct ViewRead {
   SmallVector<Operation *, 4> ops;
 };
 
-bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view);
+bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view,
+                std::optional<F32Outcome> *f32Outcome = nullptr);
 
 // Whether the input of `conv` is known to stay channels-first when the
 // layout is on. hip-rocmlir-channels-last chooses the layout after the
@@ -328,7 +359,8 @@ std::optional<double> splatValue(Value value) {
   auto constant = value.getDefiningOp<ConstantOp>();
   auto type = dyn_cast<RankedTensorType>(value.getType());
   if (!constant || !type || !type.hasStaticShape() ||
-      type.getNumElements() > 64 || !type.getElementType().isF16())
+      type.getNumElements() > 64 ||
+      !(type.getElementType().isF16() || type.getElementType().isF32()))
     return std::nullopt;
   FailureOr<DenseElementsAttr> data = readConstantData(constant, type);
   if (failed(data))
@@ -413,9 +445,13 @@ bool matchActivation(Operation *user, Value value, StringRef &activation,
   return false;
 }
 
-// Whether the residual instances take this conv's shape.
+// Whether the residual instances take this conv's shape. The fp32 kernel
+// takes a residual on every shape it runs.
 bool residualShapeOk(ConvOp conv) {
-  auto x = cast<RankedTensorType>(conv.getInput().getType()).getShape();
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  if (input.getElementType().isF32())
+    return true;
+  auto x = input.getShape();
   const int64_t k =
       cast<RankedTensorType>(conv.getWeights().getType()).getDimSize(0);
   return WinogradConvOp::isResidualClass(static_cast<bool>(conv.getBias()),
@@ -481,13 +517,229 @@ bool isSlicedGroup(ConvOp conv) {
          });
 }
 
-// Whether an fp16 3x3 conv can and should run as a Winograd kernel: the
+// Whether `anchor` takes the whole pointwise module `ops`, which reads its
+// result as `value`, into its epilogue. It computes no value that a dequantize
+// of its own result widened.
+bool anchorTakesModule(Operation *anchor, Value value,
+                       ArrayRef<Operation *> ops) {
+  SmallVector<Operation *> sorted(ops);
+  llvm::sort(sorted,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  DenseSet<Value> fromKernel = {value};
+  for (Operation *op : sorted) {
+    if (llvm::none_of(op->getOperands(),
+                      [&](Value v) { return fromKernel.contains(v); }))
+      continue;
+    if (isa<DequantizeLinearOp>(op) ||
+        !anchorTakesEpilogueOp(anchor, *op, fromKernel))
+      return false;
+    fromKernel.insert(op->result_begin(), op->result_end());
+  }
+  return true;
+}
+
+// Whether the anchor in front of `op`, an op of the pointwise module `module`,
+// computes the module and stores its result: the op reads the anchor's result,
+// directly or through reshapes and transposes, which join the module, or
+// through these and then a crop (a decomposed ConvTranspose), over which
+// hip-hoist-pointwise-over-views moves the op. Behind any other move, such as
+// an upsample, the anchor stores what the move reads. An anchor that leaves one
+// op of the module outside (a PRelu) takes none of it.
+bool isComputedByAnchor(Operation *op, Value operand,
+                        ArrayRef<Operation *> module,
+                        const DenseSet<Operation *> *fused) {
+  auto takes = [&](Operation *def) {
+    return def && isAnchorOp(def) && !(fused && fused->contains(def)) &&
+           anchorTakesModule(def, operand, module);
+  };
+  Value root = operand;
+  while (root.hasOneUse() && root.getDefiningOp() &&
+         allowsForwardView(root.getDefiningOp()))
+    root = isa<TransposeOp>(root.getDefiningOp())
+               ? cast<TransposeOp>(root.getDefiningOp()).getInput()
+               : root.getDefiningOp()->getOperand(0);
+  if (takes(root.getDefiningOp()))
+    return true;
+  std::optional<PointwiseOverViews> match = matchPointwiseOverViews(op);
+  return match && isa<tensor::ExtractSliceOp>(match->chain.front()) &&
+         llvm::all_of(ArrayRef(match->chain).drop_front(),
+                      [](ElementMoveOpInterface move) {
+                        return allowsForwardView(move);
+                      }) &&
+         takes(match->root.getDefiningOp()) &&
+         anchorTakesHoisted(match->root.getDefiningOp(), op,
+                            match->data->get());
+}
+
+// Whether a rocMLIR conv would fuse a pointwise op behind `conv` and its
+// epilogue that the Winograd kernel does not take: the op that alone reads the
+// result, directly or through single-reader ops that only move elements. Behind
+// a Winograd conv that op becomes a kernel of its own, which reads and writes
+// the whole output again. So does a transpose that no anchor reads, such as the
+// one of a DepthToSpace. A result with more readers does not count, although
+// the conv kernel could take one of them and store the result too: models whose
+// activation reads the result twice (a Mish or a SiLU written out) gain from
+// Winograd with that kernel included.
+bool leavesFusableTail(ConvOp conv, bool fuseResidual) {
+  const Epilogue e = findEpilogue(conv, fuseResidual);
+  const Value tail =
+      e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
+  bool forwardViews = true;
+  // A transpose that the conv kernel would store through (planEpilogue).
+  bool storesThrough = false;
+  Value value = tail;
+  while (value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    if (!getFusableViewKind(user) && isFusablePrologue(user)) {
+      // An op that the conv leaves outside is no loss (a PRelu).
+      if (!anchorTakesModule(conv, value, user))
+        return storesThrough;
+      // hip-fuse-rocmlir-elementwise groups the op with the reshapes and
+      // transposes in front of it, and the conv takes the group.
+      if (forwardViews)
+        return true;
+      // Behind any other move, hip-hoist-pointwise-over-views has to put the
+      // op directly onto the conv.
+      std::optional<PointwiseOverViews> match = matchPointwiseOverViews(user);
+      return storesThrough ||
+             (match && match->root == conv->getResult(0) &&
+              anchorTakesHoisted(conv, user, match->data->get()));
+    }
+    if (!isa<ElementMoveOpInterface>(user) || user->getNumResults() != 1)
+      break;
+    forwardViews &= allowsForwardView(user);
+    storesThrough |= forwardViews && isa<TransposeOp>(user);
+    value = user->getResult(0);
+  }
+  // An anchor reads the transpose as an index remap of its input instead
+  // (claimInputViews), and the conv stores its natural layout.
+  return storesThrough && !llvm::all_of(value.getUsers(), isAnchorOp);
+}
+
+// Whether a rocMLIR conv would compute the pointwise op that produces the input
+// of `conv` while it loads the input, so that the op is no kernel of its own.
+// The Winograd kernel reads a stored input. This follows
+// hip-fuse-rocmlir-elementwise, which puts the op into a module with the
+// pointwise ops in front of it, and the anchor fusion: an anchor in front takes
+// the module into its epilogue; else the conv takes it when nothing else reads
+// the module and its loads stay in the budget. A dequantize counts as a
+// pointwise op, and its module has to stay in the budget with one input too.
+bool losesFusedProducer(ConvOp conv, const DenseSet<Operation *> *fused) {
+  auto inWinogradConv = [&](Operation *op) {
+    return fused && fused->contains(op);
+  };
+  auto isPointwise = [&](Operation *op) {
+    return op &&
+           (isa<DequantizeLinearOp>(op)
+                ? isTosaLowerableQdq(op)
+                : isFusablePointwise(op) && isTosaLowerableInKernel(op)) &&
+           op->getNumResults() == 1 && op->getBlock() == conv->getBlock() &&
+           !inWinogradConv(op);
+  };
+  // The operands `op` reads per element: not the context, not a scalar.
+  auto dataOperands = [](Operation *op) {
+    SmallVector<Value> operands;
+    for (Value v : cast<DestinationStyleOpInterface>(op).getDpsInputs())
+      if (isa<ShapedType>(v.getType()) && !isInlineScalarConstant(v))
+        operands.push_back(v);
+    return operands;
+  };
+  // A value that a module broadcasts comes from outside of it.
+  auto sameShape = [](Value v, Operation *op) {
+    return cast<ShapedType>(v.getType()).getShape() ==
+           cast<ShapedType>(op->getResult(0).getType()).getShape();
+  };
+  Operation *last = conv.getInput().getDefiningOp();
+  if (!conv.getInput().hasOneUse() || !isPointwise(last))
+    return false;
+  // The pointwise ops that lead to `last`. A module starts at its first op in
+  // the block and takes what it reaches, so where two branches meet, the later
+  // one is a module of its own, which `last` reads.
+  llvm::SetVector<Operation *> above;
+  above.insert(last);
+  Operation *first = last;
+  for (size_t i = 0; i < above.size(); ++i) {
+    if (above[i]->isBeforeInBlock(first))
+      first = above[i];
+    // A dequantize only starts a module.
+    if (isa<DequantizeLinearOp>(above[i]))
+      continue;
+    for (Value v : dataOperands(above[i]))
+      if (isPointwise(v.getDefiningOp()) && sameShape(v, above[i]))
+        above.insert(v.getDefiningOp());
+  }
+  llvm::SetVector<Operation *> module;
+  module.insert(first);
+  for (size_t i = 0; i < module.size(); ++i)
+    for (Operation *user : module[i]->getUsers())
+      if (above.contains(user) && sameShape(module[i]->getResult(0), user))
+        module.insert(user);
+  llvm::SetVector<Value> inputs;
+  for (Operation *op : module) {
+    if (op != last && !llvm::all_of(op->getUsers(), [&](Operation *user) {
+          return module.contains(user);
+        }))
+      return false;
+    for (Value v : dataOperands(op)) {
+      Operation *def = v.getDefiningOp();
+      if (def && module.contains(def))
+        continue;
+      if (sameShape(v, op) &&
+          isComputedByAnchor(op, v, module.getArrayRef(), fused))
+        return false;
+      inputs.insert(v);
+    }
+  }
+  const int64_t size =
+      cast<ShapedType>(conv.getInput().getType()).getNumElements();
+  return llvm::all_of(inputs, isStaticTensor) &&
+         llvm::all_of(inputs, isKernelIOValue) &&
+         ((inputs.size() == 1 && !isa<DequantizeLinearOp>(first)) ||
+          fitsPrologueLoadBudget(
+              /*fullLoads=*/1, countFullSizeLoads(inputs.getArrayRef(), size),
+              estimateActivationReloads(conv)));
+}
+
+// The part of isEligible for an fp32 conv: Admitted, or the first check that
+// refuses it. The kernel has one form: no view read, no layout, no guard bytes.
+F32Outcome checkF32(ConvOp conv, const ViewReadKinds &kinds) {
+  auto input = cast<RankedTensorType>(conv.getInput().getType());
+  auto output = cast<RankedTensorType>(conv.getOutput().getType());
+  const int64_t k =
+      cast<RankedTensorType>(conv.getWeights().getType()).getDimSize(0);
+  ArrayRef<int64_t> x = input.getShape();
+  auto func = conv->getParentOfType<func::FuncOp>();
+  if (!WinogradConvOp::isF32Class(x[0], x[1], x[2], x[3]) ||
+      output.getNumElements() >= (int64_t{1} << 31) || !func ||
+      conv->getBlock() != &func.getBody().front())
+    return F32Outcome::Shape;
+  if (isAbsorbedView(conv.getInput(), kinds.linear))
+    return F32Outcome::ViewInput;
+  if (isSlicedGroup(conv))
+    return F32Outcome::SlicedGroup;
+  const ConvLayoutParams &params = *kinds.params;
+  const ConvShape shape = {x[1], k, x[2], x[3]};
+  if (!winogradGateF32(params, shape))
+    return params.gateF32 && evalClauseList(*params.gateF32, shape) ==
+                                 ClauseVerdict::Winograd
+               ? F32Outcome::RowPadding
+               : F32Outcome::Gate;
+  if (leavesFusableTail(conv, kinds.fuseResidual))
+    return F32Outcome::Tail;
+  if (losesFusedProducer(conv, kinds.fused))
+    return F32Outcome::Producer;
+  return F32Outcome::Admitted;
+}
+
+// Whether an fp16 or fp32 3x3 conv can and should run as a Winograd kernel: the
 // layout checks here, then the gate (isProfitable); the compiler chooses the
 // configuration (the rule). See "Eligibility and gate" in
 // docs/design/winograd-conv.md.
 // `view` is set when the kernel is to read the conv input in place from the
-// source of a view (view-read).
-bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
+// source of a view (view-read). `f32Outcome`, when given, is set for an fp32
+// conv that reaches the fp32 checks.
+bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view,
+                std::optional<F32Outcome> *f32Outcome) {
   auto input = dyn_cast<RankedTensorType>(conv.getInput().getType());
   auto weights = dyn_cast<RankedTensorType>(conv.getWeights().getType());
   auto output = dyn_cast<RankedTensorType>(conv.getOutput().getType());
@@ -495,8 +747,9 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
       !weights.hasStaticShape() || !output.hasStaticShape() ||
       input.getRank() != 4 || weights.getRank() != 4)
     return false;
-  if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
-      !output.getElementType().isF16())
+  const Type element = input.getElementType();
+  if (!(element.isF16() || element.isF32()) ||
+      weights.getElementType() != element || output.getElementType() != element)
     return false;
   if (!isI64Array(conv.getKernelShape(), {3, 3}) ||
       !isI64Array(conv.getStrides(), {1, 1}) ||
@@ -509,9 +762,20 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view) {
     return false;
   if (Value bias = conv.getBias()) {
     auto b = dyn_cast<RankedTensorType>(bias.getType());
-    if (!b || !b.getElementType().isF16())
+    if (!b || b.getElementType() != element)
       return false;
   }
+  if (element.isF32()) {
+    view = {};
+    if (!kinds.f32)
+      return false;
+    const F32Outcome outcome = checkF32(conv, kinds);
+    if (f32Outcome)
+      *f32Outcome = outcome;
+    return outcome == F32Outcome::Admitted;
+  }
+  if (!kinds.f16)
+    return false;
   view = matchViewRead(conv, kinds);
   // The view instances are shape-class kernels, and the view read must
   // leave the conv on the instance it runs on a stored input.
@@ -584,23 +848,70 @@ bool winogradConvEligible(ConvOp conv, StringRef viewRead,
 
 namespace {
 
+using F32Counts =
+    std::array<unsigned, static_cast<unsigned>(F32Outcome::Count)>;
+
+// "[winograd] f32 <function>: 41 candidates, 30 admitted; direct: 1 shape, ..."
+void printF32Counts(llvm::raw_ostream &log, StringRef function,
+                    const F32Counts &counts) {
+  static constexpr llvm::StringLiteral kNames[] = {
+      "admitted", "shape",     "view input", "sliced group",
+      "gate",     "K padding", "tail",       "producer"};
+  static_assert(std::size(kNames) == std::tuple_size_v<F32Counts>);
+  unsigned candidates = 0;
+  for (unsigned count : counts)
+    candidates += count;
+  if (!candidates)
+    return;
+  log << "[winograd] f32 " << function << ": " << candidates << " candidates, "
+      << counts[0] << " admitted; direct:";
+  for (unsigned i = 1; i < counts.size(); ++i)
+    log << (i > 1 ? ", " : " ") << counts[i] << " " << kNames[i];
+  log << "\n";
+}
+
 struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
   using impl::WinogradConvPassBase<WinogradConvPass>::WinogradConvPassBase;
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    impl::WinogradConvPassBase<WinogradConvPass>::getDependentDialects(
+        registry);
+    registerElementMoveExternalModels(registry);
+  }
 
   void runOnOperation() override {
     ViewReadKinds kinds = parseViewReadKinds(viewRead);
     kinds.minSpatial = viewMinSpatial;
     kinds.params = &findConvLayoutParams(layoutParams);
     kinds.channelsLastGate = channelsLastGate;
+    kinds.f16 = f16;
+    kinds.f32 = f32;
+    kinds.fuseResidual = fuseResidual;
+    DenseSet<Operation *> fused;
+    kinds.fused = &fused;
     // Whether a conv reads a view is decided here; what it reads is matched
     // again when the conv is rewritten, because the rewrite of another conv
     // replaces values (a view's source can be that conv's result).
     SmallVector<std::pair<ConvOp, bool>> convs;
+    F32Counts f32Counts = {};
     getOperation().walk([&](ConvOp op) {
       ViewRead view;
-      if (isEligible(op, kinds, view))
-        convs.emplace_back(op, view.kind != "none");
+      std::optional<F32Outcome> f32Outcome;
+      const bool eligible = isEligible(op, kinds, view, &f32Outcome);
+      if (f32Outcome)
+        ++f32Counts[static_cast<unsigned>(*f32Outcome)];
+      if (!eligible)
+        return;
+      const bool readsView = view.kind != "none";
+      convs.emplace_back(op, readsView);
+      if (!f32)
+        return;
+      fused.insert(op);
+      for (Operation *taken : findEpilogue(op, fuseResidual && !readsView).ops)
+        fused.insert(taken);
     });
+    if (verbose)
+      printF32Counts(llvm::errs(), getOperation().getSymName(), f32Counts);
     // The view reads first: the LeakyRelu such a rewrite moves onto the
     // source is then in place when the source's own conv is rewritten, which
     // takes it as its activation.

@@ -45,6 +45,61 @@ OpOperand *getDataOperand(DestinationStyleOpInterface dps) {
   return data;
 }
 
+} // namespace
+
+std::optional<PointwiseOverViews> matchPointwiseOverViews(Operation *op) {
+  if (!isFusablePointwise(op) || op->getNumResults() != 1)
+    return std::nullopt;
+  auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!dps || dps.getNumDpsInits() != 1 || !resultType ||
+      !resultType.hasStaticShape())
+    return std::nullopt;
+  PointwiseOverViews match;
+  // The chain is replayed in the op's result type; a cast or comparison would
+  // give its moves an element type whose lowering nothing has checked.
+  match.data = getDataOperand(dps);
+  if (!match.data || match.data->get().getType() != resultType)
+    return std::nullopt;
+  // The hoisted op also computes the elements the crop drops; an integer
+  // divide there may divide by zero, which the original graph never did.
+  if (isa<DivOp, ModOp>(op) && isa<IntegerType>(resultType.getElementType()))
+    return std::nullopt;
+
+  match.root = match.data->get();
+  while (auto move = match.root.getDefiningOp<ElementMoveOpInterface>()) {
+    auto type = dyn_cast<RankedTensorType>(match.root.getType());
+    if (!move.movesElements() || move->getNumResults() != 1 ||
+        !match.root.hasOneUse() || !type || !type.hasStaticShape())
+      break;
+    SmallVector<OpOperand *> moved = move.getMovedOperands();
+    if (moved.size() != 1)
+      break;
+    match.chain.push_back(move);
+    match.root = moved.front()->get();
+  }
+  auto rootType = dyn_cast<RankedTensorType>(match.root.getType());
+  if (match.chain.empty() || !match.root.hasOneUse() || !rootType ||
+      !rootType.hasStaticShape() ||
+      rootType.getNumElements() * kMaxExtraDenominator >
+          resultType.getNumElements() *
+              (kMaxExtraDenominator + kMaxExtraNumerator))
+    return std::nullopt;
+  // A float Mod has no rocMLIR lowering, and its HIP lowering takes at most
+  // four axes, so it must not move onto a wider anchor result.
+  if (isa<ModOp>(op) && rootType.getRank() > 4)
+    return std::nullopt;
+  return match;
+}
+
+bool anchorTakesHoisted(Operation *anchor, Operation *op, Value data) {
+  // An op that the anchor leaves outside would stay a kernel of its own, now
+  // over the uncropped result.
+  return anchorTakesEpilogueOp(anchor, *op, DenseSet<Value>{data});
+}
+
+namespace {
+
 // Before:
 //   %c = hip.conv ... : tensor<1x32x5x5xf16>
 //   %s = tensor.expand_shape %c ... into tensor<1x2x2x8x5x5xf16>
@@ -68,59 +123,17 @@ OpOperand *getDataOperand(DestinationStyleOpInterface dps) {
 // follows the first into the epilogue.
 Operation *hoist(RewriterBase &rewriter, Operation *op,
                  const DenseSet<Operation *> &hoisted) {
-  if (!isFusablePointwise(op) || op->getNumResults() != 1)
+  std::optional<PointwiseOverViews> match = matchPointwiseOverViews(op);
+  if (!match)
     return nullptr;
-  auto dps = dyn_cast<DestinationStyleOpInterface>(op);
-  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-  if (!dps || dps.getNumDpsInits() != 1 || !resultType ||
-      !resultType.hasStaticShape())
-    return nullptr;
-  // The chain is replayed in the op's result type; a cast or comparison would
-  // give its moves an element type whose lowering nothing has checked.
-  OpOperand *data = getDataOperand(dps);
-  if (!data || data->get().getType() != resultType)
-    return nullptr;
-  // The hoisted op also computes the elements the crop drops; an integer
-  // divide there may divide by zero, which the original graph never did.
-  if (isa<DivOp, ModOp>(op) && isa<IntegerType>(resultType.getElementType()))
-    return nullptr;
-
-  // From the op's input back to the anchor's result.
-  SmallVector<ElementMoveOpInterface> chain;
-  Value root = data->get();
-  while (auto move = root.getDefiningOp<ElementMoveOpInterface>()) {
-    auto type = dyn_cast<RankedTensorType>(root.getType());
-    if (!move.movesElements() || move->getNumResults() != 1 ||
-        !root.hasOneUse() || !type || !type.hasStaticShape())
-      break;
-    SmallVector<OpOperand *> moved = move.getMovedOperands();
-    if (moved.size() != 1)
-      break;
-    chain.push_back(move);
-    root = moved.front()->get();
-  }
-  auto rootType = dyn_cast<RankedTensorType>(root.getType());
+  auto &[data, chain, root] = *match;
   Operation *anchor = root.getDefiningOp();
-  if (chain.empty() || !anchor || !root.hasOneUse() ||
-      !(isAnchorOp(anchor) || hoisted.contains(anchor)) || !rootType ||
-      !rootType.hasStaticShape() ||
-      rootType.getNumElements() * kMaxExtraDenominator >
-          resultType.getNumElements() *
-              (kMaxExtraDenominator + kMaxExtraNumerator))
+  if (!anchor || !(isAnchorOp(anchor) || hoisted.contains(anchor)) ||
+      !anchorTakesHoisted(anchor, op, data->get()))
     return nullptr;
-  // A float Mod has no rocMLIR lowering, and its HIP lowering takes at most
-  // four axes, so it must not move onto a wider anchor result.
-  if (isa<ModOp>(op) && rootType.getRank() > 4)
-    return nullptr;
-  // An anchor that needs split-K takes only linear epilogue ops; any other op
-  // would stay a kernel of its own, now over the uncropped result.
-  if (isAnchorOp(anchor) && reliesOnSplitK(anchor) &&
-      !isSplitKEpilogueOp(*op, DenseSet<Value>{data->get()}))
-    return nullptr;
-  // Nor does a PRelu move into the epilogue of a convolution that keeps it
-  // outside.
-  if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
-    return nullptr;
+  auto dps = cast<DestinationStyleOpInterface>(op);
+  auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
+  auto rootType = cast<RankedTensorType>(root.getType());
 
   // A set: after CSE, the op and a move can share one tensor.empty init.
   llvm::SmallSetVector<Value, 4> deadInits;

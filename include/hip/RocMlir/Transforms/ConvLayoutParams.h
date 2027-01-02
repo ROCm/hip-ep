@@ -53,10 +53,20 @@ enum WinogradForm : unsigned {
   kWinogradFormOddClass = 1u << 4,
 };
 
+/// An exact bound on a quotient.
+struct Ratio {
+  int64_t num = 1;
+  int64_t den = 1;
+};
+
 struct ConvLayoutParams {
   /// What an arch name is matched with: a full name ("gfx1151") or a family
   /// ("gfx115x", "gfx11").
   std::string key;
+  /// The key that the artifact target names, when it is not `key`: a set that
+  /// differs from its family in the fp32 values alone (which fitF32 names)
+  /// keeps the family's key, so the artifacts without fp32 Winograd stay valid.
+  std::string family;
   /// Which fit the values come from. Part of the artifact target, so it
   /// changes with every change of a value below.
   std::string fit;
@@ -88,6 +98,28 @@ struct ConvLayoutParams {
 
   /// N * C * K from which the 8-wave instance runs a Winograd conv.
   int64_t eightWaveWork = 0;
+
+  /// The gate of an fp32 conv, against the channels-first rocMLIR conv in
+  /// either layout (the layout is for the types that run on matrix cores).
+  /// Absent: no fp32 conv runs as Winograd on this arch.
+  std::optional<ClauseList> gateF32;
+  /// The most K rows the fp32 kernel may compute for each filter of a conv
+  /// (winogradF32StoreRows over the filters): the padding costs time and
+  /// memory.
+  Ratio f32MaxRowPadding;
+  /// Which fit the fp32 values come from, apart from `fit`, so that a change
+  /// of them leaves the artifacts without fp32 Winograd valid. It changes with
+  /// every change of gateF32 or f32MaxRowPadding, and of the fp32 rules of
+  /// hip-winograd-conv. WinogradGateUnit pins the values to it, but not the
+  /// rules: change it by hand in every set when a rule changes.
+  std::string fitF32;
+  /// fp32 Winograd is on when HIPDNN_EP_WINOGRAD is unset.
+  bool winogradF32DefaultOn = false;
+
+  /// The key in the artifact target.
+  const std::string &artifactKey() const {
+    return family.empty() ? key : family;
+  }
 };
 
 /// The parameter sets of the arches that have a fit.
@@ -98,7 +130,7 @@ const ConvLayoutParams &convLayoutParamsNone();
 
 /// The entry of \p table for \p arch (target features after ':' are
 /// ignored): its full name, else the key it is an alias of (gfx1150,
-/// gfx1152, gfx1153, gfx1170-gfx1172: "layout-only"), else its families from
+/// gfx1153, gfx1171, gfx1172: "layout-only"), else its families from
 /// the longest prefix ("gfx1151", "gfx115x", "gfx11"). Null when no key
 /// matches.
 const ConvLayoutParams *
@@ -115,6 +147,22 @@ const ConvLayoutParams &findConvLayoutParams(llvm::StringRef arch);
 /// compile.
 bool winogradGate(const ConvLayoutParams &params, const ConvShape &shape,
                   bool channelsLast, bool layoutOn);
+
+/// The K rows of the filter store of an fp32 Winograd conv with \p k filters:
+/// k rounded up to the block the kernel uses (hip_winograd_f32_k_rows in
+/// lib/Runtime/Kernels/hip/winograd/winograd_conv_f32.h).
+int64_t winogradF32StoreRows(int64_t k);
+
+/// The bytes of that store (hip_winograd_f23_store_bytes_f32).
+int64_t winogradF32StoreBytes(int64_t c, int64_t k);
+
+/// Whether the kernel pads the \p k rows of an fp32 conv by no more than the
+/// set allows (f32MaxRowPadding).
+bool winogradF32RowPaddingFits(const ConvLayoutParams &params, int64_t k);
+
+/// The gate for an fp32 conv: the set has an fp32 list, the list admits the
+/// shape, and the padding of the K rows fits.
+bool winogradGateF32(const ConvLayoutParams &params, const ConvShape &shape);
 
 /// The waves of the instance that runs an [N, C, H, W] -> [N, K, H, W]
 /// Winograd conv: 8 when N * C * K is at least the set's eightWaveWork, else

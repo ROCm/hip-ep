@@ -30,6 +30,12 @@ namespace mlir::hip {
 /// on gfx1151 only.
 bool winogradKernelSupportsArch(llvm::StringRef arch);
 
+/// Whether the fp32 kernel, which needs no WMMA, exists for `arch`:
+/// gfx1150-gfx1153, gfx1170-gfx1172, gfx1200 and gfx1201
+/// (lib/Runtime/Kernels/CMakeLists.txt). gfx1150, gfx1152 and gfx1153 have it
+/// without the fp16 kernels.
+bool winogradF32KernelSupportsArch(llvm::StringRef arch);
+
 /// A kernel configuration. The kernels have one output block and no channel
 /// split; the compiled instances (lib/Runtime/Kernels/hip/winograd) are
 /// 4,1,0 and 8,1,0 (waves, foldAtEnd, fullTransform). The runtime rejects

@@ -2236,3 +2236,171 @@ class TestConvWinogradOddNhwc:
             forms[0][3] and not forms[0][1] and not forms[0][2] and forms[0][4] == waves
         ), forms
         _assert_bitwise(got, ref, "odd-class instance against the general instance")
+
+
+def _make_f32_model(in_c, out_c, h, w, bias, tail, seed=17):
+    """x -> fp32 Conv 3x3 -> tail: "none", "leaky", "relu" or "residual" (Relu, * 0.5, + r, Relu)."""
+    shape = [1, out_c, h, w]
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, in_c, h, w])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)
+    inputs = [x]
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / np.sqrt(9.0 * in_c)
+    inits = [
+        numpy_helper.from_array(
+            rng.uniform(-scale, scale, [out_c, in_c, 3, 3]).astype(np.float32), "w"
+        )
+    ]
+    if bias:
+        inits.append(
+            numpy_helper.from_array(
+                rng.uniform(-0.5, 0.5, [out_c]).astype(np.float32), "b"
+            )
+        )
+    nodes = [
+        helper.make_node(
+            "Conv",
+            ["x", "w", "b"] if bias else ["x", "w"],
+            ["y" if tail == "none" else "c"],
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+            dilations=[1, 1],
+            group=1,
+        )
+    ]
+    if tail == "leaky":
+        nodes.append(helper.make_node("LeakyRelu", ["c"], ["y"], alpha=0.2))
+    elif tail == "relu":
+        nodes.append(helper.make_node("Relu", ["c"], ["y"]))
+    elif tail == "residual":
+        inputs.append(helper.make_tensor_value_info("r", TensorProto.FLOAT, shape))
+        inits.append(numpy_helper.from_array(np.array(0.5, np.float32), "s"))
+        nodes += [
+            helper.make_node("Relu", ["c"], ["a"]),
+            helper.make_node("Mul", ["a", "s"], ["m"]),
+            helper.make_node("Add", ["m", "r"], ["t"]),
+            helper.make_node("Relu", ["t"], ["y"]),
+        ]
+    return make_model_from_nodes(nodes, inputs, [y], initializers=inits)
+
+
+# The archs with the fp32 kernel (winogradF32KernelSupportsArch).
+_F32_ARCHS = (
+    "gfx1150",
+    "gfx1151",
+    "gfx1152",
+    "gfx1153",
+    "gfx1170",
+    "gfx1171",
+    "gfx1172",
+    "gfx1200",
+    "gfx1201",
+)
+_F32_TARGET = []
+
+
+def _f32_target(model_runner, monkeypatch, tmp_path):
+    """The arch the compiler resolved (ROCK_ARCH, else the GPU), or None when it built no rocMLIR kernel. Read once per
+    run from the code object of a direct conv: it does not depend on any Winograd choice. Winograd is off for the
+    call only."""
+    if not _F32_TARGET:
+        dump_dir = tmp_path / "ir_target"
+        dump_dir.mkdir()
+        with monkeypatch.context() as env:
+            env.setenv("HIPDNN_EP_WINOGRAD", "0")
+            env.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+            env.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+            model = _make_f32_model(64, 64, 72, 84, True, "none")
+            x = np.zeros([1, 64, 72, 84], np.float32)
+            model_runner.run_sample(model, [x], name="probe_target")
+        dumps = sorted(dump_dir.glob("*.mlir"))
+        assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
+        text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in dumps)
+        # The target triple in the embedded code object, as in "-amd-amdhsa-unknown-gfx1151".
+        arch = re.search(r"-amdhsa-[a-z]*-(gfx[0-9a-f]+)", text)
+        assert arch or "@wrap_rocmlir" not in text, "no target in the rocMLIR kernel"
+        _F32_TARGET.append(arch.group(1) if arch else None)
+    return _F32_TARGET[0]
+
+
+class TestConvWinogradF32:
+    """fp32 convs, opt-in with HIPDNN_EP_WINOGRAD=1 on gfx115x, gfx117x and gfx120x (docs/design/winograd-conv.md, "fp32 kernel")."""
+
+    @pytest.fixture(autouse=True)
+    def _opt_in(self, monkeypatch):
+        monkeypatch.setenv("HIPDNN_EP_WINOGRAD", "1")
+
+    @staticmethod
+    def _run(model_runner, monkeypatch, tmp_path, model, xs, expect=1):
+        """Run with the compiled IR dumped and check the number of fp32 Winograd convs in it. A case that expects one
+        skips only on a target without the kernel."""
+        target = _f32_target(model_runner, monkeypatch, tmp_path)
+        if expect and target not in _F32_ARCHS:
+            pytest.skip(
+                f"no fp32 Winograd kernel for {target}: it exists on gfx115x, gfx117x and gfx120x only"
+            )
+        dump_dir = tmp_path / "ir"
+        dump_dir.mkdir(exist_ok=True)
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_PATH", str(dump_dir / "ir.mlir"))
+        monkeypatch.setenv("HIPDNN_EP_IR_DUMP_AFTER_ONLY", "1")
+        actual, expected = model_runner.run_sample(model, xs)
+        dumps = sorted(dump_dir.glob("*.mlir"))
+        assert dumps, "HIPDNN_EP_IR_DUMP_PATH produced no IR"
+        text = dumps[0].read_text(encoding="utf-8", errors="replace")
+        found = max(
+            len(re.findall(r"hip\.winograd_conv\([^\n]*xf32", s))
+            for s in text.split("// IR Dump After")
+        )
+        assert found == expect, (
+            f"expected {expect} fp32 Winograd conv(s), the compiled IR has {found}"
+        )
+        return actual, expected
+
+    @pytest.mark.parametrize(
+        "in_c,out_c,h,w,bias,tail",
+        [
+            (64, 64, 72, 84, True, "leaky"),
+            (32, 48, 50, 46, False, "relu"),  # partial blocks in K and in the image
+            (40, 80, 64, 64, True, "none"),  # C % 16 == 8, blocks of 80 K rows
+            (32, 96, 40, 52, True, "leaky"),  # blocks of 32 K rows
+            (64, 60, 48, 128, False, "residual"),  # no bias, K not a multiple of 8
+            (64, 64, 72, 84, True, "residual"),
+            (256, 512, 12, 12, True, "relu"),  # few tiles
+        ],
+    )
+    def test_winograd_conv_f32(
+        self, model_runner, monkeypatch, tmp_path, in_c, out_c, h, w, bias, tail
+    ):
+        model = _make_f32_model(in_c, out_c, h, w, bias, tail)
+        rng = np.random.default_rng(123)
+        xs = [rng.uniform(-1.0, 1.0, [1, in_c, h, w]).astype(np.float32)]
+        if tail == "residual":
+            xs.append(rng.uniform(-1.0, 1.0, [1, out_c, h, w]).astype(np.float32))
+        actual, expected = self._run(model_runner, monkeypatch, tmp_path, model, xs)
+        compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
+
+    def test_layout_on(self, model_runner, monkeypatch, tmp_path):
+        """The channels-last layout leaves an fp32 Winograd conv as it is."""
+        monkeypatch.setenv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", "1")
+        model = _make_f32_model(64, 64, 72, 84, True, "leaky")
+        x = (
+            np.random.default_rng(5)
+            .uniform(-1.0, 1.0, [1, 64, 72, 84])
+            .astype(np.float32)
+        )
+        actual, expected = self._run(model_runner, monkeypatch, tmp_path, model, [x])
+        compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
+
+    def test_gate_refuses(self, model_runner, monkeypatch, tmp_path):
+        """An odd H is not a shape of the kernel: the conv stays direct."""
+        model = _make_f32_model(64, 64, 73, 84, True, "leaky")
+        x = (
+            np.random.default_rng(6)
+            .uniform(-1.0, 1.0, [1, 64, 73, 84])
+            .astype(np.float32)
+        )
+        actual, expected = self._run(
+            model_runner, monkeypatch, tmp_path, model, [x], expect=0
+        )
+        compare_outputs(actual, expected, atol=2e-5, rtol=2e-5, cos_threshold=0.99999)
