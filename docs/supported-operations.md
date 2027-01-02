@@ -6,7 +6,9 @@ Licensed under the MIT License.
 
 This reference summarizes ONNX operations handled by the built-in ONNX-to-HIP pipeline. Support may be provided by a vendor library, a custom HIP kernel, decomposition into other operations, or standard MLIR tensor transformations.
 
-The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. Individual operations may have data-type, rank, attribute, or dynamic-shape restrictions that are documented in their conversion and test files.
+The conversion registrations in `lib/Conversion/OnnxToHip/OnnxToHip.cpp` and the corresponding LIT/numeric tests are the source of truth. A model with a BFLOAT16 graph input, graph output or constant, also in the body of an If, Loop or Scan, is not run on the GPU. A BFLOAT16 value between two operations is computed in fp32.
+
+Individual operations may have data-type, rank, attribute, or dynamic-shape restrictions that are documented in their conversion and test files.
 
 ## Runtime-backed operations
 

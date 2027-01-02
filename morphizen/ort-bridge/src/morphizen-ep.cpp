@@ -353,6 +353,56 @@ OrtStatus *ORT_API_CALL MorphiZenEP::OnRunEndImpl(
   return nullptr;
 }
 
+static bool is_bfloat16(Ort::ConstValueInfo value) {
+  auto type = value.TypeInfo();
+  return type.GetONNXType() == ONNX_TYPE_TENSOR &&
+         type.GetTensorTypeAndShapeInfo().GetElementType() ==
+             ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+}
+
+// A constant with BFLOAT16 data in `graph` or in the body of an If, a Loop or a
+// Scan: an initializer, or a tensor attribute such as the value of a
+// ConstantOfShape. Empty when there is none. ONNX Runtime has made an
+// initializer of every Constant node by now, so the attributes that are left,
+// which it copies for each call, are small.
+static std::string find_bfloat16_constant(const Ort::ConstGraph &graph) {
+  for (Ort::ConstValueInfo value : graph.GetInitializers())
+    if (is_bfloat16(value))
+      return "the initializer '" + value.GetName() + "'";
+  for (Ort::ConstNode node : graph.GetNodes()) {
+    for (Ort::ConstOpAttr attr : node.GetAttributes()) {
+      if (attr.GetType() != OrtOpAttrType::ORT_OP_ATTR_TENSOR)
+        continue;
+      Ort::Value tensor{nullptr};
+      Ort::ThrowOnError(attr.GetTensorAttributeAsOrtValue(tensor));
+      if (tensor.GetTensorTypeAndShapeInfo().GetElementType() ==
+          ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+        return "the attribute '" + attr.GetName() + "' of the node '" +
+               node.GetName() + "' (" + node.GetOperatorType() + ")";
+    }
+    for (const auto &body : node.GetSubgraphs())
+      if (std::string found = find_bfloat16_constant(body.sub_graph);
+          !found.empty())
+        return found;
+  }
+  return {};
+}
+
+// The importer has no BFLOAT16 type and takes f32 in its place. That is right
+// for a value that only exists between two ops, which is then computed in f32.
+// It is wrong for data that ONNX Runtime or the model file gives or takes: an
+// element has 2 bytes there, and the kernels would use 4. Names such a tensor,
+// or gives an empty string when the graph has none.
+static std::string find_bfloat16_data(const Ort::ConstGraph &graph) {
+  for (Ort::ConstValueInfo value : graph.GetInputs())
+    if (is_bfloat16(value))
+      return "the graph input '" + value.GetName() + "'";
+  for (Ort::ConstValueInfo value : graph.GetOutputs())
+    if (is_bfloat16(value))
+      return "the graph output '" + value.GetName() + "'";
+  return find_bfloat16_constant(graph);
+}
+
 OrtStatus *
 MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
                            OrtEpGraphSupportInfo &graph_support_info) {
@@ -382,6 +432,27 @@ MorphiZenEP::GetCapability(OrtGraphWrapper &graph_viewer,
     // is ours.
     MY_LOG(1) << "Skip GetCapability for subgraph; parent Loop/If/Scan owns "
                  "the body via LoopOutline.";
+    return nullptr;
+  }
+  // Nothing is claimed for such a graph, so ONNX Runtime places it on another
+  // provider, or fails when the CPU fallback is off. The provider claims a
+  // graph whole or not at all (Level1MlirPass fuses the entire graph), so no
+  // value inside it can become an input or output of a smaller claim.
+  try {
+    if (std::string tensor =
+            find_bfloat16_data(Ort::ConstGraph{&graph_viewer.get()});
+        !tensor.empty()) {
+      LOG(WARNING) << "The model is not run on the GPU: " << tensor
+                   << " has the type BFLOAT16, which is not supported.";
+      return nullptr;
+    }
+  } catch (const std::exception &e) {
+    // ONNX Runtime can refuse to give out a tensor attribute. The converter
+    // makes the same calls on every node, so no such graph could run, and an
+    // exception must not leave this callback.
+    LOG(WARNING) << "The model is not run on the GPU: its tensors cannot be "
+                    "read: "
+                 << e.what();
     return nullptr;
   }
   // setup API environment

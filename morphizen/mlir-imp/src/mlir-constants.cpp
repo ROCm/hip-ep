@@ -59,6 +59,10 @@ mlir::Type onnxElementTypeToMlirElementType(int element_type,
     // TensorProto_DataType_UINT4 = 21,
     // TensorProto_DataType_INT4 = 22
     //
+    // BFLOAT16: MorphiZenEP::GetCapability refuses a graph with an input, an
+    // output or a constant of this type. What is left are values between two
+    // ops of one claimed graph, and f32 holds those.
+    //
     // NOTE: unmapped types silently fall back to F32 here. This is only safe
     // because every consumer that needs exact bytes re-validates the width
     // downstream: `create_tensor` (mlir-named-attribute.cpp) is the enforcement
