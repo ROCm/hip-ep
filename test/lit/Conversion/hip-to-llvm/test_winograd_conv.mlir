@@ -209,3 +209,258 @@ module {
     return
   }
 }
+
+// -----
+
+module {
+  // fp32: its own entry, without a configuration. No bias or residual: both
+  // pointers are null.
+  // CHECK-LABEL: llvm.func @winograd_f32
+  // CHECK-SAME: (%[[CTX:arg0]]: !llvm.ptr,
+  func.func @winograd_f32(%ctx: !hip.context,
+                          %x: memref<1x16x6x10xf32, 1>,
+                          %w: memref<33x16x3x3xf32, 1>,
+                          %y: memref<1x33x6x10xf32, 1>) {
+    // CHECK-DAG: %[[SLOT:.*]] = llvm.mlir.constant(5 : i32) : i32
+    // CHECK-DAG: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+    // CHECK-DAG: %[[C:.*]] = llvm.mlir.constant(16 : i64) : i64
+    // CHECK-DAG: %[[H:.*]] = llvm.mlir.constant(6 : i64) : i64
+    // CHECK-DAG: %[[W:.*]] = llvm.mlir.constant(10 : i64) : i64
+    // CHECK-DAG: %[[K:.*]] = llvm.mlir.constant(33 : i64) : i64
+    // CHECK-DAG: %[[ALPHA:.*]] = llvm.mlir.constant(1.000000e-01 : f64) : f64
+    // CHECK: llvm.call @wrap_winograd_conv_f32(%[[CTX]], %[[SLOT]], %{{.*}}, %{{.*}}, %[[NULL]], %[[NULL]], %{{.*}}, %{{[^,]*}}, %[[C]], %[[H]], %[[W]], %[[K]], %{{[^,]*}}, %[[ALPHA]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}) : (!llvm.ptr, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64, i64, i64, i64, i64, f64, f64, i64, f64) -> i32
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x6x10xf32, 1>,
+                                memref<33x16x3x3xf32, 1>)
+        outs(%y : memref<1x33x6x10xf32, 1>)
+        {activation = "leaky_relu", alpha = 0.1 : f64,
+         hip.op_state_slot = 5 : i32}
+    return
+  }
+}
+
+// -----
+
+module {
+  // An fp32 residual needs no bias and any K.
+  // CHECK-LABEL: llvm.func @winograd_f32_residual
+  func.func @winograd_f32_residual(%ctx: !hip.context,
+                                   %x: memref<1x16x8x8xf32, 1>,
+                                   %w: memref<33x16x3x3xf32, 1>,
+                                   %r: memref<1x33x8x8xf32, 1>,
+                                   %y: memref<1x33x8x8xf32, 1>) {
+    // CHECK-DAG: %[[NULL:.*]] = llvm.mlir.zero : !llvm.ptr
+    // CHECK-DAG: %[[SCALE:.*]] = llvm.mlir.constant(2.500000e-01 : f64) : f64
+    // CHECK-DAG: %[[PALPHA:.*]] = llvm.mlir.constant(1.250000e-01 : f64) : f64
+    // CHECK: llvm.call @wrap_winograd_conv_f32(%{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[NULL]], %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[SCALE]], %{{[^,]*}}, %[[PALPHA]])
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>,
+                                memref<33x16x3x3xf32, 1>)
+        residual(%r : memref<1x33x8x8xf32, 1>)
+        outs(%y : memref<1x33x8x8xf32, 1>)
+        {activation = "relu", post_scale = 0.25 : f64,
+         post_activation = "leaky_relu", post_alpha = 0.125 : f64}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_batch(%ctx: !hip.context, %x: memref<2x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<2x32x8x8xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<2x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<2x32x8x8xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_channels(%ctx: !hip.context, %x: memref<1x12x8x8xf32, 1>,
+                    %w: memref<32x12x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x12x8x8xf32, 1>, memref<32x12x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_odd(%ctx: !hip.context, %x: memref<1x16x8x9xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x9xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x9xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x9xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_narrow(%ctx: !hip.context, %x: memref<1x16x8x2xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x2xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x2xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x2xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+// H * W = 2^27, the first size past the limit.
+module {
+  func.func @winograd_f32_image(%ctx: !hip.context, %x: memref<1x8x8192x16384xf32, 1>,
+                    %w: memref<8x8x3x3xf32, 1>, %y: memref<1x8x8192x16384xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x8x8192x16384xf32, 1>, memref<8x8x3x3xf32, 1>)
+        outs(%y : memref<1x8x8192x16384xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+// H * W = 2^64 does not fit in int64.
+module {
+  func.func @winograd_f32_image_overflow(%ctx: !hip.context, %x: memref<1x8x4294967296x4294967296xf32, 1>,
+                    %w: memref<8x8x3x3xf32, 1>, %y: memref<1x8x4294967296x4294967296xf32, 1>) {
+    // expected-error @+1 {{requires N = 1, C % 8 == 0, even H and W, W >= 4 and H * W < 2^27 for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x8x4294967296x4294967296xf32, 1>, memref<8x8x3x3xf32, 1>)
+        outs(%y : memref<1x8x4294967296x4294967296xf32, 1>)
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_waves(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {waves = 4 : i64}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_guard(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {input_guard_bytes = 16 : i64}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_fold(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {fold_at_end = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_full(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {full_transform = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_class(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {shape_class = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_odd_class(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {odd_class = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_input_nhwc(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {input_nhwc = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_output_nhwc(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {output_nhwc = true}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_f32_view(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf32, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{has no configuration, guard, layout or view attributes for f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf32, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+        {input_view = "up2"}
+    return
+  }
+}
+
+// -----
+
+module {
+  func.func @winograd_mixed_types(%ctx: !hip.context, %x: memref<1x16x8x8xf32, 1>,
+                    %w: memref<32x16x3x3xf16, 1>, %y: memref<1x32x8x8xf32, 1>) {
+    // expected-error @+1 {{requires input, weights and output of one element type, f16 or f32}}
+    hip.winograd_conv(%ctx) ins(%x, %w : memref<1x16x8x8xf32, 1>, memref<32x16x3x3xf16, 1>)
+        outs(%y : memref<1x32x8x8xf32, 1>)
+    return
+  }
+}

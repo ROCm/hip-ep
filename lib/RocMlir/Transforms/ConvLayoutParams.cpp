@@ -18,6 +18,11 @@
 #include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Support/MathExtras.h>
+
+#include <algorithm>
+#include <array>
+#include <utility>
 
 using namespace mlir::hip;
 
@@ -127,6 +132,134 @@ ClauseList winogradLoadGfx1151() {
 // waves win on nearly every shape, eight when N * C * K is about 1.5M and up.
 constexpr int64_t kEightWaveWorkGfx1151 = 1500000;
 
+// fp32: the part of the list that gfx1151, gfx1200 and gfx1201 share, small
+// images and few channels. 132 grid shapes on gfx1201 and gfx1151 and 70 on
+// gfx1200, single convs with a bias and a LeakyRelu; a ratio is the
+// kernel-trace time of the Winograd kernel over that of the fully tuned
+// channels-first rocMLIR conv, on gfx1201 where no GPU is named. An image of
+// few tiles or filters gives only a few WGPs a group. gfx1201 has the most
+// WGPs, so it needs the largest images; the two others win a few shapes more.
+std::vector<Clause> smallF32() {
+  return {
+      // 16 channels win little or lose: 1.09 at 16x16@380x390, 1.02 at
+      // 64x8@128x130, 0.90 at 32x16@128x128 and 16x64@250x260; 24x24 wins (0.68
+      // at 250x260, 0.80 at 64x64).
+      {{below(F::MinC, 24)}, V::Direct},
+      // 1.25 at 256x256@8x8 and 1.00 at 512x256@8x8 (16 tiles). Larger filters
+      // win there (0.88 at 256x512@8x8, 0.54 at 1024x1024@8x8): few points.
+      {{below(F::Tiles, 20)}, V::Direct},
+      // 1.22 at 64x64@10x12, 0.99 at 192x192@10x12, 0.93 at 256x256@10x10; 0.74
+      // at 384x384@10x10.
+      {{atMost(F::Tiles, 32), atMost(F::Filter, 1 << 17)}, V::Direct},
+      // 1.55 at 96x96@16x16, 1.19 at 128x128@12x12, 1.18 at 128x128@14x16; 0.85
+      // at 256x256@12x12.
+      {{atMost(F::Tiles, 64), below(F::Filter, 1 << 16)}, V::Direct},
+      // 1.36 at 48x48@20x20, 1.04 at 96x96@24x24, 1.02 at 64x64@24x24; 0.82 at
+      // 128x128@18x18.
+      {{atMost(F::Tiles, 144), below(F::Filter, 1 << 14)}, V::Direct},
+      // 1.67 at 32x32@28x28, 1.20 at 32x32@34x34, 1.07 at 64x32@40x40; 0.63 at
+      // 64x64@34x34, 0.92 at 32x32@46x50.
+      {{atMost(F::Tiles, 400), below(F::Filter, 1 << 12)}, V::Direct},
+      // Not measured: larger filters.
+      {{above(F::Filter, 1536 * 1536)}, V::Direct},
+  };
+}
+
+// gfx1151, fp32. Every shape it admits won: 0.38 to 0.89 on 90 grid shapes.
+ClauseList gateF32Gfx1151() {
+  std::vector<Clause> clauses = smallF32();
+  // Each group of tiles reads the whole filter store (64 bytes per filter). A
+  // store far above the last cache (32 MB) is read from memory each time: 1.45
+  // at 960x1536@34x34 and 1.34 at 1536x1536@34x34, 0.75 at 1536x1536@16x18.
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 72)}, V::Direct});
+  // 1.29 at 1024x1024@96x100, 0.67 at 1024x1024@48x48; 0.86 at 768x768@250x260
+  // and 0.60 at 768x768@150x160.
+  clauses.push_back(
+      {{above(F::Filter, 768 * 768), above(F::Tiles, 576)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
+// gfx1201, fp32. Every shape it admits won: 0.32 to 0.93 on 95 grid shapes.
+ClauseList gateF32Gfx1201() {
+  std::vector<Clause> clauses = smallF32();
+  // The bounds of smallF32 lie on shapes that lose here (1.07 at 64x32@40x40;
+  // 1.02 at 64x64@24x24, 1.04 at 96x96@24x24). Nothing was measured up to the
+  // next points, which win: 0.92 at 32x32@46x50 (575 tiles) and 0.63 at
+  // 64x64@34x34 (289 tiles).
+  clauses.push_back(
+      {{below(F::Tiles, 575), below(F::Filter, 1 << 12)}, V::Direct});
+  clauses.push_back(
+      {{below(F::Tiles, 289), below(F::Filter, 1 << 14)}, V::Direct});
+  // Not measured: a filter above 1024x1024 on a larger image than 70x90 (0.80
+  // at 960x1536@70x90, 0.60 at 1024x1024@150x160).
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 1575)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
+// gfx1200, fp32. Every shape it admits won: 0.35 to 0.85 on 40 grid shapes.
+ClauseList gateF32Gfx1200() {
+  std::vector<Clause> clauses = smallF32();
+  // Each group of tiles reads the whole filter store (64 bytes per filter), and
+  // the last cache of this GPU is half as large as that of gfx1201: 1.22 and
+  // 1.24 at 1024x1024@96x100 and @150x160, 1.21 at 960x1536@70x90 (0.58, 0.60
+  // and 0.80 on gfx1201). 0.72 and 0.73 at 768x768@150x160 and @250x260; up to
+  // 34x34 the large filters win (0.74 at 960x1536, 0.85 at 1536x1536).
+  clauses.push_back(
+      {{above(F::Filter, 768 * 768), above(F::Tiles, 289)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
+// The fp32 clauses that gfx1152 and gfx1170 share (small GPUs on system
+// memory). The ratios are session times with the copies of the input and
+// output, which are the same with both kernels, so a kernel ratio is further
+// from 1. Few WGPs are full with few groups of tiles, so Winograd wins on
+// smaller images than on the larger GPUs (0.51 at 96x96@24x24, 0.75 at
+// 256x256@8x8 on gfx1152).
+std::vector<Clause> smallGpuF32() {
+  return {
+      // 1.08 and 1.19 at 32x16@128x128 (gfx1152, gfx1170); 0.91 and 0.94 at
+      // 16x64@250x260.
+      {{below(F::MinC, 24)}, V::Direct},
+      // Not measured.
+      {{below(F::Tiles, 12)}, V::Direct},
+      // Not measured: 0.75 at 256x256@8x8 and at 96x96@12x12 (36 tiles).
+      {{below(F::Tiles, 36), below(F::Filter, 1 << 16)}, V::Direct},
+      // 1.06 and 1.10 at 32x32@16x16; 0.89 at 32x64@24x24.
+      {{atMost(F::Tiles, 144), below(F::Filter, 1 << 12)}, V::Direct},
+      // gfx1152: 1.05 at 192x192@380x390, 0.93 at 192x192@150x160; 0.69 at
+      // 96x96@500x520. Held-out: 1.06 at 160x160@296x324, 1.30 at
+      // 32x512@220x158. Not measured on the grid of gfx1170.
+      {{above(F::Tiles, 6000), above(F::MaxC, 96)}, V::Direct},
+      // Not measured: larger filters.
+      {{above(F::Filter, 1536 * 1536)}, V::Direct},
+  };
+}
+
+// gfx1152, fp32. Every shape it admits won: 0.51 to 0.93 on 36 grid shapes.
+ClauseList gateF32Gfx1152() {
+  std::vector<Clause> clauses = smallGpuF32();
+  // Not measured: a filter above 1024x1024 on a larger image than 34x34 (0.71
+  // at 1536x1536@34x34, 0.87 at 1024x1024@96x100).
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 289)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
+// gfx1170, fp32. 0.59 to 0.97 on the 33 grid shapes it admits. Equal runs
+// differ by more than 10% there (a prototype), so a ratio near 1 says little.
+ClauseList gateF32Gfx1170() {
+  std::vector<Clause> clauses = smallGpuF32();
+  // Not measured: large filters on larger images than 1536x1536@16x18 (0.65)
+  // and 512x512@70x90 (0.85).
+  clauses.push_back(
+      {{above(F::Filter, 1 << 20), above(F::Tiles, 72)}, V::Direct});
+  clauses.push_back(
+      {{above(F::Filter, 1 << 18), above(F::Tiles, 1575)}, V::Direct});
+  return {clauses, V::Winograd};
+}
+
 // gfx1201, 66 shapes x 5 forms (two sweeps of the same grid family; the
 // second one added the points that place the bounds below). The gate of a
 // conv that stays channels-first when the layout is on, and, through the
@@ -232,12 +365,20 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx1151.wLoad = winogradLoadGfx1151();
   gfx1151.loadBehindWinograd = true;
   gfx1151.eightWaveWork = kEightWaveWorkGfx1151;
+  // On by default: of 223 whole models with such convs, one was slower by more
+  // than 3%, for direct convs without a tuned row.
+  gfx1151.gateF32 = gateF32Gfx1151();
+  // 48 and 24 filters pad by a third and win (0.55 to 0.85 above the bound of
+  // the small images).
+  gfx1151.f32MaxRowPadding = {4, 3};
+  gfx1151.fitF32 = "20270102";
+  gfx1151.winogradF32DefaultOn = true;
   table.push_back(std::move(gfx1151));
 
-  // The gfx120x family (gfx1200 and gfx1201). Fitted on gfx1201; gfx1200
-  // took the same values and validated them (numeric suites and whole
-  // models, none slower by more than 2%). Other gfx12 parts (gfx125x) are
-  // not in the family and take the set "none" until they are measured.
+  // The gfx120x family (gfx1201, and gfx1200 but for the fp32 gate). Fitted on
+  // gfx1201; gfx1200 took the same values and validated them (numeric suites
+  // and whole models, none slower by more than 2%). Other gfx12 parts (gfx125x)
+  // are not in the family and take the set "none" until they are measured.
   ConvLayoutParams gfx120x;
   gfx120x.key = "gfx120x";
   gfx120x.fit = "20261220";
@@ -259,6 +400,20 @@ std::vector<ConvLayoutParams> buildTable() {
   gfx120x.loadBehindWinograd = false;
   // Not fitted on the family: the gfx1151 value.
   gfx120x.eightWaveWork = kEightWaveWorkGfx1151;
+  // On by default: of 223 whole models with such convs on gfx1201 and 222 on
+  // gfx1200, none was slower by more than 3%. 48 and 24 filters pad by a third
+  // and win (0.52 to 0.78 above the bound of the small images).
+  gfx120x.gateF32 = gateF32Gfx1201();
+  gfx120x.f32MaxRowPadding = {4, 3};
+  gfx120x.fitF32 = "20270102n";
+  gfx120x.winogradF32DefaultOn = true;
+  // gfx1200: the values of the family but for the fp32 gate.
+  ConvLayoutParams gfx1200 = gfx120x;
+  gfx1200.key = "gfx1200";
+  gfx1200.family = gfx120x.key;
+  gfx1200.gateF32 = gateF32Gfx1200();
+  gfx1200.fitF32 = "20270102s";
+  table.push_back(std::move(gfx1200));
   table.push_back(std::move(gfx120x));
 
   // The layout without Winograd, for gfx1150, gfx1152, gfx1153 and gfx117x
@@ -269,30 +424,53 @@ std::vector<ConvLayoutParams> buildTable() {
   // same on every arch, so the layout needs no other value here. Winograd
   // stays off by default. On gfx1150, gfx1152 and gfx1153 the Winograd
   // instances spill on the smaller register file, so the kernels are not
-  // built for them (winogradKernelSupportsArch) and the Winograd values are
-  // never read. On gfx117x the instances exist, but the gfx12 Winograd rules
-  // measured slower than the layout alone; HIPDNN_EP_WINOGRAD=1 still turns
-  // Winograd on, with the channels-first gate and the general form of the
+  // built for them (winogradKernelSupportsArch) and the fp16 Winograd values
+  // are never read. On gfx117x the instances exist, but the gfx12 Winograd
+  // rules measured slower than the layout alone; HIPDNN_EP_WINOGRAD=1 still
+  // turns Winograd on, with the channels-first gate and the general form of the
   // set "none". A gfx117x fit is pending.
   ConvLayoutParams layoutOnly = buildNone();
   layoutOnly.key = "layout-only";
   layoutOnly.fit = "20261221";
   layoutOnly.layoutDefaultOn = true;
+  // PROVISIONAL and opt-in: the fp32 values of gfx1151. The fp32 kernel needs
+  // no WMMA and runs on all of these archs. Only gfx1152 and gfx1170 were
+  // measured; they have the two sets below. This list admits four shapes that
+  // lose on gfx1152: 1.05 to 1.30 on large images with many channels.
+  layoutOnly.gateF32 = gateF32Gfx1151();
+  layoutOnly.f32MaxRowPadding = {4, 3};
+  layoutOnly.fitF32 = "20270102p";
+  // gfx1152 and gfx1170: the values of layout-only but for the fp32 gate. 48
+  // filters pad by a third: 0.79 and 0.79 at 48x48@96x96 (gfx1152, gfx1170),
+  // 0.81 and 0.97 at 64x48@150x160.
+  ConvLayoutParams gfx1152 = layoutOnly;
+  gfx1152.key = "gfx1152";
+  gfx1152.family = layoutOnly.key;
+  gfx1152.gateF32 = gateF32Gfx1152();
+  gfx1152.fitF32 = "20270102k";
+  ConvLayoutParams gfx1170 = layoutOnly;
+  gfx1170.key = "gfx1170";
+  gfx1170.family = layoutOnly.key;
+  gfx1170.gateF32 = gateF32Gfx1170();
+  gfx1170.fitF32 = "20270102q";
+  table.push_back(std::move(gfx1152));
+  table.push_back(std::move(gfx1170));
   table.push_back(std::move(layoutOnly));
   return table;
 }
 
 // Archs that take the set of another key, tried after their full name:
-// gfx1150, gfx1152, gfx1153 (not gfx1151) and gfx117x (gfx1170-gfx1172; not
-// the other gfx11 parts) take the layout-only set.
+// gfx1150, gfx1153 (not gfx1151), gfx1171 and gfx1172 (not the other gfx11
+// parts) take the layout-only set. gfx1152 and gfx1170 have sets of their own,
+// with the same values but for the fp32 gate.
 struct SetAlias {
   llvm::StringLiteral arch;
   llvm::StringLiteral key;
 };
-constexpr SetAlias kSetAliases[] = {
-    {"gfx1150", "layout-only"}, {"gfx1152", "layout-only"},
-    {"gfx1153", "layout-only"}, {"gfx1170", "layout-only"},
-    {"gfx1171", "layout-only"}, {"gfx1172", "layout-only"}};
+constexpr SetAlias kSetAliases[] = {{"gfx1150", "layout-only"},
+                                    {"gfx1153", "layout-only"},
+                                    {"gfx1171", "layout-only"},
+                                    {"gfx1172", "layout-only"}};
 
 } // namespace
 
@@ -353,6 +531,50 @@ bool mlir::hip::winogradGate(const ConvLayoutParams &params,
         entry.shape.width == shape.width)
       return entry.winograd;
   return verdict == ClauseVerdict::Winograd;
+}
+
+// The K rows of a work group (hip_winograd_f32_k_rows in the kernel library):
+// the block of 64, 80 or 32 rows with the least time for the padded rows, by
+// the time per padded row and tile (64 rows: 100).
+static int64_t f32GroupRows(int64_t k) {
+  constexpr std::array<std::pair<int64_t, int64_t>, 3> kRowsAndCost = {
+      {{64, 100}, {80, 118}, {32, 123}}};
+  return std::min_element(kRowsAndCost.begin(), kRowsAndCost.end(),
+                          [&](const auto &a, const auto &b) {
+                            return llvm::alignTo(k, a.first) * a.second <
+                                   llvm::alignTo(k, b.first) * b.second;
+                          })
+      ->first;
+}
+
+int64_t mlir::hip::winogradF32StoreRows(int64_t k) {
+  return llvm::alignTo(k, f32GroupRows(k));
+}
+
+int64_t mlir::hip::winogradF32StoreBytes(int64_t c, int64_t k) {
+  // 16 fp32 values per (K row, C).
+  return 64 * winogradF32StoreRows(k) * c;
+}
+
+int64_t mlir::hip::winogradF32PaddedTiles(const ConvShape &shape) {
+  // hip_winograd_f32_tiles and _tile_groups in the kernel library: the tiles of
+  // the image are one list, and a group takes the next 24 (80 K rows) or
+  // 2048 / rows of it.
+  const int64_t rows = f32GroupRows(shape.outC);
+  return static_cast<int64_t>(llvm::alignTo(
+      convFeature(shape, ConvFeature::Tiles), rows == 80 ? 24 : 2048 / rows));
+}
+
+bool mlir::hip::winogradF32RowPaddingFits(const ConvLayoutParams &params,
+                                          int64_t k) {
+  return params.f32MaxRowPadding.den * winogradF32StoreRows(k) <=
+         params.f32MaxRowPadding.num * k;
+}
+
+bool mlir::hip::winogradGateF32(const ConvLayoutParams &params,
+                                const ConvShape &shape) {
+  return params.gateF32 && winogradF32RowPaddingFits(params, shape.outC) &&
+         evalClauseList(*params.gateF32, shape) == ClauseVerdict::Winograd;
 }
 
 int64_t mlir::hip::winogradWaves(const ConvLayoutParams &params, int64_t n,

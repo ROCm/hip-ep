@@ -1277,6 +1277,59 @@ static bool isTosaExpressibleCompare(CompareOpTy op) {
   return true;
 }
 
+// The importer types ONNX BOOL as ui8 (one byte, 0 or 1), so an imported
+// comparison or logical op gives ui8 and not i1. These forms compute the i1
+// predicate and widen it to the byte; ByteBoolConverter lowers exactly what
+// this accepts. rocMLIR loads no 64-bit integer, constants included, so such
+// an operand is refused.
+static bool isTosaExpressibleByteBool(Operation *op) {
+  if (op->getNumResults() != 1)
+    return false;
+  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!resultType || !resultType.hasStaticShape() ||
+      !resultType.getElementType().isUnsignedInteger(8))
+    return false;
+  auto isValue = [](Type element) {
+    return isTosaExpressibleCompareOperand(element) && !element.isInteger(64);
+  };
+  auto isCompare = [&](Value lhs, Value rhs) {
+    Type left = getElementTypeOrSelf(lhs.getType());
+    Type right = getElementTypeOrSelf(rhs.getType());
+    // The fusion views a ui8 kernel argument that is also a Where condition as
+    // i8, so an equal can have one i8 and one ui8 side. Next to a ui8, an i8
+    // is such a view. A less has an order, so it takes no such pair.
+    bool sameType = left == right || (isa<EqualOp>(op) && left.isInteger(8) &&
+                                      right.isInteger(8));
+    return sameType && isValue(left) &&
+           isBroadcastableOperandOf(lhs, left, resultType) &&
+           isBroadcastableOperandOf(rhs, right, resultType);
+  };
+  auto isMask = [&](Value value) {
+    Type element = getElementTypeOrSelf(value.getType());
+    return (element.isInteger(8) || element.isInteger(1)) &&
+           isBroadcastableOperandOf(value, element, resultType);
+  };
+  if (auto equal = dyn_cast<EqualOp>(op))
+    return isCompare(equal.getLhs(), equal.getRhs());
+  if (auto less = dyn_cast<LessOp>(op))
+    return isCompare(less.getLhs(), less.getRhs());
+  if (auto andOp = dyn_cast<AndOp>(op))
+    return isMask(andOp.getLhs()) && isMask(andOp.getRhs());
+  if (auto orOp = dyn_cast<OrOp>(op))
+    return isMask(orOp.getLhs()) && isMask(orOp.getRhs());
+  if (auto notOp = dyn_cast<NotOp>(op))
+    return isMask(notOp.getX()) &&
+           cast<ShapedType>(notOp.getX().getType()).getShape() ==
+               resultType.getShape();
+  if (auto cast = dyn_cast<CastOp>(op)) {
+    auto inputType = dyn_cast<RankedTensorType>(cast.getInput().getType());
+    return cast.getTo() == 9 && inputType &&
+           inputType.getShape() == resultType.getShape() &&
+           isValue(inputType.getElementType());
+  }
+  return false;
+}
+
 // ONNX Sign covers floats and signed integers. i1 is excluded because -1 is
 // not representable in it, and unsigned is excluded for want of an ordering.
 // SignConverter additionally requires the input type to equal the result type
@@ -1499,7 +1552,20 @@ struct UnaryConverter final : public OpConversionPattern<HipOpTy> {
       return rewriter.notifyMatchFailure(op, "tosa op requires a float tensor");
 
     // tosa.negate takes zero-point operands, but its quant-info builder
-    // materializes them from this same (result type, input) signature.
+    // materializes them from this same (result type, input) signature. They
+    // have the type tensor<1xT>, which the elementwise pipeline of rocMLIR
+    // broadcasts to an input of the same rank, and the verifier then refuses
+    // them. So a rank-1 input is negated as 1xN.
+    if constexpr (std::is_same_v<HipOpTy, NegOp>) {
+      if (resultType.getRank() == 1) {
+        int64_t size = resultType.getDimSize(0);
+        Value matrix = reshapeTo(adaptor.getX(), {1, size}, rewriter);
+        Value negated =
+            TosaOpTy::create(rewriter, op.getLoc(), matrix.getType(), matrix);
+        rewriter.replaceOp(op, reshapeTo(negated, {size}, rewriter));
+        return success();
+      }
+    }
     rewriter.replaceOpWithNewOp<TosaOpTy>(op, resultType, adaptor.getX());
     return success();
   }
@@ -2155,6 +2221,99 @@ struct WhereConverter final : public OpConversionPattern<WhereOp> {
       return rewriter.notifyMatchFailure(op, "operands not tosa-broadcastable");
 
     rewriter.replaceOpWithNewOp<tosa::SelectOp>(op, resultType, cond, x, y);
+    return success();
+  }
+};
+
+// The ops of isTosaExpressibleByteBool:
+//
+//   %y = hip.less ins(%a, %b : tensor<4xf32>, tensor<4xf32>) -> tensor<4xui8>
+//
+// becomes
+//
+//   %p = tosa.greater %b, %a : tensor<4xi1>
+//   %y = tosa.custom "unsigned_cast" %p : tensor<4xui8>
+//
+// A mask operand counts as true where it is not zero, as in WhereConverter,
+// and so does the input of a cast to BOOL (a NaN is true).
+template <typename HipOpTy>
+struct ByteBoolConverter final : public OpConversionPattern<HipOpTy> {
+  using OpConversionPattern<HipOpTy>::OpConversionPattern;
+  using OpAdaptor = typename OpConversionPattern<HipOpTy>::OpAdaptor;
+
+  LogicalResult
+  matchAndRewrite(HipOpTy op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isTosaExpressibleByteBool(op))
+      return rewriter.notifyMatchFailure(op, "not a byte-bool form");
+    Location loc = op.getLoc();
+    auto resultType = cast<RankedTensorType>(op.getResult(0).getType());
+    auto maskType = resultType.clone(rewriter.getI1Type());
+    auto invert = [&](Value mask) -> Value {
+      auto type = cast<RankedTensorType>(mask.getType());
+      Value ones = tosa::ConstOp::create(
+          rewriter, loc, type,
+          DenseElementsAttr::get(type, rewriter.getBoolAttr(true)));
+      return tosa::BitwiseXorOp::create(rewriter, loc, type, mask, ones);
+    };
+    auto isFalse = [&](Value value) -> Value {
+      auto type = cast<RankedTensorType>(value.getType());
+      if (type.getElementType().isInteger(1))
+        return invert(value);
+      Value zero = tosa::ConstOp::create(
+          rewriter, loc, type,
+          DenseElementsAttr::get(type,
+                                 rewriter.getZeroAttr(type.getElementType())));
+      return tosa::EqualOp::create(
+          rewriter, loc, type.clone(rewriter.getI1Type()), value, zero);
+    };
+    auto isTrue = [&](Value value) -> Value {
+      if (getElementTypeOrSelf(value.getType()).isInteger(1))
+        return value;
+      return invert(isFalse(value));
+    };
+
+    Value mask;
+    if constexpr (std::is_same_v<HipOpTy, NotOp>) {
+      mask = isFalse(adaptor.getX());
+    } else if constexpr (std::is_same_v<HipOpTy, CastOp>) {
+      mask = isTrue(adaptor.getInput());
+    } else {
+      Value lhs = adaptor.getLhs();
+      Value rhs = adaptor.getRhs();
+      if (failed(tosa::EqualizeRanks(rewriter, loc, lhs, rhs)))
+        return rewriter.notifyMatchFailure(op, "ranks not equalizable");
+      if constexpr (std::is_same_v<HipOpTy, AndOp>) {
+        mask = tosa::BitwiseAndOp::create(rewriter, loc, maskType, isTrue(lhs),
+                                          isTrue(rhs));
+      } else if constexpr (std::is_same_v<HipOpTy, OrOp>) {
+        mask = tosa::BitwiseOrOp::create(rewriter, loc, maskType, isTrue(lhs),
+                                         isTrue(rhs));
+      } else {
+        // As in ComparisonConverter, an unsigned value compares in i32. The
+        // i8 view of a ui8 widens without a sign too, which emitTosaCast
+        // would not do.
+        if (getElementTypeOrSelf(lhs.getType()).isUnsignedInteger() ||
+            getElementTypeOrSelf(rhs.getType()).isUnsignedInteger()) {
+          auto widen = [&](Value value) -> Value {
+            Type type = cast<RankedTensorType>(value.getType())
+                            .clone(rewriter.getI32Type());
+            return tosa::CustomOp::create(rewriter, loc, type,
+                                          kRockUnsignedCast,
+                                          kRockCustomOpDomain, "", value)
+                .getResult(0);
+          };
+          lhs = widen(lhs);
+          rhs = widen(rhs);
+        }
+        if constexpr (std::is_same_v<HipOpTy, LessOp>)
+          mask = tosa::GreaterOp::create(rewriter, loc, maskType, rhs, lhs);
+        else
+          mask = tosa::EqualOp::create(rewriter, loc, maskType, lhs, rhs);
+      }
+    }
+    rewriter.replaceOp(
+        op, emitTosaCast(rewriter, loc, mask, resultType.getElementType()));
     return success();
   }
 };
@@ -8591,22 +8750,27 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
     conversion.addDynamicallyLegalOp<CumSumOp>(
         [](CumSumOp op) { return !isTosaExpressibleCumSum(op); });
     // The comparison, logical and sign ops are claimed by element type rather
-    // than outright, so a boolean carried as ui8 or an unsigned comparison --
-    // both of which OnnxToHip produces and the runtime lowering handles --
-    // stays a hip op instead of failing this pass. See
-    // isTosaExpressibleCompareOperand above.
-    conversion.addDynamicallyLegalOp<EqualOp>(
-        [](EqualOp op) { return !isTosaExpressibleCompare(op); });
-    conversion.addDynamicallyLegalOp<LessOp>(
-        [](LessOp op) { return !isTosaExpressibleCompare(op); });
+    // than outright, so an unsigned comparison that TOSA cannot carry stays a
+    // hip op instead of failing this pass. See isTosaExpressibleCompareOperand
+    // and isTosaExpressibleByteBool above.
+    conversion.addDynamicallyLegalOp<EqualOp>([](EqualOp op) {
+      return !isTosaExpressibleByteBool(op) && !isTosaExpressibleCompare(op);
+    });
+    conversion.addDynamicallyLegalOp<LessOp>([](LessOp op) {
+      return !isTosaExpressibleByteBool(op) && !isTosaExpressibleCompare(op);
+    });
     conversion.addDynamicallyLegalOp<AndOp>([](AndOp op) {
-      return !isTosaExpressibleLogical(op, {op.getLhs(), op.getRhs()});
+      return !isTosaExpressibleByteBool(op) &&
+             !isTosaExpressibleLogical(op, {op.getLhs(), op.getRhs()});
     });
     conversion.addDynamicallyLegalOp<OrOp>([](OrOp op) {
-      return !isTosaExpressibleLogical(op, {op.getLhs(), op.getRhs()});
+      return !isTosaExpressibleByteBool(op) &&
+             !isTosaExpressibleLogical(op, {op.getLhs(), op.getRhs()});
     });
-    conversion.addDynamicallyLegalOp<NotOp>(
-        [](NotOp op) { return !isTosaExpressibleLogical(op, {op.getX()}); });
+    conversion.addDynamicallyLegalOp<NotOp>([](NotOp op) {
+      return !isTosaExpressibleByteBool(op) &&
+             !isTosaExpressibleLogical(op, {op.getX()});
+    });
     conversion.addDynamicallyLegalOp<SignOp>(
         [](SignOp op) { return !isTosaExpressibleSign(op); });
     // The four reductions this pass added are claimed by element type and
@@ -8708,7 +8872,9 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         // lowering, and on i1 the two coincide.
         BinaryConverter<AndOp, tosa::BitwiseAndOp, /*BoolOnly=*/true>,
         BinaryConverter<OrOp, tosa::BitwiseOrOp, /*BoolOnly=*/true>,
-        ComparisonConverter<EqualOp, tosa::EqualOp>,
+        ByteBoolConverter<EqualOp>, ByteBoolConverter<LessOp>,
+        ByteBoolConverter<AndOp>, ByteBoolConverter<OrOp>,
+        ByteBoolConverter<NotOp>, ComparisonConverter<EqualOp, tosa::EqualOp>,
         // TOSA has no `less`, so the operands are swapped into a greater.
         ComparisonConverter<LessOp, tosa::GreaterOp, /*SwapOperands=*/true>,
         UnaryConverter<AbsOp, tosa::AbsOp>,
@@ -8744,6 +8910,8 @@ class HipToTosaPass : public impl::ConvertHipToTosaPassBase<HipToTosaPass> {
         LoopConverter, RmsNormConverter, LayerNormConverter,
         InstanceNormConverter, SkipRmsNormConverter, GlobalPoolConverter,
         PoolConverter>(ctx);
+    // Before CastConverter, which casts by value.
+    patterns.add<ByteBoolConverter<CastOp>>(ctx, /*benefit=*/2);
     populateAttentionToTosaPatterns(patterns);
 
     if (failed(applyPartialConversion(funcOp, conversion, std::move(patterns))))
@@ -9029,6 +9197,10 @@ bool isTosaLowerableInKernel(Operation *op) {
            broadcasts(where.getX()) && broadcasts(where.getY());
   }
   return false;
+}
+
+bool isTosaLowerableByteBool(Operation *op) {
+  return isTosaExpressibleByteBool(op);
 }
 
 } // namespace mlir::hip

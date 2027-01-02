@@ -32,6 +32,9 @@ struct RocMlirFusionExtraOptions {
   /// Their channels-last-gate: the channels-last layout is on, so the gate
   /// reads the set's lists for that layout.
   bool winogradChannelsLastGate = false;
+  /// hip-winograd-conv's f32: fp32 convs are candidates, with or without the
+  /// fp16 ones (addRocMlirFusionPasses' `winograd`).
+  bool winogradF32 = false;
   /// The structural conv merges of ConvFusion.h: hip-merge-conv-add, and
   /// the shared-reader members of hip-rocmlir-merge-sibling-anchors.
   /// hip-split-conv-over-concat then runs last whatever `concatSplit` says,
@@ -53,9 +56,10 @@ struct RocMlirFusionExtraOptions {
 /// the attention anchors under attentionOptions (the target facts and
 /// `force`; its `report` is set from reportPath). Every caller
 /// builds the fusion through this function so that the pass order and the
-/// options stay the same across tools. With `winograd`, hip-winograd-conv runs
-/// after the sibling merge and takes the convs that the shape rule gates in
-/// before the anchor fusion.
+/// options stay the same across tools. With `winograd` (fp16 convs) or
+/// `extra.winogradF32` (fp32 convs), hip-winograd-conv runs after the sibling
+/// merge and takes the convs that the shape rule gates in before the anchor
+/// fusion.
 /// A positive `channelsLast.minSpatial` adds hip-rocmlir-channels-last after
 /// the anchor fusion, before the merge of duplicate kernels; the default (0)
 /// builds the module without it.

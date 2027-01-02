@@ -134,7 +134,7 @@ the same reason, and `HIPDNN_EP_ROCMLIR_FORCE_ATTENTION` (without the former)
 a `+force-attention` suffix. Which attentions in pieces the fusion declines
 otherwise follows from the arch and the `+cu=<n>` count, which the value
 already holds. Winograd convolutions add `+winograd` and the parameter set
-their rules read, `+lp=<key>.<fit>`; the channels-last layout adds
+their rules read, `+lp=<key>.<fit>`, and with fp32 convs `+wf32=<fit>`; the channels-last layout adds
 `+cl=force:<n>` (`<n>` is its smallest height x width). Both follow
 `HIPDNN_EP_WINOGRAD` and `HIPDNN_EP_ROCMLIR_CHANNELS_LAST`, and when a
 variable is unset the default of the arch's parameter set

@@ -209,11 +209,12 @@ void dumpModuleText(mlir::ModuleOp module, llvm::StringRef label,
 #endif
 
 #ifdef ENABLE_ROCMLIRTRITON
-// The Winograd kernels exist for gfx1151, gfx117x and the gfx12 family only
-// (winogradKernelSupportsArch).
-// HIPDNN_EP_WINOGRAD unset: on where the arch's parameter set says so
-// (winogradDefaultOn, ConvLayoutParams.h); 0 / off: off; anything else: on
-// wherever the kernels exist.
+// The fp16 Winograd kernels exist for gfx1151, gfx117x and the gfx12 family
+// only (winogradKernelSupportsArch), the fp32 one for gfx115x, gfx117x and
+// gfx120x (winogradF32KernelSupportsArch). HIPDNN_EP_WINOGRAD unset: on where
+// the arch's parameter set says so (winogradDefaultOn, ConvLayoutParams.h); 0 /
+// off: off; anything else: on wherever the kernels exist. One switch for fp16
+// and fp32: each type has its own default in the set, and its own kernels.
 // HIPDNN_EP_ROCMLIR_CHANNELS_LAST for this compile.
 mlir::hip::RocMlirChannelsLastSetting
 channelsLastSetting(llvm::StringRef arch) {
@@ -240,14 +241,20 @@ struct LayoutFeatures {
   // The parameter set of the arch (ConvLayoutParams.h): its key and its fit.
   // The Winograd gate, the Winograd load and the instance choice read it.
   std::string layoutParams = "none";
+  // The key in the artifact target (ConvLayoutParams::artifactKey).
+  std::string layoutParamsKey = "none";
   std::string layoutParamsFit;
   // The Winograd convs that load a channels-last input, as
   // hip-rocmlir-channels-last's winograd-load option: "params" (the load
   // list of the parameter set) or "off".
   std::string winogradLoad = "off";
-  // Winograd is on: its gate and its instance choice read the parameter set,
-  // with and without the layout.
+  // Winograd is on for fp16 convs: its gate and its instance choice read the
+  // parameter set, with and without the layout.
   bool winograd = false;
+  // Winograd is on for fp32 convs, by the fp32 list of the set (their fit is
+  // winogradF32Fit), with or without fp16 Winograd.
+  bool winogradF32 = false;
+  std::string winogradF32Fit;
   // The layout and Winograd are both on: the Winograd-or-direct gate reads
   // the lists of the parameter set for the channels-last layout.
   bool winogradLayout = false;
@@ -280,18 +287,27 @@ struct LayoutFeatures {
   // fit name the module whenever Winograd is on. The layout alone reads no
   // value of the set.
   std::string tag() const {
-    return winograd ? "+lp=" + layoutParams + "." + layoutParamsFit : "";
+    std::string text =
+        winograd ? "+lp=" + layoutParamsKey + "." + layoutParamsFit : "";
+    // Nothing when it is off, so those artifacts keep their target.
+    if (winogradF32)
+      text += "+wf32=" + winogradF32Fit;
+    return text;
   }
 };
 
-// \p layout: the channels-last layout is on. \p winograd: Winograd is on.
-// \p params: the parameter set of the arch.
-LayoutFeatures layoutFeatures(bool layout, bool winograd,
+// \p layout: the channels-last layout is on. \p winograd: Winograd is on for
+// fp16 convs. \p winogradF32: for fp32 convs. \p params: the parameter set of
+// the arch.
+LayoutFeatures layoutFeatures(bool layout, bool winograd, bool winogradF32,
                               const mlir::hip::ConvLayoutParams &params) {
   LayoutFeatures features;
   features.layoutParams = params.key;
+  features.layoutParamsKey = params.artifactKey();
   features.layoutParamsFit = params.fit;
   features.winograd = winograd;
+  features.winogradF32 = winogradF32;
+  features.winogradF32Fit = params.fitF32;
   features.winogradLayout = layout && winograd;
   const unsigned forms = features.winogradLayout ? params.winogradForms : 0;
   features.winogradStore = forms & mlir::hip::kWinogradFormStore;
@@ -314,6 +330,21 @@ bool winogradRequested(llvm::StringRef arch) {
   std::string value;
   if (!hip_env_lookup("HIPDNN_EP_WINOGRAD", value))
     return mlir::hip::findConvLayoutParams(arch).winogradDefaultOn;
+  return hip_value_is_on(value);
+}
+
+// The same switch for fp32 convs: unset follows the parameter set's fp32
+// default, on is on where the fp32 kernel and its gate exist, also where no
+// fp16 kernel does.
+bool winogradF32Requested(llvm::StringRef arch) {
+  arch = arch.split(':').first;
+  const mlir::hip::ConvLayoutParams &params =
+      mlir::hip::findConvLayoutParams(arch);
+  if (!mlir::hip::winogradF32KernelSupportsArch(arch) || !params.gateF32)
+    return false;
+  std::string value;
+  if (!hip_env_lookup("HIPDNN_EP_WINOGRAD", value))
+    return params.winogradF32DefaultOn;
   return hip_value_is_on(value);
 }
 
@@ -406,6 +437,7 @@ std::string rocMlirArtifactTargetFor(const RocMlirSettings &settings,
       // The parameter set its Winograd parts follow.
       target +=
           layoutFeatures(channelsLast.minSpatial > 0, winogradRequested(arch),
+                         winogradF32Requested(arch),
                          mlir::hip::findConvLayoutParams(arch))
               .tag();
     }
@@ -817,7 +849,7 @@ bool CompilerDriver::runMLIRPasses(
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
       // kernel, to compare the kernels of two fusion pipelines.
-      // The gated fp16 3x3 convs run with the ahead-of-time Winograd
+      // The gated fp16 and fp32 3x3 convs run with the ahead-of-time Winograd
       // F(2x2, 3x3) kernels where the shape rule says they win
       // (HIPDNN_EP_WINOGRAD: unset = the arch's default, 0 = off); see
       // docs/design/winograd-conv.md. The shape rules are the clause lists
@@ -836,7 +868,8 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::RocMlirChannelsLastSetting channelsLast =
           channelsLastSetting(fuseOpts.arch);
       const LayoutFeatures features =
-          layoutFeatures(channelsLast.minSpatial > 0, winograd, layoutParams);
+          layoutFeatures(channelsLast.minSpatial > 0, winograd,
+                         winogradF32Requested(fuseOpts.arch), layoutParams);
       mlir::hip::RocMlirFusionExtraOptions extraOpts;
       extraOpts.winogradViewRead = features.viewReadKinds();
       extraOpts.winogradViewMinSpatial = channelsLast.minSpatial;
@@ -844,6 +877,7 @@ bool CompilerDriver::runMLIRPasses(
       extraOpts.convFusion = features.structural;
       extraOpts.layoutParams = features.layoutParams;
       extraOpts.winogradChannelsLastGate = features.winogradLayout;
+      extraOpts.winogradF32 = features.winogradF32;
       extraOpts.verbose = hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE");
       // KYXC filters: the constant filter of each conv that reads an NHWC
       // tensor is passed OHWI, so rocMLIR loads it in the NHWC input's K order
@@ -874,8 +908,8 @@ bool CompilerDriver::runMLIRPasses(
         return false;
       }
       // The rule picks each conv's instance; the pick is part of the
-      // artifact (its key carries +winograd).
-      if (winograd)
+      // artifact (its key carries +winograd or +wf32).
+      if (winograd || features.winogradF32)
         mlir::hip::assignWinogradConfigs(
             module, layoutParams, features.winogradOddClass,
             hip_env_is_on("HIPDNN_EP_ROCMLIR_VERBOSE") ? &llvm::errs()

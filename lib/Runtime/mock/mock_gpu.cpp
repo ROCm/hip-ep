@@ -570,6 +570,30 @@ int wrap_winograd_conv(RuntimeState *state, int32_t op_state_slot,
   return 0;
 }
 
+int wrap_winograd_conv_f32(RuntimeState *state, int32_t op_state_slot,
+                           const void *input, const void *weights,
+                           const void *bias, const void *residual, void *output,
+                           int64_t N, int64_t C, int64_t H, int64_t W,
+                           int64_t K, int64_t act, double alpha,
+                           double post_scale, int64_t post_act,
+                           double post_alpha) {
+  (void)op_state_slot;
+  (void)input;
+  (void)weights;
+  (void)output;
+  if (!state) {
+    fprintf(stderr, "Invalid state in wrap_winograd_conv_f32\n");
+    return -1;
+  }
+  MOCK_PRINT("[MOCK] wrap_winograd_conv_f32(%lldx%lldx%lldx%lld->%lld, "
+             "bias=%d, residual=%d, act=%lld, alpha=%g, scale=%g, "
+             "post_act=%lld, post_alpha=%g)\n",
+             (long long)N, (long long)C, (long long)H, (long long)W,
+             (long long)K, bias ? 1 : 0, residual ? 1 : 0, (long long)act,
+             alpha, post_scale, (long long)post_act, post_alpha);
+  return 0;
+}
+
 // RocMLIR dispatch (hip.rocmlir). Empty for now: the generated IR builds the
 // kernargs buffer and passes the embedded GPU binary + launch geometry, but
 // this wrapper does not yet load the module or launch the kernel.

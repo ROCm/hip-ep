@@ -50,6 +50,12 @@ bool isTosaLowerableQdq(Operation *op);
 // left as a hip op inside a conv or gemm kernel would fail its compile.
 bool isTosaLowerableInKernel(Operation *op);
 
+// A hip.equal, less, and, or, not or a cast to BOOL with an ONNX BOOL result,
+// which is ui8, and operands of at most 32 bits. Its TOSA form names every
+// unsigned step. Only a kernel without an anchor takes it, so neither
+// isTosaLowerableInKernel nor isSignlessSafeUnderUnsigned accepts it.
+bool isTosaLowerableByteBool(Operation *op);
+
 // True when `op` touches no unsigned integer, or when its TOSA form keeps an
 // unsigned value's meaning after the kernel is relabeled to signless (views,
 // casts, quantize and dequantize, the quantized anchors, a ui8 Where

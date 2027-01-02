@@ -272,6 +272,14 @@ COVERAGE=N` (any leaf, or the top-level aggregator) builds and runs it.
   checks that every compiled instance ran; every case launches twice with
   different input guard values and compares the outputs bitwise, and reports
   the instance the launcher read back.
+- **winograd_conv** (`Xfp32_Wfp32_Yfp32`): 8 fused epilogues (bias `{off,on}`,
+  ReLU, LeakyRelu and three residual tails) x K rows per work group `{64,32,80}`,
+  so every compiled instance runs, on a shape list COVERAGE thins (tier1 = 4
+  shapes, tier2 = 7, tier3 = 12) that covers the smallest shape, C % 16 == 8,
+  partial K and tile blocks and power-of-two rows. Every tier also compares the
+  output bits over every block shape, and runs non-finite values and
+  the launcher's argument contract; tier3 adds a launch of more than 65535 work
+  groups. NaN surrounds every tensor.
 
 A new op's test cpp should follow whichever of the above shapes fit it best:
 if the kernel's dispatch paths are better covered by a small hand-picked

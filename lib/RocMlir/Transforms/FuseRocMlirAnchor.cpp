@@ -907,15 +907,7 @@ private:
       }
       if (isa<DequantizeLinearOp>(op) && !quantized)
         return false;
-      if (splitK && !isSplitKEpilogueOp(op, fromKernel))
-        return false;
-      if (isa<PReluOp>(op) && keepsPReluOutOfEpilogue(anchor))
-        return false;
-      ArrayRef<int64_t> shape =
-          cast<ShapedType>(op.getResult(0).getType()).getShape();
-      if (llvm::any_of(derived, [&](Value v) {
-            return cast<ShapedType>(v.getType()).getShape() != shape;
-          }))
+      if (!anchorTakesEpilogueOp(anchor, op, fromKernel))
         return false;
     }
     if (quantized)
@@ -1398,6 +1390,11 @@ public:
       if (failed(outlinePlan(plan, rewriter, counter)))
         return signalPassFailure();
 
+    // Every anchor has its kernel now, so a module can no longer grow into
+    // one, and the ops with an ONNX BOOL result may enter.
+    if (standaloneElementwise)
+      regroupWithByteBool(block, rewriter);
+
     SmallVector<RocMlirElementwiseOp> leftover(
         block.getOps<RocMlirElementwiseOp>());
     for (RocMlirElementwiseOp module : leftover) {
@@ -1499,47 +1496,14 @@ private:
     return success();
   }
 
-  // A module outlines alone only when it saves a launch. A static reshape is a
-  // free view on the host, so the module needs two other ops, and each op must
-  // lower inside a rocMLIR kernel (isTosaLowerableInKernel, the rule the
-  // grouping uses): a u8 Max or Min, for one, has no HIP kernel to fall back
-  // to. rocMLIR's elementwise pipeline
-  // cannot store a result that only transposes a kernel argument (through
-  // reshapes) next to other results; such a module stays on the host.
   bool outlinesAlone(RocMlirElementwiseOp module) const {
     if (!standaloneElementwise)
       return false;
     Block &body = module.getBody().front();
-    int launches = 0;
-    for (Operation &op : body.without_terminator()) {
-      // rocMLIR would reject the kernel; skip the attempt, since the ops run
-      // as HIP ops either way.
-      if (!isSignlessSafeUnderUnsigned(&op))
-        return false;
-      if (isa<tensor::EmptyOp>(op) || isTosaLowerableReshape(&op) ||
-          isLowerableSlice(&op))
-        continue;
-      if (!isTosaLowerableInKernel(&op) && !isTosaLowerableQdq(&op))
-        return false;
-      ++launches;
-    }
-    if (launches < 2)
-      return false;
-    auto movesArgument = [](Value result) {
-      auto transpose = result.getDefiningOp<TransposeOp>();
-      if (!transpose)
-        return false;
-      Value source = transpose.getInput();
-      while (Operation *def = source.getDefiningOp()) {
-        if (!isTosaLowerableReshape(def))
-          return false;
-        source = def->getOperand(0);
-      }
-      return true;
-    };
-    auto yield = cast<YieldOp>(body.getTerminator());
-    return yield.getValues().size() == 1 ||
-           llvm::none_of(yield.getValues(), movesArgument);
+    SmallVector<Operation *> ops = llvm::map_to_vector(
+        body.without_terminator(), [](Operation &op) { return &op; });
+    return formsElementwiseKernel(
+        ops, cast<YieldOp>(body.getTerminator()).getValues());
   }
 
   // rocMLIR tiles an elementwise kernel over its flattened output, so a

@@ -58,6 +58,12 @@ VGPRS_PER_SIMD = {"gfx1100": 1536, "gfx1101": 1536, "gfx1151": 1536}
 # The slices built with MMQ's device code, as HIP_KQUANT_MMQ_DEVICE_ENABLED in
 # ../CMakeLists.txt.
 KQUANT_MMQ_DEVICE_ARCHS = ("gfx1151", "gfx11-generic")
+# Instance units that ../CMakeLists.txt builds for some archs only, with their
+# own options.
+SOURCE_ARCHS = {"hip/winograd/winograd_conv_f32.hip": (
+    "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx11-generic", "gfx1170", "gfx1171", "gfx1172", "gfx11-7-generic",
+    "gfx1200", "gfx1201", "gfx12-generic")}
+SOURCE_FLAGS = {"hip/winograd/winograd_conv_f32.hip": ["-O3", "-std=c++17"]}
 REMARKS = {"VGPRs": 0, "ScratchSize [bytes/lane]": 1, "VGPRs Spill": 2, "Occupancy [waves/SIMD]": 3}
 NAMES = ("vgpr", "scratch", "vgpr_spill", "occupancy", "insns", "lds_loads", "lds_load_bytes")
 LABEL = re.compile(r"^(_Z\w+):")
@@ -71,9 +77,10 @@ def kernel_sources():
     # Every kernel, including those only one build option builds.
     for name in ("set(_kernel_sources", "set(_ggml_kernel_sources"):
         block = text[text.index(name):]
+        block = re.sub(r"#.*", "", block)  # a comment may hold a ")"
         block = block[:block.index(")")]
         sources += re.findall(r"(hip/[\w./-]+\.hip)", block)
-    return sources
+    return sources + list(SOURCE_ARCHS)
 
 
 def hipcc_env(rocm):
@@ -145,7 +152,8 @@ def parse_isa(path):
 
 def compile_one(exe, env, arch, rel, extra, tmp):
     asm = Path(tmp) / (re.sub(r"\W", "_", f"{arch}_{rel}_{len(extra)}") + ".s")
-    cmd = [str(exe), *product_flags(arch), *extra, "-Rpass-analysis=kernel-resource-usage",
+    cmd = [str(exe), *product_flags(arch), *SOURCE_FLAGS.get(rel, []), *extra,
+           "-Rpass-analysis=kernel-resource-usage",
            str(KERNELS / rel), "-o", str(asm)]
     p = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
     kern = {}
@@ -164,7 +172,8 @@ def run_all(rocm, archs, sources, jobs, extra=()):
     exe, env = hipcc_env(rocm)
     res, errors = {a: {} for a in archs}, []
     heavy = ("matmul_nbits", "gqa", "qmoe", "qgemm", "qmatmul", "gemm_wmma", "linear_attention", "conv")
-    tasks = sorted(((a, s) for a in archs for s in sources), key=lambda t: not any(h in t[1] for h in heavy))
+    tasks = sorted(((a, s) for a in archs for s in sources if a in SOURCE_ARCHS.get(s, archs)),
+                   key=lambda t: not any(h in t[1] for h in heavy))
     with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(jobs) as ex:
         futs = [ex.submit(compile_one, exe, env, a, s, list(extra), tmp) for a, s in tasks]
         for f in cf.as_completed(futs):

@@ -126,9 +126,22 @@ int main() {
         "gfx115x", "gfx117x", "gfx942", "gfx1030", "gfx11", ""})
     expect(!winogradKernelSupportsArch(arch),
            std::string("'") + arch + "' has no Winograd kernels");
+  // The fp32 kernel needs no WMMA: also on the other gfx115x parts.
+  using mlir::hip::winogradF32KernelSupportsArch;
+  for (const char *arch :
+       {"gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1170", "gfx1171",
+        "gfx1172", "gfx1200", "gfx1201"})
+    expect(winogradF32KernelSupportsArch(arch) &&
+               findConvLayoutParams(arch).gateF32,
+           std::string(arch) + " has the fp32 Winograd kernel and a gate");
+  for (const char *arch :
+       {"gfx1100", "gfx1103", "gfx1154", "gfx1173", "gfx11-generic", "gfx1202",
+        "gfx1250", "gfx942", "gfx1030", ""})
+    expect(!winogradF32KernelSupportsArch(arch),
+           std::string("'") + arch + "' has no fp32 Winograd kernel");
   for (const char *arch : {"gfx1170", "gfx1171", "gfx1172"}) {
     const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "layout-only" && !params.winogradDefaultOn &&
+    expect(params.artifactKey() == "layout-only" && !params.winogradDefaultOn &&
                params.layoutDefaultOn,
            std::string(arch) + ": the layout-only set, Winograd opt-in");
   }
@@ -136,7 +149,7 @@ int main() {
   // (no instances: they spill on the smaller register file).
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
     const mlir::hip::ConvLayoutParams &params = findConvLayoutParams(arch);
-    expect(params.key == "layout-only" && !params.winogradDefaultOn &&
+    expect(params.artifactKey() == "layout-only" && !params.winogradDefaultOn &&
                params.layoutDefaultOn,
            std::string(arch) + ": the layout-only set, Winograd off");
   }

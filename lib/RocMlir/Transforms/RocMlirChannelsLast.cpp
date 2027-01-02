@@ -303,7 +303,7 @@ bool isProducer(Operation *op, unsigned index, const KernelIndex &kernels,
     return !isa<BlockArgument>(ret.getOperand(index));
   }
   if (auto conv = dyn_cast<WinogradConvOp>(op)) {
-    if (!options.winogradStore || conv->getNumResults() != 1 ||
+    if (!options.winogradStore || conv.isF32() || conv->getNumResults() != 1 ||
         conv.getOutputNhwc() || conv.getInputView() != "none")
       return false;
     auto type = dyn_cast<RankedTensorType>(conv->getResult(0).getType());
@@ -339,6 +339,8 @@ const char *winogradLoadRefusal(WinogradConvOp conv, OpOperand &use,
                                 const RocMlirChannelsLastOptions &options) {
   if (&use != &conv.getInputMutable())
     return "not its input operand";
+  if (conv.isF32())
+    return "fp32 Winograd conv";
   if (conv.getInputNhwc())
     return "already channels-last";
   if (conv.getInputView() != "none") {

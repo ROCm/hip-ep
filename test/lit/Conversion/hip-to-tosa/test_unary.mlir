@@ -54,6 +54,19 @@ func.func @neg(%ctx: !hip.context, %x: tensor<2x8xf16>,
   return %r : tensor<2x8xf16>
 }
 
+// rocMLIR would broadcast the tensor<1xT> zero points to a rank-1 input.
+// CHECK-LABEL: func.func @neg_rank1
+// CHECK: %[[M:.*]] = tosa.reshape %arg1, {{.*}} -> tensor<1x8xi32>
+// CHECK: %[[N:.*]] = tosa.negate %[[M]], {{.*}} -> tensor<1x8xi32>
+// CHECK: tosa.reshape %[[N]], {{.*}} -> tensor<8xi32>
+func.func @neg_rank1(%ctx: !hip.context, %x: tensor<8xi32>,
+                     %init: tensor<8xi32>) -> tensor<8xi32>
+    attributes {rock.kernel} {
+  %r = hip.neg(%ctx) ins(%x : tensor<8xi32>)
+                     outs(%init : tensor<8xi32>) : tensor<8xi32>
+  return %r : tensor<8xi32>
+}
+
 // CHECK-LABEL: func.func @ceil
 // CHECK: tosa.ceil
 // CHECK-NOT: hip.ceil

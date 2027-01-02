@@ -312,6 +312,70 @@ void testLayoutParamsTarget() {
   setEnv("HIPDNN_EP_ROCMLIR_CHANNELS_LAST", nullptr);
 }
 
+// HIPDNN_EP_WINOGRAD covers fp32 convs too: their suffix is there only when
+// they are on, so an artifact without them keeps its target.
+void testWinogradF32Target() {
+  auto has = [](const std::string &target, llvm::StringRef text) {
+    return llvm::StringRef(target).contains(text);
+  };
+  setEnv("HIPDNN_EP_ROCMLIR", "1");
+  setEnv("ROCK_ARCH", "gfx1151");
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+  const std::string unset = rocMlirArtifactTargetFor(&noCU);
+  check(has(unset, "+winograd") && has(unset, "+wf32="),
+        "gfx1151, unset: fp16 and fp32 Winograd");
+  // On by default: the target of 1, so an artifact of an EP version with fp32
+  // off (no +wf32=) is refused.
+  for (const char *arch : {"gfx1151", "gfx1151:xnack-", "gfx1200", "gfx1201"}) {
+    setEnv("ROCK_ARCH", arch);
+    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+    const std::string base = rocMlirArtifactTargetFor(&noCU);
+    setEnv("HIPDNN_EP_WINOGRAD", "1");
+    check(has(base, "+winograd") && has(base, "+wf32=") &&
+              rocMlirArtifactTargetFor(&noCU) == base,
+          std::string(arch) + ", unset: the target of 1");
+    setEnv("HIPDNN_EP_WINOGRAD", "0");
+    check(!has(rocMlirArtifactTargetFor(&noCU), "+w"),
+          std::string(arch) + ", 0: neither type");
+  }
+  // Opt-in.
+  for (const char *arch : {"gfx1170", "gfx1172"}) {
+    setEnv("ROCK_ARCH", arch);
+    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+    const std::string base = rocMlirArtifactTargetFor(&noCU);
+    setEnv("HIPDNN_EP_WINOGRAD", "1");
+    const std::string on = rocMlirArtifactTargetFor(&noCU);
+    const bool fp16On = has(base, "+winograd");
+    check(has(on, "+winograd") && has(on, "+wf32=") && !has(base, "+wf32=") &&
+              (!fp16On || llvm::StringRef(on).starts_with(base)),
+          std::string(arch) + ", 1: the fp16 target and +wf32=<fit>");
+  }
+  for (const char *off : {"0", ""}) {
+    setEnv("HIPDNN_EP_WINOGRAD", off);
+    check(!has(rocMlirArtifactTargetFor(&noCU), "+w"), "off: neither type");
+  }
+  // No fp16 kernel: 1 turns on fp32 alone, and unset is the layout target.
+  for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
+    setEnv("ROCK_ARCH", arch);
+    setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+    const std::string base = rocMlirArtifactTargetFor(&noCU);
+    setEnv("HIPDNN_EP_WINOGRAD", "1");
+    const std::string on = rocMlirArtifactTargetFor(&noCU);
+    check(!has(base, "+w") && llvm::StringRef(on).starts_with(base) &&
+              has(on, "+wf32=") && !has(on, "+winograd") && !has(on, "+lp="),
+          std::string(arch) + ", 1: fp32 Winograd only");
+  }
+  // No fp32 kernel: 1 turns on fp16 alone.
+  setEnv("HIPDNN_EP_WINOGRAD", "1");
+  for (const char *arch : {"gfx1202", "gfx1250"}) {
+    setEnv("ROCK_ARCH", arch);
+    const std::string target = rocMlirArtifactTargetFor(&noCU);
+    check(has(target, "+winograd") && !has(target, "+wf32="),
+          std::string(arch) + ", 1: fp16 Winograd only");
+  }
+  setEnv("HIPDNN_EP_WINOGRAD", nullptr);
+}
+
 // gfx117x (gfx1170-gfx1172) takes the layout-only set: the layout on by
 // default, Winograd opt-in (the kernels exist). gfx1150, gfx1152 and gfx1153
 // take the same set but have no kernels, so they never get Winograd. The
@@ -343,7 +407,7 @@ void testGfx117xTarget() {
           std::string(arch) + ", HIPDNN_EP_WINOGRAD=0: Winograd off");
   }
   // gfx1150, gfx1152, gfx1153: the layout on, without Winograd (no
-  // kernels, so HIPDNN_EP_WINOGRAD=1 does not turn it on).
+  // fp16 kernels, so HIPDNN_EP_WINOGRAD=1 turns on fp32 only).
   for (const char *arch : {"gfx1150", "gfx1152", "gfx1153"}) {
     setEnv("ROCK_ARCH", arch);
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
@@ -353,7 +417,7 @@ void testGfx117xTarget() {
           std::string(arch) + ", unset: the layout on, Winograd off");
     setEnv("HIPDNN_EP_WINOGRAD", "1");
     check(!has(rocMlirArtifactTargetFor(&noCU), "+winograd"),
-          std::string(arch) + ": no Winograd kernels, no Winograd");
+          std::string(arch) + ": no fp16 Winograd kernels, no fp16 Winograd");
   }
   for (const char *arch :
        {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx11-generic"}) {
@@ -376,6 +440,7 @@ int main() {
   testArtifactTarget();
   testArtifactTargetFromOptions();
   testLayoutParamsTarget();
+  testWinogradF32Target();
   testGfx117xTarget();
   if (g_failures) {
     llvm::errs() << g_failures << " check(s) failed\n";

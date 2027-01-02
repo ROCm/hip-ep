@@ -81,12 +81,15 @@ void mlir::hip::addRocMlirFusionPasses(
     splitOptions.verbose = extra.verbose;
     pm.addNestedPass<func::FuncOp>(createSplitConvOverConcatPass(splitOptions));
   }
-  if (winograd) {
+  if (winograd || extra.winogradF32) {
     WinogradConvPassOptions winogradOptions;
+    winogradOptions.f16 = winograd;
     winogradOptions.viewRead = extra.winogradViewRead;
     winogradOptions.viewMinSpatial = extra.winogradViewMinSpatial;
     winogradOptions.layoutParams = extra.layoutParams;
     winogradOptions.channelsLastGate = extra.winogradChannelsLastGate;
+    winogradOptions.f32 = extra.winogradF32;
+    winogradOptions.verbose = extra.verbose;
     pm.addNestedPass<func::FuncOp>(createWinogradConvPass(winogradOptions));
   }
   pm.addNestedPass<func::FuncOp>(createRocMlirMaxPoolAsViewsPass());

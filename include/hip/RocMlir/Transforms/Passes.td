@@ -332,7 +332,10 @@ def FuseRocMlirAnchorPass
     QLinearConv, a QLinearMatMul and a convolution of dequantizes become
     integer anchors only when their kernel outlines; a declined op keeps its
     HIP kernel. A module that no anchor takes and that saves a launch stays
-    whole and becomes a rock.nongemm kernel. After the outline, a
+    whole and becomes a rock.nongemm kernel. Before that, the ops that give an
+    ONNX BOOL as ui8 (compare, and, or, not, cast to BOOL) are grouped with the
+    modules and pointwise ops around them; no kernel with an anchor takes
+    them. After the outline, a
     matmul or gemm kernel whose only result feeds the A operand of the next
     gemm merges into it when the gemm-elementwise-gemm shape gates pass.
     A hip.multi_head_attention or hip.rocmlir_attention that a rocMLIR
@@ -624,7 +627,7 @@ def SplitConvOverConcatPass
 }
 
 def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
-  let summary = "Run eligible fp16 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
+  let summary = "Run eligible fp16 and fp32 3x3 convs as fused Winograd F(2x2, 3x3) kernels";
   let description = [{
     Rewrites a `hip.conv` into a `hip.winograd_conv` when it is fp16, NCHW,
     rank 4 with static shapes, a 3x3 filter that is a model constant, stride
@@ -670,7 +673,16 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     multiple of 8, at least `view-min-spatial` large; a Winograd producer in
     the shape class): from a packed S the read costs twice the loads.
 
-    The op leaves this pass without a configuration (`waves` 0): the
+    With `f32`, an fp32 conv is a candidate, for the shapes the fp32
+    kernel takes (`WinogradConvOp::isF32Class`) and the set's fp32 gate list.
+    It takes the same epilogue, with a residual on any of these shapes. It
+    stays on rocMLIR when the direct conv would fuse a pointwise op that the
+    Winograd kernel does not: one that alone reads the result and is not part
+    of the epilogue, also behind ops that only move elements
+    (`ElementMoveOpInterface`), or one that produces the input for this conv
+    alone and does not run in the kernel of a conv or matmul above it.
+
+    An fp16 op leaves this pass without a configuration (`waves` 0): the
     compiler later picks the compiled instance by the shape rule
     (pickWinogradInstance). The pass runs first in the rocMLIR fusion passes
     when Winograd is on.
@@ -696,7 +708,13 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     Option<"channelsLastGate", "channels-last-gate", "bool",
            /*default=*/"false",
            "The channels-last layout is on: the gate reads the set's lists "
-           "for that layout">
+           "for that layout">,
+    Option<"f16", "f16", "bool", /*default=*/"true",
+           "Rewrite fp16 convs. Off on an arch with the fp32 kernel alone">,
+    Option<"f32", "f32", "bool", /*default=*/"false",
+           "Rewrite fp32 convs, by the set's fp32 gate list">,
+    Option<"verbose", "verbose", "bool", /*default=*/"false",
+           "Print how many fp32 convs each rule keeps on rocMLIR">
   ];
   let dependentDialects = ["mlir::hip::HipDialect"];
 }

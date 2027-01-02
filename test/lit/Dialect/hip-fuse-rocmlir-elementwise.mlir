@@ -383,3 +383,24 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x1x16xf16>,
       outs(%te : tensor<1x2x16xf16>) : tensor<1x2x16xf16>
   return %t : tensor<1x2x16xf16>
 }
+
+// -----
+
+// A module may yield one of its own inputs, which the inline replaces.
+
+// ROUND-LABEL: func.func @yields_input
+// ROUND-SAME: (%{{.*}}: !hip.context, %[[X:.*]]: tensor<4xf16>)
+// ROUND: %[[N:.*]] = hip.neg
+// ROUND: return %[[X]], %[[N]]
+func.func @yields_input(%ctx: !hip.context, %x: tensor<4xf16>)
+    -> (tensor<4xf16>, tensor<4xf16>) {
+  %r:2 = hip.rocmlir_elementwise(%ctx) ins(%x : tensor<4xf16>)
+      -> tensor<4xf16>, tensor<4xf16> {
+  ^bb0(%c: !hip.context, %a: tensor<4xf16>):
+    %e = tensor.empty() : tensor<4xf16>
+    %n = hip.neg(%c) ins(%a : tensor<4xf16>)
+        outs(%e : tensor<4xf16>) : tensor<4xf16>
+    hip.yield %a, %n : tensor<4xf16>, tensor<4xf16>
+  }
+  return %r#0, %r#1 : tensor<4xf16>, tensor<4xf16>
+}

@@ -7,7 +7,9 @@
 the baselines next to it, `kernel_resources_<arch>.json`: VGPRs, scratch bytes
 per lane, spilled VGPRs and occupancy from the compiler's resource remarks,
 plus the instruction count and the number and total width of the LDS loads in
-its ISA. It needs only the HIP SDK; no CMake build and no GPU.
+its ISA. It needs only the HIP SDK; no CMake build and no GPU. The fp32 Winograd
+instances (`SOURCE_ARCHS` in the script) are compiled for the targets that build
+them (gfx115x, gfx117x, gfx120x and their generic ones), with their own options.
 
 ## When to run it
 
@@ -42,6 +44,10 @@ target (`HIPDNN_VGPRS_PER_SIMD` / `HIPDNN_WAVES_FOR_VGPRS` in
 LUT sweeps used to be built for, and the usual developer build) has 1536. A
 change can fix the product binary and still spill or slow down in a gfx1151
 build, or the other way round, so both files are checked.
+
+gfx12-generic has a baseline for the fp32 Winograd instances only. It is not in
+the default list: run it with
+`--archs gfx12-generic --sources winograd_conv_f32`.
 
 ## Reading the report
 

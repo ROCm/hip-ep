@@ -9,6 +9,7 @@
 #include "hip/Compiler/RocMlir/RocMlirKernelCompiler.h"
 
 #include "hip/Compiler/RocMlir/TosaAttentionToRock.h"
+#include "hip/Conversion/HipToTosa/HipToTosaLegality.h"
 #include "hip/Dialect/Hip/IR/HipDialect.h"
 #include "hip/Dialect/Hip/Transforms/Passes.h"
 #include "hip/RocMlir/Transforms/RocMlirAttentionRegion.h"
@@ -104,6 +105,20 @@ int64_t perfConfigField(StringRef perf, StringRef name, int64_t fallback) {
   return fallback;
 }
 
+// Marks a kernel func whose fp32 subnormals must not be flushed to zero. Set
+// before hip -> tosa, where the ops can still be told apart.
+static constexpr StringLiteral kKeepSubnormalsAttrName = "hip.keep_subnormals";
+
+// Flushing changes a sum or a product by less than the smallest normal number,
+// but it turns the result of a compare around: 1e-40 == 0 becomes true. So a
+// kernel that holds an op with an ONNX BOOL result keeps subnormals, as the HIP
+// kernels do. No kernel with an anchor holds such an op.
+static bool needsSubnormals(func::FuncOp kernel) {
+  return llvm::any_of(kernel.getOps(), [](Operation &op) {
+    return isTosaLowerableByteBool(&op);
+  });
+}
+
 // Map a parsed perfConfig string + arch onto rock's Triton/backend option
 // structs. The Triton/backend knobs are the tuning fields of the chosen
 // perfConfig, read straight out of the string rather than re-defaulted
@@ -112,7 +127,8 @@ int64_t perfConfigField(StringRef perf, StringRef name, int64_t fallback) {
 // its arch default. An elementwise kernel has no perfConfig, so it gets the
 // defaults throughout.
 bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
-                             StringRef perfConfig, bool elementwise) {
+                             StringRef perfConfig, bool elementwise,
+                             bool keepSubnormals) {
   RocmDeviceName devName;
   if (arch.empty() || failed(devName.parse(arch)))
     return false;
@@ -142,6 +158,9 @@ bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
       perfConfigField(perfConfig, "useReductionLayout", -1);
   tOpts.useOptimizeEpilogue =
       perfConfigField(perfConfig, "useOptimizeEpilogue", -1);
+  // The Triton pipeline picks the lowering of exp, the backend the mode of the
+  // kernel; both have to keep subnormals.
+  tOpts.allowFlushDenorm = !keepSubnormals;
   rock::buildTritonPipeline(pm, tOpts);
 
   rock::BackendOptions bOpts;
@@ -153,6 +172,7 @@ bool buildBackendPipelineFor(OpPassManager &pm, StringRef arch,
   bOpts.numCTAs = tOpts.numCTAs;
   bOpts.wavesPerEU =
       static_cast<int>(perfConfigField(perfConfig, "wavesPerEU", 0));
+  bOpts.allowFlushDenorm = !keepSubnormals;
   rock::buildBackendPipeline(pm, bOpts);
   return true;
 }
@@ -555,6 +575,8 @@ takeRocMlirKernelsAsTosaModule(ModuleOp module, StringRef arch, int64_t numCU) {
       func->setAttr("rock.num_cu", builder.getI64IntegerAttr(numCU));
     if (splitKTuning)
       func->setAttr("rock.enable_splitk_for_tuning", builder.getUnitAttr());
+    if (needsSubnormals(func))
+      func->setAttr(kKeepSubnormalsAttrName, builder.getUnitAttr());
     func->remove();
     kernels->getBody()->push_back(func);
   }
@@ -593,9 +615,13 @@ bool compileRocMlirBackend(ModuleOp kernelModule, StringRef arch,
                            StringRef perfConfig, CompiledKernel &out) {
   PassManager pm(kernelModule.getContext());
   pm.setNesting(PassManager::Nesting::Implicit);
-  if (!buildBackendPipelineFor(
-          pm, arch, perfConfig,
-          isRocMlirElementwiseKernelModule(kernelModule)) ||
+  bool keepSubnormals =
+      llvm::any_of(kernelModule.getOps<func::FuncOp>(), [](func::FuncOp func) {
+        return func->hasAttr(kKeepSubnormalsAttrName);
+      });
+  if (!buildBackendPipelineFor(pm, arch, perfConfig,
+                               isRocMlirElementwiseKernelModule(kernelModule),
+                               keepSubnormals) ||
       failed(pm.run(kernelModule)))
     return false;
   return extractCompiledKernel(kernelModule, out);
