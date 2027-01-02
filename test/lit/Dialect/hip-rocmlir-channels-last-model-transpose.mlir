@@ -307,3 +307,82 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x16xf16>)
       {activation = "relu", alpha = 0.0 : f64} : tensor<1x16x4x8xf16>
   return %c : tensor<1x16x4x8xf16>
 }
+
+// -----
+
+// Distinct filter values: element [o][i][y][x] = 2 * i + x goes to
+// [o][y][x][i], so each row holds the 8 channels of one column.
+// CHECK-LABEL: func.func @mlir_transpose_conv
+// CHECK-SAME: tensor<1x4x8x8xf16>, %{{[a-z0-9]+}}: tensor<1x1x2x8xf16>
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.constant {{.*}}dense<{{\[\[\[\[}}0.000000e+00, 2.000000e+00, 4.000000e+00, 6.000000e+00, 8.000000e+00, 1.000000e+01, 1.200000e+01, 1.400000e+01], [1.000000e+00, 3.000000e+00, 5.000000e+00, 7.000000e+00, 9.000000e+00, 1.100000e+01, 1.300000e+01, 1.500000e+01{{\]\]\]\]}}> : tensor<1x1x2x8xf16>
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x8xf16>)
+    -> tensor<1x1x4x8xf16> {
+  %w = hip.constant {value = dense<[[[[0.0, 1.0]], [[2.0, 3.0]], [[4.0, 5.0]],
+      [[6.0, 7.0]], [[8.0, 9.0]], [[10.0, 11.0]], [[12.0, 13.0]],
+      [[14.0, 15.0]]]]> : tensor<1x8x1x2xf16>} : tensor<1x8x1x2xf16>
+  %e0 = tensor.empty() : tensor<1x8x4x8xf16>
+  %x = hip.transpose(%ctx) ins(%in : tensor<1x4x8x8xf16>)
+      outs(%e0 : tensor<1x8x4x8xf16>) {perm = [0, 3, 1, 2]} : tensor<1x8x4x8xf16>
+  %e1 = tensor.empty() : tensor<1x1x4x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x8x4x8xf16>, tensor<1x8x1x2xf16>)
+      outs(%e1 : tensor<1x1x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [1, 2],
+       pads = [0, 0, 0, 1], strides = [1, 1]} : tensor<1x1x4x8xf16>
+  return %c : tensor<1x1x4x8xf16>
+}
+
+// -----
+
+// A filter held as a memory address is read only with memory-sources (off
+// here; RocMlirChannelsLastUnit has the live address): unchanged.
+// CHECK-LABEL: func.func @mlir_transpose_conv
+// CHECK-SAME: tensor<1x4x8x16xf16>, %{{[a-z0-9]+}}: tensor<8x16x3x3xf16>
+// CHECK-LABEL: func.func @main_graph
+// CHECK: hip.constant {memory_address = 4096 : i64, size = 2304 : i64} : tensor<8x16x3x3xf16>
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x16xf16>)
+    -> tensor<1x8x4x8xf16> {
+  %w = hip.constant {memory_address = 4096 : i64, size = 2304 : i64} : tensor<8x16x3x3xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x8xf16>
+  %x = hip.transpose(%ctx) ins(%in : tensor<1x4x8x16xf16>)
+      outs(%e0 : tensor<1x16x4x8xf16>) {perm = [0, 3, 1, 2]} : tensor<1x16x4x8xf16>
+  %e1 = tensor.empty() : tensor<1x8x4x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x16x4x8xf16>, tensor<8x16x3x3xf16>)
+      outs(%e1 : tensor<1x8x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x4x8xf16>
+  return %c : tensor<1x8x4x8xf16>
+}
+
+// -----
+
+// The kernel uses the filter a second time: unchanged.
+// CHECK-LABEL: func.func @twice(
+// CHECK-SAME: tensor<1x4x8x16xf16>, %{{[a-z0-9]+}}: tensor<8x16x3x3xf16>
+func.func @twice(%x: tensor<1x4x8x16xf16>, %w: tensor<8x16x3x3xf16>)
+    -> (tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>) attributes {rock.kernel} {
+  %ctx = ub.poison : !hip.context
+  %e0 = tensor.empty() : tensor<1x16x4x8xf16>
+  %t = hip.transpose(%ctx) ins(%x : tensor<1x4x8x16xf16>)
+      outs(%e0 : tensor<1x16x4x8xf16>) {perm = [0, 3, 1, 2]} : tensor<1x16x4x8xf16>
+  %e = tensor.empty() : tensor<1x8x4x8xf16>
+  %c = hip.conv(%ctx) ins(%t, %w : tensor<1x16x4x8xf16>, tensor<8x16x3x3xf16>)
+      outs(%e : tensor<1x8x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x4x8xf16>
+  %e1 = tensor.empty() : tensor<8x16x3x3xf16>
+  %d = hip.add(%ctx) ins(%w, %w : tensor<8x16x3x3xf16>, tensor<8x16x3x3xf16>)
+      outs(%e1 : tensor<8x16x3x3xf16>) -> tensor<8x16x3x3xf16>
+  return %c, %d : tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>
+}
+
+func.func @main_graph(%ctx: !hip.context, %a: tensor<1x4x8x16xf16>)
+    -> (tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>) {
+  %w = hip.constant {value = dense<0.5> : tensor<8x16x3x3xf16>} : tensor<8x16x3x3xf16>
+  %e0 = tensor.empty() : tensor<1x8x4x8xf16>
+  %e1 = tensor.empty() : tensor<8x16x3x3xf16>
+  %k:2 = hip.rocmlir(%ctx) @twice ins(%a, %w : tensor<1x4x8x16xf16>, tensor<8x16x3x3xf16>)
+      outs(%e0, %e1 : tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>)
+      : tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>
+  return %k#0, %k#1 : tensor<1x8x4x8xf16>, tensor<8x16x3x3xf16>
+}

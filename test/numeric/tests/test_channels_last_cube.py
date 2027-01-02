@@ -36,6 +36,7 @@ from framework.conv_layout_params import (
     loads_nhwc,
 )
 from framework.onnx_utils import make_model_from_nodes
+from framework.rocmlir import rocmlir_path_active
 
 
 def _chain_model(cin, mid, cout, h, w):
@@ -355,6 +356,7 @@ class TestChannelsLastModelTranspose:
     )
     def test_filter_order_keeps_the_values(
         self,
+        request,
         model_runner,
         monkeypatch,
         tmp_path,
@@ -374,7 +376,11 @@ class TestChannelsLastModelTranspose:
             model_runner, monkeypatch, tmp_path, model, feeds, name, "16"
         )
         assert len(np.unique(off[0])) > 8, "the output is nearly constant"
-        if on[1] is not None and off[1] is not None:
+        if rocmlir_path_active(
+            request.config.getoption("--ep-dll"),
+            request.config.getoption("--ep-option"),
+        ):
+            assert on[1] is not None and off[1] is not None, "no fusion report"
             turned = _kernel_transposes(on[1]) - _kernel_transposes(off[1])
             assert turned == (0 if cin == 12 or kernel == 1 else 1), (
                 f"{turned} filters are stored KYXC"
