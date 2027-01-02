@@ -332,7 +332,8 @@ multiply-adds. So the kernel exists for gfx1150-gfx1153, gfx1170-gfx1172, gfx120
 and gfx1201, also where the fp16 kernels do not (gfx1150, gfx1152, gfx1153: there
 `HIPDNN_EP_WINOGRAD=1` turns on fp32 alone, and the artifact target gets
 `+wf32=<fit>` without `+winograd`). It is on by default on gfx1151, gfx1152,
-gfx1170, gfx1200 and gfx1201, where whole models were measured, and opt-in on the
+gfx1170, gfx1200 and gfx1201, where whole models were measured (on gfx1152 and
+gfx1170 the 54 and 56 of 223 whose direct convs were tuned), and opt-in on the
 others. gfx1152 and gfx1170 have gates of their own, and only fp32 is on there
 by default. On gfx1150, gfx1153, gfx1171 and gfx1172 the gate is provisional, the
 list of gfx1151; nothing was measured there, and the list admits four shapes that

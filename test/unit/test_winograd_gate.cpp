@@ -10,6 +10,7 @@
 
 #include "hip/RocMlir/Transforms/ConvLayoutParams.h"
 #include "winograd_conv_f32.h"
+#include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -610,7 +611,8 @@ void checkF32Points() {
          "no fp32 gate in the set none");
   for (const ConvLayoutParams &set : convLayoutParamsTable()) {
     expect(set.gateF32.has_value(), set.key + ": fp32 list");
-    const bool on = set.key != "layout-only";
+    const bool on = llvm::is_contained(
+        {"gfx1151", "gfx1152", "gfx1170", "gfx1200", "gfx120x"}, set.key);
     expect(set.winogradF32DefaultOn == on, set.key + ": fp32 default");
     expect(!set.gateF32 || !set.fitF32.empty(),
            set.key + ": an fp32 list has a fit");

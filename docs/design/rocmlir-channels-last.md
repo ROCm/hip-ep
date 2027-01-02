@@ -22,7 +22,7 @@ only variable it has.
 
 | Value | Meaning |
 |---|---|
-| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 without Winograd by default); off on every other arch |
+| unset | on (as `1`) on an arch whose parameter set has `layoutDefaultOn` (gfx1150-gfx1153, gfx1170-gfx1172, gfx1200, gfx1201; on gfx1150, gfx1152, gfx1153 and gfx1170-gfx1172 without fp16 Winograd by default); off on every other arch |
 | `0`, `false`, `off`, `no` (any case) | off: the module is the one built without the feature |
 | anything else (`1`, `on`, `true`, ...) | on, as for every switch of the EP: every tensor the rules below qualify is stored channels-last; a kernel without a tuned row is searched at session creation like any other kernel |
 | `<n>`, `force:<n>` (n >= 2) | on, with the smallest height x width `<n>` |
@@ -226,15 +226,15 @@ the same bytes as before and adds no copy.
   channels or up to 28x28, behind a rocMLIR conv only). gfx1150, gfx1152,
   gfx1153 and gfx117x (gfx1170-gfx1172) take `layout-only` (gfx1152 and gfx1170 as
   sets that differ in the fp32 Winograd gate alone, the others by alias): `none`
-  with the layout on by default and Winograd off by default (validated
+  with the layout on by default and fp16 Winograd off by default (validated
   layout only, 22 models against the layout off: geomean 0.81 on gfx1152,
   none slower by more than 2%, and 0.815 on gfx1170). gfx1150, gfx1152 and
   gfx1153 have the smaller register file, on which the Winograd instances
   spill, so they have no fp16 Winograd kernels and `HIPDNN_EP_WINOGRAD=1` turns on
   fp32 Winograd alone there (the default on gfx1152). gfx117x has the kernels, but
-  with the `gfx120x` rules Winograd measured slower than the layout alone; `HIPDNN_EP_WINOGRAD=1` turns it on
-  there with the values of `none` (a gfx117x fit is pending). The
-  other gfx12 parts (gfx125x) are not in the family and take `none`. The
+  with the `gfx120x` rules fp16 Winograd measured slower than the layout alone;
+  `HIPDNN_EP_WINOGRAD=1` turns it on there with the values of `none` (a gfx117x
+  fit is pending). fp32 Winograd is on by default on gfx1170. The other gfx12 parts (gfx125x) are not in the family and take `none`. The
   passes take the set by name (`layout-params=<key>`). `WinogradGateUnit`
   checks the lists, the lookup and the evaluator.
 - **View reads** (`hip-winograd-conv`, see [winograd-conv.md](winograd-conv.md)):

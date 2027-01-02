@@ -339,7 +339,8 @@ void testWinogradF32Target() {
           std::string(arch) + ", 0: neither type");
   }
   // fp32 alone by default: 1 adds fp16 on gfx1170, and 0 turns fp32 off.
-  for (const char *arch : {"gfx1152", "gfx1170", "gfx1170:xnack-"}) {
+  for (const char *arch :
+       {"gfx1152", "gfx1152:xnack-", "gfx1170", "gfx1170:xnack-"}) {
     setEnv("ROCK_ARCH", arch);
     setEnv("HIPDNN_EP_WINOGRAD", nullptr);
     const std::string base = rocMlirArtifactTargetFor(&noCU);
