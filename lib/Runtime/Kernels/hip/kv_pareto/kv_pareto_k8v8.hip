@@ -504,8 +504,7 @@ __global__ __launch_bounds__(D) void merge(const float *__restrict__ partial,
 #endif // HIP_EP_KV_PARETO_DEVICE_ENABLED
 } // namespace
 
-// Validated on Strix Halo (gfx1151) only. The gfx11-generic slice also loads
-// on other RDNA3 parts; they report unsupported and keep existing GQA.
+// Generic libraries may load on other architectures. Check the active device.
 extern "C" HIP_KERNEL_API int hip_kv_pareto_device_supported(void) {
 #if HIP_EP_KV_PARETO_DEVICE_ENABLED
   static std::atomic<int> cached[16]; // 0 unknown, 1 supported, -1 not
@@ -519,7 +518,8 @@ extern "C" HIP_KERNEL_API int hip_kv_pareto_device_supported(void) {
   hipDeviceProp_t props{};
   int supported = 0;
   if (hipGetDeviceProperties(&props, device) == hipSuccess)
-    supported = std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 &&
+    supported = (std::strncmp(props.gcnArchName, "gfx1151", 7) == 0 ||
+                 std::strncmp(props.gcnArchName, "gfx1201", 7) == 0) &&
                 (props.gcnArchName[7] == '\0' || props.gcnArchName[7] == ':');
   if (cacheable)
     cached[device].store(supported ? 1 : -1, std::memory_order_relaxed);

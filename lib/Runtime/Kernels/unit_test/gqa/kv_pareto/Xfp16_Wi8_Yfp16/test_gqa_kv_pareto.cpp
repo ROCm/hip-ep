@@ -189,11 +189,13 @@ void record(const std::string& shape, double ms, double rel, bool passed,
       header = std::ftell(probe) == 0;
       std::fclose(probe);
     }
+    hipDeviceProp_t props{};
+    check(hipGetDeviceProperties(&props, 0));
     FILE* f = std::fopen(path, "a");
     if (!f) throw std::runtime_error("cannot append kernel test results");
     if (header) std::fprintf(f, "op,leaf,arch,mode,shape,config,time_ms,relL2,verdict\n");
     std::fprintf(f, "gqa/kv_pareto,Xfp16_Wi8_Yfp16,%s,%s,%s,%s,%.6f,%.6e,%s\n",
-                 env("HIPDNN_RESULTS_ARCH", "gfx1151"), env("HIPDNN_RESULTS_MODE", "lookup"),
+                 env("HIPDNN_RESULTS_ARCH", props.gcnArchName), env("HIPDNN_RESULTS_MODE", "lookup"),
                  shape.c_str(), config.c_str(), ms, rel, passed ? "PASS" : "FAIL");
     std::fclose(f);
   }
@@ -541,8 +543,8 @@ int main(int argc, char** argv) {
     hipDeviceProp_t props{};
     check(hipGetDeviceProperties(&props, 0));
     const std::string arch = std::string(props.gcnArchName).substr(0, std::string(props.gcnArchName).find(':'));
-    if (arch != "gfx1151") {
-      std::printf("KV-Pareto SKIP: device %s is unsupported (requires gfx1151)\n", arch.c_str());
+    if (arch != "gfx1151" && arch != "gfx1201") {
+      std::printf("KV-Pareto SKIP: device %s is unsupported (requires gfx1151 or gfx1201)\n", arch.c_str());
       return 0;
     }
     if (!hip_kv_pareto_device_supported())

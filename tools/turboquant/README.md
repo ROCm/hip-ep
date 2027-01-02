@@ -5,7 +5,9 @@ Licensed under the MIT License.
 # TurboQuant setup and validation
 
 This is an experimental, explicit-opt-in MSE-only QR codec for the Qwen
-24-query-head / 4-KV-head / dimension-256 geometry. Read
+16- or 24-query-head / 4-KV-head / dimension-256 geometry. For Linux on the
+R9700 and RX 9070 XT, follow the [gfx1201 campaign](../../docs/design/gfx1201-kv-cache.md).
+Read
 [`turboquant-kv-cache.md`](../../docs/design/turboquant-kv-cache.md) and the
 [known limitations](../../docs/design/turboquant-kv-cache.md#validation-and-known-limitations) before use.
 The strict encoder gate and some full-model comparisons currently fail; this

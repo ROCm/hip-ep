@@ -4,7 +4,10 @@ Licensed under the MIT License.
 -->
 # KV-Pareto reproduction and qualification
 
-These Linux/gfx1151 tools generate model configurations, test the GenAI cache
+For Linux on the R9700 and RX 9070 XT, see the
+[gfx1201 campaign](../../docs/design/gfx1201-kv-cache.md).
+
+These Linux tools generate model configurations, test the GenAI cache
 lifecycle, and reproduce attention/model measurements. All imports are included
 here; a private experiment checkout is unnecessary. Run from the hip-ep root.
 Use a package built from the implementation being tested, its matching SDK and

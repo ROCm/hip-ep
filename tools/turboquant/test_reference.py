@@ -45,7 +45,7 @@ def test_zero_tiny_and_large_finite(constants):
     x[1, 19] = np.nextafter(np.float16(0), np.float16(1))
     x[2] = np.float16(65504)
     packed = encode(x, pi, ck)
-    i, n = unpack_rows(packed)
+    _i, n = unpack_rows(packed)
     np.testing.assert_array_equal(packed[0], 0)
     assert n[1] > 0 and np.isfinite(n).all()
     assert np.isfinite(reconstruct(packed, pi, ck)).all()
@@ -53,10 +53,11 @@ def test_zero_tiny_and_large_finite(constants):
 
 
 @pytest.mark.parametrize("length", [1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129])
-def test_partition_invariance_and_rotation(constants, length):
+@pytest.mark.parametrize("heads", [16, 24])
+def test_partition_invariance_and_rotation(constants, length, heads):
     pi, ck, cv = constants
     rng = np.random.default_rng(length)
-    q = rng.normal(size=(24, 256)).astype(np.float16)
+    q = rng.normal(size=(heads, 256)).astype(np.float16)
     k = encode(rng.normal(size=(4, length, 256)).astype(np.float16), pi, ck)
     v = encode(rng.normal(size=(4, length, 256)).astype(np.float16), pi, cv)
     expected = attention(q, k, v, pi, ck, cv, 0.0625)
