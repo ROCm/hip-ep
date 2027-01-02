@@ -25,15 +25,14 @@
 namespace mlir {
 namespace hip {
 
-mlir::LogicalResult
-buildHipGqaCall(mlir::Operation *op, mlir::PatternRewriter &rewriter,
-                mlir::Value context, mlir::Value query, mlir::Value key,
-                mlir::Value value, mlir::Value pastKey, mlir::Value pastValue,
-                mlir::Value seqlensK, mlir::Value totalSeqLen, int64_t numHeads,
-                float scale, bool noCausal, mlir::RankedTensorType outputType,
-                mlir::RankedTensorType presentKeyType,
-                mlir::RankedTensorType presentValueType,
-                mlir::Value attentionBias, mlir::Value presentLength) {
+mlir::LogicalResult buildHipGqaCall(
+    mlir::Operation *op, mlir::PatternRewriter &rewriter, mlir::Value context,
+    mlir::Value query, mlir::Value key, mlir::Value value, mlir::Value pastKey,
+    mlir::Value pastValue, mlir::Value seqlensK, mlir::Value totalSeqLen,
+    int64_t numHeads, float scale, bool noCausal,
+    mlir::RankedTensorType outputType, mlir::RankedTensorType presentKeyType,
+    mlir::RankedTensorType presentValueType, mlir::Value attentionBias,
+    mlir::Value presentLength, bool uniformSeqlensK) {
   mlir::Location loc = op->getLoc();
 
   // DPS init buffers. present_* follows past_* when a cache is concatenated
@@ -132,6 +131,9 @@ buildHipGqaCall(mlir::Operation *op, mlir::PatternRewriter &rewriter,
       rewriter.getNamedAttr("scale", rewriter.getF32FloatAttr(scale)));
   attrs.push_back(
       rewriter.getNamedAttr("no_causal", rewriter.getBoolAttr(noCausal)));
+  if (uniformSeqlensK)
+    attrs.push_back(
+        rewriter.getNamedAttr("uniform_seqlens_k", rewriter.getUnitAttr()));
 
   mlir::OperationState gqaState(loc, "hip.gqa");
   gqaState.addOperands(operands);

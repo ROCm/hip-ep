@@ -146,10 +146,16 @@ static constexpr int32_t kSeqlensKNotRead = -2;
 // The returned int32_t is the raw device value: -1 is ORT's prefill sentinel
 // (callers map it to total_seq=sq, past_len=0); 0..max_seq is the live
 // (total_seq - 1).
+//
+// no_past_length: the length of the keys of a causal call without a past, else
+// 0. It is the only valid total_seq of such a call. The cache knows a buffer by
+// its address, and a pooled buffer can hold the length of another attention
+// later in the pass, so a cached value that does not match it is not used.
 static int32_t read_seqlens_k_for_dispatch(hipStream_t stream,
                                            const void *seqlens_k_ptr, int64_t B,
                                            RuntimeState *state,
-                                           std::optional<int32_t> host_length) {
+                                           std::optional<int32_t> host_length,
+                                           int64_t no_past_length = 0) {
   if (!seqlens_k_ptr || B != 1)
     return kSeqlensKNotRead;
 
@@ -159,7 +165,9 @@ static int32_t read_seqlens_k_for_dispatch(hipStream_t stream,
     return *host_length;
 
   if (gqa_cache_seqlens_enabled() && state && state->seqlens_k_cached_valid &&
-      state->seqlens_k_cached_ptr == seqlens_k_ptr)
+      state->seqlens_k_cached_ptr == seqlens_k_ptr &&
+      (no_past_length == 0 || state->seqlens_k_cached_val < 0 ||
+       state->seqlens_k_cached_val + int64_t{1} == no_past_length))
     return state->seqlens_k_cached_val;
 
   int32_t seqlens_k_val = 0;
@@ -547,7 +555,8 @@ static int gqa_forward_fused(
 
   // B==1 pre-read (cached per Compute) feeds host past_len where needed.
   const int32_t seqlens_k_pre =
-      read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state, host_length);
+      read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state, host_length,
+                                  /*no_past_length=*/past_key ? 0 : skv);
 
   const size_t Q_full_bytes = static_cast<size_t>(B) * sq * H * d * elem_sz;
   const size_t K_full_bytes = static_cast<size_t>(B) * sq * G * d * elem_sz;
@@ -1654,8 +1663,9 @@ static int gqa_forward_hipblaslt(
   // its own D2H). On B>1 this returns kSeqlensKNotRead and both downstream
   // paths fall back to their legacy per-call reads. Stored in seqlens_k_pre;
   // total_seq_pre is the derived total_seq (-1 means unknown / not applicable).
-  int32_t seqlens_k_pre =
-      read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state, host_length);
+  int32_t seqlens_k_pre = read_seqlens_k_for_dispatch(
+      stream, seqlens_k_ptr, B, state, host_length,
+      /*no_past_length=*/(past_key || no_causal) ? 0 : skv);
   int64_t total_seq_pre = -1;
   if (bidirectional_no_past) {
     // bidirectional_no_past (Whisper encoder / cross-attn): seqlens_k = skv
