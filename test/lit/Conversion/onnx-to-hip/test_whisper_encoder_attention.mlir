@@ -265,10 +265,11 @@ module {
          unidirectional = 1 : i64}
          : (tensor<?x1x128xf16>, tensor<128x384xf16>, tensor<384xf16>)
          -> tensor<?x1x128xf16>
-    // CHECK-NOT: constant -1 : i32
-    // CHECK: hip.expand({{.*}}) outs({{.*}} : tensor<?xi32>)
-    // CHECK-NOT: constant -1 : i32
-    // CHECK: hip.gqa
+    // CHECK-NOT: dense<-1>
+    // CHECK: %[[LAST:.*]] = hip.constant {{.*}}dense<0> : tensor<i32>
+    // CHECK-NOT: dense<-1>
+    // CHECK: %[[LEN:.*]] = hip.expand({{.*}}) ins(%[[LAST]], {{.*}}) outs({{.*}} : tensor<?xi32>)
+    // CHECK: hip.gqa({{.*}}) ins({{.*}}, %[[LEN]], %{{[^,]*}} :
     // CHECK-SAME: uniform_seqlens_k
     return %0 : tensor<?x1x128xf16>
   }

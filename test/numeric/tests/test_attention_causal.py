@@ -12,7 +12,7 @@ reference is the same model in f32: ONNX Runtime has no f16 Attention on the CPU
 import numpy as np
 import onnxruntime as ort
 import pytest
-from onnx import helper, numpy_helper
+from onnx import TensorProto, helper, numpy_helper
 
 from framework.comparator import compare_outputs
 from framework.onnx_utils import make_model_from_nodes, np_to_onnx_type
@@ -21,7 +21,7 @@ HEADS = 2
 TOLERANCE = {np.float16: 5e-3, np.float32: 1e-4}
 
 
-def _make_model(dtype, head_dim, shapes):
+def _make_model(dtype, head_dim, shapes, masked=False):
     """One Attention per (batch, sequence) in *shapes*, each with its own input.
     A string is a dynamic dimension."""
     hidden = HEADS * head_dim
@@ -34,10 +34,16 @@ def _make_model(dtype, head_dim, shapes):
         dims = [*shape, hidden]
         inputs.append(helper.make_tensor_value_info(f"x{i}", elem, dims))
         outputs.append(helper.make_tensor_value_info(f"y{i}", elem, dims))
+        node_inputs = [f"x{i}", "weight", "bias"]
+        if masked:
+            node_inputs.append(f"mask{i}")
+            inputs.append(
+                helper.make_tensor_value_info(f"mask{i}", TensorProto.INT32, shape)
+            )
         nodes.append(
             helper.make_node(
                 "Attention",
-                [f"x{i}", "weight", "bias"],
+                node_inputs,
                 [f"y{i}"],
                 domain="com.microsoft",
                 num_heads=HEADS,
@@ -56,18 +62,29 @@ def _make_model(dtype, head_dim, shapes):
     )
 
 
-def _check(model_runner, dtype, head_dim, model_shapes, run_shapes):
+def _check(model_runner, dtype, head_dim, model_shapes, run_shapes, masked=False):
     hidden = HEADS * head_dim
     rng = np.random.default_rng(7)
-    data = [rng.uniform(-1, 1, (*s, hidden)).astype(dtype) for s in run_shapes]
+    data = []
+    for shape in run_shapes:
+        data.append(rng.uniform(-1, 1, (*shape, hidden)).astype(dtype))
+        if masked:
+            # The last token is padding, except in a sequence of one token.
+            mask = np.ones(shape, dtype=np.int32)
+            mask[:, max(1, shape[1] - 1) :] = 0
+            data.append(mask)
     path = model_runner._next_subdir() / "model.onnx"
-    path.write_bytes(_make_model(dtype, head_dim, model_shapes).SerializeToString())
+    model = _make_model(dtype, head_dim, model_shapes, masked)
+    path.write_bytes(model.SerializeToString())
     actual = model_runner.backend.run(str(path), data)
     reference = ort.InferenceSession(
-        _make_model(np.float32, head_dim, model_shapes).SerializeToString(),
+        _make_model(np.float32, head_dim, model_shapes, masked).SerializeToString(),
         providers=["CPUExecutionProvider"],
     )
-    feeds = {f"x{i}": x.astype(np.float32) for i, x in enumerate(data)}
+    feeds = {
+        arg.name: x.astype(np.float32) if x.dtype == dtype else x
+        for arg, x in zip(reference.get_inputs(), data)
+    }
     expected = [y.astype(dtype) for y in reference.run(None, feeds)]
     tol = TOLERANCE[dtype]
     compare_outputs(actual, expected, atol=tol, rtol=tol)
@@ -100,3 +117,16 @@ class TestCausalAttention:
         dims = [(rows, "S0"), (rows, "S1"), (rows, "S2")]
         runs = [(batch, 1), (batch, 7), (batch, 3)]
         _check(model_runner, np.float16, 64, dims, runs)
+
+    @pytest.mark.parametrize("batch", [1, 4])
+    def test_mask_one_token(self, model_runner, batch):
+        """A mask_index keeps one token off the decode kernels: it takes the
+        decomposed path."""
+        shape = (batch, 1)
+        _check(model_runner, np.float16, 64, [shape], [shape], masked=True)
+
+    def test_mask_different_lengths(self, model_runner):
+        """Batch 1 as in test_different_lengths, on the decomposed path."""
+        dims = [(1, "S0"), (1, "S1"), (1, "S2")]
+        runs = [(1, 1), (1, 7), (1, 3)]
+        _check(model_runner, np.float16, 64, dims, runs, masked=True)

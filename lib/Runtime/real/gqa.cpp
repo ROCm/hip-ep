@@ -119,9 +119,9 @@ static bool gqa_cache_seqlens_enabled() {
 // Sentinel returned by read_seqlens_k_for_dispatch when the pre-dispatch read
 // is not applicable (multi-batch or missing seqlens_k_ptr) or failed (D2H copy
 // / stream sync error). Outside the valid range of real seqlens_k values (-1 is
-// ORT's prefill sentinel; 0..max_seq are real). Callers must treat this as "no
-// pre-read available" and fall back to the legacy per-call D2H readback site
-// they already implement.
+// the "no past" mark below; 0..max_seq are real). Callers must treat this as
+// "no pre-read available" and fall back to the legacy per-call D2H readback
+// site they already implement.
 static constexpr int32_t kSeqlensKNotRead = -2;
 
 // Read seqlens_k_val from device (or the per-Compute() cache, which is on
@@ -143,14 +143,14 @@ static constexpr int32_t kSeqlensKNotRead = -2;
 //   - cache disabled:         one D2H + sync, return (no cache write).
 //   - B != 1, !seqlens_k_ptr, or D2H/sync failure: return kSeqlensKNotRead.
 //
-// The returned int32_t is the raw device value: -1 is ORT's prefill sentinel
-// (callers map it to total_seq=sq, past_len=0); 0..max_seq is the live
-// (total_seq - 1).
+// The returned int32_t is the raw device value: 0..max_seq is the live
+// (total_seq - 1). -1 is an older mark for "no past", which callers map to
+// total_seq=sq, past_len=0. ONNX Runtime refuses it as out of range.
 //
-// no_past_length: the length of the keys of a causal call without a past, else
-// 0. It is the only valid total_seq of such a call. The cache knows a buffer by
-// its address, and a pooled buffer can hold the length of another attention
-// later in the pass, so a cached value that does not match it is not used.
+// no_past_length: sq for a causal call without a past, else 0. Without a past
+// it is the only valid total_seq. The cache knows a buffer by its address, and
+// a pooled buffer can hold the length of another attention later in the pass,
+// so a cached value that does not match it is not used.
 static int32_t read_seqlens_k_for_dispatch(hipStream_t stream,
                                            const void *seqlens_k_ptr, int64_t B,
                                            RuntimeState *state,
@@ -556,7 +556,7 @@ static int gqa_forward_fused(
   // B==1 pre-read (cached per Compute) feeds host past_len where needed.
   const int32_t seqlens_k_pre =
       read_seqlens_k_for_dispatch(stream, seqlens_k_ptr, B, state, host_length,
-                                  /*no_past_length=*/past_key ? 0 : skv);
+                                  /*no_past_length=*/past_key ? 0 : sq);
 
   const size_t Q_full_bytes = static_cast<size_t>(B) * sq * H * d * elem_sz;
   const size_t K_full_bytes = static_cast<size_t>(B) * sq * G * d * elem_sz;
@@ -1665,7 +1665,7 @@ static int gqa_forward_hipblaslt(
   // total_seq_pre is the derived total_seq (-1 means unknown / not applicable).
   int32_t seqlens_k_pre = read_seqlens_k_for_dispatch(
       stream, seqlens_k_ptr, B, state, host_length,
-      /*no_past_length=*/(past_key || no_causal) ? 0 : skv);
+      /*no_past_length=*/(past_key || no_causal) ? 0 : sq);
   int64_t total_seq_pre = -1;
   if (bidirectional_no_past) {
     // bidirectional_no_past (Whisper encoder / cross-attn): seqlens_k = skv
@@ -3217,7 +3217,8 @@ static int gqa_forward_fused_from_fp32(
 
   int64_t past_len = 0;
   const int32_t seqlens_k_pre =
-      read_seqlens_k_for_dispatch(stream, seqlens_k, B, state, host_length);
+      read_seqlens_k_for_dispatch(stream, seqlens_k, B, state, host_length,
+                                  /*no_past_length=*/past_key ? 0 : sq);
   if (seqlens_k_pre == -1) {
     past_len = 0;
   } else if (seqlens_k_pre >= 0) {
