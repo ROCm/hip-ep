@@ -104,6 +104,10 @@ struct ViewReadKinds {
   // The convs in front of the one asked about that become Winograd convs, and
   // the ops of their epilogues (fp32 rule losesFusedProducer). Null: none.
   const DenseSet<Operation *> *fused = nullptr;
+  // Whether the convs that read a slice are eligible, as far as
+  // keepsSlicesInPlace asked. Only valid while the IR does not change. Null:
+  // not kept.
+  DenseMap<Operation *, bool> *sliceReaders = nullptr;
   // Ops a caller is about to erase (hip-split-conv-over-concat asks about a
   // conv as it will be once they are gone): not counted as readers.
   ArrayRef<Operation *> leaving;
@@ -560,15 +564,30 @@ bool isSlicedGroup(ConvOp conv) {
 // Whether the fp16 conv `conv` of a sliced group runs as a Winograd conv that
 // costs its readers nothing: every slice is a channel run, and the kernel takes
 // all the pointwise ops in front of the slices. An op it leaves would become a
-// kernel of its own, which reads and writes the whole merged result again.
+// kernel of its own, which reads and writes the whole merged result again. A
+// conv that reads a view (\p readsView) takes no residual.
 // One slice has to feed a Winograd conv. Without one, all readers are rocMLIR
 // kernels that slice a channels-last tensor themselves, and the group stays in
 // that chain: as a Winograd conv, 384 -> 3 x 384 at 8x8 with 1x1 readers made
 // the model 1.5% slower on gfx1201.
-bool keepsSlicesInPlace(ConvOp conv, const ViewReadKinds &kinds) {
-  const Epilogue e = findEpilogue(conv, kinds.fuseResidual);
+bool keepsSlicesInPlace(ConvOp conv, const ViewReadKinds &kinds,
+                        bool readsView) {
+  const Epilogue e = findEpilogue(conv, kinds.fuseResidual && !readsView);
   const Value result =
       e.ops.empty() ? conv->getResult(0) : e.ops.back()->getResult(0);
+  // The reader can be a sliced group too, which asks about its own readers.
+  // With the answers kept, a chain of such convs asks about each conv once.
+  auto isWinogradReader = [&](ConvOp reader) {
+    if (kinds.sliceReaders)
+      if (auto it = kinds.sliceReaders->find(reader);
+          it != kinds.sliceReaders->end())
+        return it->second;
+    ViewRead view;
+    const bool eligible = isEligible(reader, kinds, view);
+    if (kinds.sliceReaders)
+      kinds.sliceReaders->insert({reader, eligible});
+    return eligible;
+  };
   bool feedsWinograd = false;
   for (Operation *user : result.getUsers()) {
     if (!isa<tensor::ExtractSliceOp>(user) || !isChannelRun(user->getResult(0)))
@@ -576,9 +595,8 @@ bool keepsSlicesInPlace(ConvOp conv, const ViewReadKinds &kinds) {
     feedsWinograd =
         feedsWinograd || llvm::any_of(user->getUsers(), [&](Operation *reader) {
           auto next = dyn_cast<ConvOp>(reader);
-          ViewRead view;
           return next && next.getInput() == user->getResult(0) &&
-                 isEligible(next, kinds, view);
+                 isWinogradReader(next);
         });
   }
   return feedsWinograd;
@@ -855,7 +873,8 @@ bool isEligible(ConvOp conv, const ViewReadKinds &kinds, ViewRead &view,
     view = {};
   if (view.kind == "none" && needsStoredView(conv.getInput(), kinds.linear))
     return false;
-  if (isSlicedGroup(conv) && !keepsSlicesInPlace(conv, kinds))
+  if (isSlicedGroup(conv) &&
+      !keepsSlicesInPlace(conv, kinds, view.kind != "none"))
     return false;
   // The kernel reads a few bytes around its input, so the input must sit in
   // a runtime pool (hip-winograd-guard-inputs). hip-pool-allocs only pools
@@ -956,6 +975,8 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
     kinds.fuseResidual = fuseResidual;
     DenseSet<Operation *> fused;
     kinds.fused = &fused;
+    DenseMap<Operation *, bool> sliceReaders;
+    kinds.sliceReaders = &sliceReaders;
     // Whether a conv reads a view is decided here; what it reads is matched
     // again when the conv is rewritten, because the rewrite of another conv
     // replaces values (a view's source can be that conv's result).
@@ -977,6 +998,8 @@ struct WinogradConvPass : public impl::WinogradConvPassBase<WinogradConvPass> {
       for (Operation *taken : findEpilogue(op, fuseResidual && !readsView).ops)
         fused.insert(taken);
     });
+    // The rewrites below erase convs.
+    kinds.sliceReaders = nullptr;
     if (verbose)
       printF32Counts(llvm::errs(), getOperation().getSymName(), f32Counts);
     // The view reads first: the LeakyRelu such a rewrite moves onto the
