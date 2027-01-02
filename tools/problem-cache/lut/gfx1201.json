@@ -4724,6 +4724,9 @@
     },
     {
       "perf_config": "gemm:mPerBlock=64,nPerBlock=128,kPerBlock=4,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=1,numStages=2,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
+    },
+    {
+      "perf_config": "gemm:mPerBlock=64,nPerBlock=64,kPerBlock=64,kpack=1,numCTAs=1,numWaves=4,matrixInstrNonkdim=0,splitKFactor=4,numStages=3,wavesPerEU=0,gridGroupSize=0,useAsyncCopy=-1,useBlockPingpong=-1,useInThreadTranspose=-1,useBufferOps=-1,useBufferAtomics=-1,useReductionLayout=-1,useOptimizeEpilogue=-1,useBf16x3ForF32=-1"
     }
   ],
   "fallbacks": [],
@@ -72686,6 +72689,244 @@
       "m": 64,
       "n": 43264,
       "problem": "gfx1201\t32\t1\tconv -F 1 -f NG01C -I NGC01 -O NGC01 -n 1 -c 64 -H 208 -W 208 -k 64 -y 1 -x 1 -p 0 -q 0 -u 1 -v 1 -l 1 -j 1 -g 1 -inputFusions=exp,addf,log,tanh,mulf,addf -outputFusions=addf,exp,addf,log,tanh,mulf -supportsSplitK false"
+    },
+    {
+      "config": 212,
+      "k": 2880,
+      "m": 320,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 320 -H 64 -W 64 -k 320 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 214,
+      "k": 2880,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 320 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 226,
+      "k": 5760,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 640 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 226,
+      "k": 5760,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 640 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 12,
+      "k": 5760,
+      "m": 1280,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 640 -H 16 -W 16 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 12,
+      "k": 11520,
+      "m": 1280,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 1280 -H 16 -W 16 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 12,
+      "k": 11520,
+      "m": 1280,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1280 -H 16 -W 16 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 10,
+      "k": 11520,
+      "m": 1280,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1280 -H 8 -W 8 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 10,
+      "k": 11520,
+      "m": 1280,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1280 -H 8 -W 8 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true"
+    },
+    {
+      "config": 1575,
+      "k": 23040,
+      "m": 1280,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 2560 -H 8 -W 8 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 556,
+      "k": 11520,
+      "m": 1280,
+      "n": 64,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 1280 -H 8 -W 8 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 12,
+      "k": 23040,
+      "m": 1280,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 2560 -H 16 -W 16 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 12,
+      "k": 17280,
+      "m": 1280,
+      "n": 256,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1920 -H 16 -W 16 -k 1280 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 214,
+      "k": 17280,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1920 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 214,
+      "k": 11520,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 1280 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 214,
+      "k": 8640,
+      "m": 640,
+      "n": 1024,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 960 -H 32 -W 32 -k 640 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 148,
+      "k": 8640,
+      "m": 320,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 960 -H 64 -W 64 -k 320 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 155,
+      "k": 2880,
+      "m": 320,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 320 -H 64 -W 64 -k 320 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 148,
+      "k": 5760,
+      "m": 320,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 640 -H 64 -W 64 -k 320 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 1398,
+      "k": 2880,
+      "m": 4,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 320 -H 64 -W 64 -k 4 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 32,
+      "k": 4608,
+      "m": 512,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 512 -H 64 -W 64 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 214,
+      "k": 4608,
+      "m": 512,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 64 -W 64 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 181,
+      "k": 4608,
+      "m": 512,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 128 -W 128 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 181,
+      "k": 4608,
+      "m": 256,
+      "n": 65536,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 512 -H 256 -W 256 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 181,
+      "k": 2304,
+      "m": 256,
+      "n": 65536,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 256 -H 256 -W 256 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 181,
+      "k": 2304,
+      "m": 256,
+      "n": 65536,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 256 -H 256 -W 256 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 236,
+      "k": 2304,
+      "m": 128,
+      "n": 262144,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 256 -H 512 -W 512 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 181,
+      "k": 1152,
+      "m": 128,
+      "n": 262144,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 128 -H 512 -W 512 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 181,
+      "k": 1152,
+      "m": 128,
+      "n": 262144,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 128 -H 512 -W 512 -k 128 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf,addf -supportsSplitK true -outputOrder=2,4,3"
+    },
+    {
+      "config": 148,
+      "k": 1152,
+      "m": 3,
+      "n": 262144,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 128 -H 512 -W 512 -k 3 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 195,
+      "k": 1152,
+      "m": 256,
+      "n": 65536,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 128 -H 256 -W 256 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 195,
+      "k": 2304,
+      "m": 512,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 256 -H 128 -W 128 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 939,
+      "k": 4608,
+      "m": 8,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 64 -W 64 -k 8 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 2,
+      "k": 2304,
+      "m": 256,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 256 -H 64 -W 64 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -supportsSplitK true"
     }
   ],
   "rocm_version": 0,

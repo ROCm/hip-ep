@@ -107,6 +107,25 @@ func.func @main_graph(%ctx: !hip.context, %in: tensor<1x8x4x8xf16>)
 )mlir";
 constexpr int64_t kChainMinSpatial = 16;
 
+// A conv behind a Transpose of the model: its input is channels-last without
+// an edge of the pass.
+constexpr llvm::StringLiteral kModelTranspose = R"mlir(
+func.func @main_graph(%ctx: !hip.context, %in: tensor<1x4x8x16xf16>)
+    -> tensor<1x8x4x8xf16> {
+  %w = hip.constant {source_name = "w", value = dense<0.5> : tensor<8x16x3x3xf16>}
+      : tensor<8x16x3x3xf16>
+  %e0 = tensor.empty() : tensor<1x16x4x8xf16>
+  %x = hip.transpose(%ctx) ins(%in : tensor<1x4x8x16xf16>)
+      outs(%e0 : tensor<1x16x4x8xf16>) {perm = [0, 3, 1, 2]} : tensor<1x16x4x8xf16>
+  %e1 = tensor.empty() : tensor<1x8x4x8xf16>
+  %c = hip.conv(%ctx) ins(%x, %w : tensor<1x16x4x8xf16>, tensor<8x16x3x3xf16>)
+      outs(%e1 : tensor<1x8x4x8xf16>)
+      {dilations = [1, 1], group = 1 : i64, kernel_shape = [3, 3],
+       pads = [1, 1, 1, 1], strides = [1, 1]} : tensor<1x8x4x8xf16>
+  return %c : tensor<1x8x4x8xf16>
+}
+)mlir";
+
 bool hasPerm(mlir::hip::TransposeOp transpose, std::vector<int64_t> perm) {
   std::vector<int64_t> got;
   for (mlir::Attribute a : transpose.getPerm())
@@ -160,10 +179,12 @@ bool isOhwiOf(const std::vector<uint16_t> &ohwi,
 }
 
 // The fusion with hip-rocmlir-channels-last on f16, as the provider adds it.
-void addFusion(mlir::PassManager &pm, int64_t minSpatial, bool kyxc = false) {
+void addFusion(mlir::PassManager &pm, int64_t minSpatial, bool kyxc = false,
+               bool memorySources = false) {
   mlir::hip::RocMlirChannelsLastPassOptions layout;
   layout.minSpatial = minSpatial;
   layout.kyxc = kyxc;
+  layout.memorySources = memorySources;
   layout.accelTypes.push_back("f16");
   mlir::hip::addRocMlirFusionPasses(
       pm, mlir::hip::FuseRocMlirAnchorPassOptions(), "", /*winograd=*/false,
@@ -381,6 +402,65 @@ void testKyxcRewrite(mlir::MLIRContext &context) {
         "without KYXC every filter stays OIHW");
 }
 
+// The filter of a conv behind a Transpose of the model, held inline and as a
+// memory address (an initializer above the clone threshold, as the EP passes
+// it). A memory address is read only with memory-sources.
+void testModelTranspose(mlir::MLIRContext &context) {
+  struct Case {
+    const char *what;
+    bool memory, memorySources, turned;
+  };
+  for (const Case &c :
+       {Case{"inline filter", false, false, true},
+        Case{"memory filter", true, true, true},
+        Case{"memory filter without memory-sources", true, false, false}}) {
+    const std::string what = std::string("model Transpose, ") + c.what + ": ";
+    mlir::OwningOpRef<mlir::ModuleOp> module =
+        mlir::parseSourceString<mlir::ModuleOp>(kModelTranspose, &context);
+    check(static_cast<bool>(module), what + "the graph parses");
+    if (!module)
+      return;
+    std::vector<uint16_t> oihw;
+    module->walk([&](mlir::hip::ConstantOp constant) {
+      auto type =
+          llvm::cast<mlir::RankedTensorType>(constant.getResult().getType());
+      oihw = iotaBits(type);
+      if (!c.memory) {
+        constant.setValueAttr(rawAttr(type, oihw));
+        return;
+      }
+      mlir::OpBuilder builder(constant);
+      auto memory = mlir::hip::ConstantOp::create(
+          builder, constant.getLoc(), type,
+          builder.getI64IntegerAttr(
+              static_cast<int64_t>(reinterpret_cast<uintptr_t>(oihw.data()))),
+          builder.getI64IntegerAttr(
+              static_cast<int64_t>(oihw.size() * sizeof(uint16_t))));
+      constant.getResult().replaceAllUsesWith(memory.getResult());
+      constant.erase();
+    });
+    mlir::PassManager pm(&context);
+    addFusion(pm, kChainMinSpatial, /*kyxc=*/true, c.memorySources);
+    check(mlir::succeeded(pm.run(*module)), what + "the fusion runs");
+
+    int constants = 0;
+    bool turned = false;
+    module->walk([&](mlir::hip::ConstantOp constant) {
+      ++constants;
+      auto type =
+          llvm::cast<mlir::RankedTensorType>(constant.getResult().getType());
+      auto value = llvm::dyn_cast_or_null<mlir::DenseElementsAttr>(
+          constant.getValueAttr());
+      turned = type.getShape() == llvm::ArrayRef<int64_t>{8, 3, 3, 16} &&
+               value && isOhwiOf(bitsOf(value), oihw, 8, 16, 3, 3);
+    });
+    check(constants == 1, what + "one filter constant is left");
+    check(turned == c.turned, what + (c.turned ? "stored OHWI, permuted "
+                                                 "element for element"
+                                               : "stays OIHW"));
+  }
+}
+
 // HIPDNN_EP_ROCMLIR_CHANNELS_LAST as the provider parses it.
 void checkSetting(llvm::StringRef value, int64_t minSpatial) {
   mlir::hip::RocMlirChannelsLastSetting setting =
@@ -424,6 +504,7 @@ int main() {
   testCube(context);
   testPermutations(context);
   testKyxcRewrite(context);
+  testModelTranspose(context);
   testSetting();
 
   if (g_failures) {

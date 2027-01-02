@@ -46087,6 +46087,13 @@
       "m": 512,
       "n": 256,
       "problem": "gfx1170\t4\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 133,
+      "k": 2304,
+      "m": 256,
+      "n": 4096,
+      "problem": "gfx1170\t4\t1\tconvfp16 -F 1 -f N01GC -I 01NGC -O N01GC -n 1 -c 256 -H 64 -W 64 -k 256 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -supportsSplitK true"
     }
   ],
   "rocm_version": 0,

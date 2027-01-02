@@ -95,10 +95,12 @@ struct RocMlirChannelsLastOptions {
   // Off: the transpose stays in front of the view and the filter stays OIHW.
   bool commuteViews = false;
   // KYXC filters: a reader whose convolution reads a rewritten tensor as its
-  // input also takes its constant filter OHWI (permuted at compile time) and
-  // transposes it back to OIHW at the top of its body, as the activation. So
-  // rocMLIR sees an NHWC input with a KYXC filter, whose GEMM K order
-  // (y, x, c) is the order it already uses for an NHWC input with an OIHW
+  // input, or a tensor the model itself stores channels-last (through a
+  // Transpose the fusion took into the kernel, of a type this pass stores
+  // channels-last), also takes its constant filter OHWI (permuted at compile
+  // time) and transposes it back to OIHW at the top of its body, as the
+  // activation. So rocMLIR sees an NHWC input with a KYXC filter, whose GEMM K
+  // order (y, x, c) is the order it already uses for an NHWC input with an OIHW
   // filter, viewed; only the filter loads change. A filter that is not a
   // readable hip.constant passed to this kernel alone stays OIHW. A constant
   // other dispatches also pass keeps its OIHW copy for them.
