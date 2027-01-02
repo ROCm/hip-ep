@@ -110,6 +110,35 @@ func.func @main_graph(%ctx: !hip.context, %x: tensor<1x16x8x8xf16>)
 }
 )mlir";
 
+// A compare with an ONNX BOOL result, which is ui8, and the same chain without
+// one.
+constexpr llvm::StringLiteral kSubnormals = R"mlir(
+func.func @rocMlir0(%x: tensor<4x8xf32>, %y: tensor<4x8xf32>)
+    -> tensor<4x8xui8>
+    attributes {rock.arch = "gfx1151", rock.nongemm, rock.kernel} {
+  %ctx = ub.poison : !hip.context
+  %e = tensor.empty() : tensor<4x8xf32>
+  %a = hip.add(%ctx) ins(%x, %y : tensor<4x8xf32>, tensor<4x8xf32>)
+      outs(%e : tensor<4x8xf32>) -> tensor<4x8xf32>
+  %be = tensor.empty() : tensor<4x8xui8>
+  %r = hip.less(%ctx) ins(%a, %y : tensor<4x8xf32>, tensor<4x8xf32>)
+      outs(%be : tensor<4x8xui8>) : tensor<4x8xui8>
+  return %r : tensor<4x8xui8>
+}
+
+func.func @rocMlir1(%x: tensor<4x8xf32>, %y: tensor<4x8xf32>)
+    -> tensor<4x8xf32>
+    attributes {rock.arch = "gfx1151", rock.nongemm, rock.kernel} {
+  %ctx = ub.poison : !hip.context
+  %e = tensor.empty() : tensor<4x8xf32>
+  %a = hip.add(%ctx) ins(%x, %y : tensor<4x8xf32>, tensor<4x8xf32>)
+      outs(%e : tensor<4x8xf32>) -> tensor<4x8xf32>
+  %r = hip.neg(%ctx) ins(%a : tensor<4x8xf32>)
+      outs(%e : tensor<4x8xf32>) : tensor<4x8xf32>
+  return %r : tensor<4x8xf32>
+}
+)mlir";
+
 // rock.blockwise_load/store stop at 32-bit integers, so an i64 chain fails
 // in the backend.
 constexpr llvm::StringLiteral kUncompilable = R"mlir(
@@ -210,9 +239,39 @@ int main() {
   check(tosaPointwise && tosaPointwise->hasAttr("rock.nongemm"),
         "marker survives HIP-to-TOSA");
 
+  check(!tosaAnchor->hasAttr("hip.keep_subnormals") &&
+            !tosaPointwise->hasAttr("hip.keep_subnormals"),
+        "a kernel without a BOOL result has no subnormals mark");
+
   compileKernel(*tosaKernels, anchorName, /*elementwise=*/false, "conv kernel");
   compileKernel(*tosaKernels, pointwiseName, /*elementwise=*/true,
                 "pointwise kernel");
+
+  // Only a kernel with a BOOL result is marked to keep fp32 subnormals, and the
+  // backend, which reads the mark, runs after the high-level pipeline.
+  auto keepsSubnormals = [](mlir::ModuleOp module, llvm::StringRef name) {
+    auto func = module.lookupSymbol<mlir::func::FuncOp>(name);
+    return func && func->hasAttr("hip.keep_subnormals");
+  };
+  mlir::OwningOpRef<mlir::ModuleOp> subnormals =
+      mlir::parseSourceString<mlir::ModuleOp>(kSubnormals, &context);
+  if (!subnormals) {
+    llvm::errs() << "failed to parse the subnormals module\n";
+    return 1;
+  }
+  mlir::OwningOpRef<mlir::ModuleOp> subnormalKernels =
+      mlir::hip::takeRocMlirKernelsAsTosaModule(*subnormals, "gfx1151",
+                                                /*numCU=*/20);
+  check(subnormalKernels && keepsSubnormals(*subnormalKernels, "rocMlir0") &&
+            !keepsSubnormals(*subnormalKernels, "rocMlir1"),
+        "the kernel with a compare, and no other, has the subnormals mark");
+  if (subnormalKernels) {
+    mlir::OwningOpRef<mlir::ModuleOp> single =
+        mlir::hip::takeRocMlirKernelModule(*subnormalKernels, "rocMlir0");
+    check(single && mlir::hip::runRocMlirHighLevelPipeline(*single) &&
+              keepsSubnormals(*single, "rocMlir0"),
+          "the subnormals mark survives the high-level pipeline");
+  }
 
   // The same graph through the EP's entry point with the default compile.
   llvm::SmallVector<std::string> reasons;

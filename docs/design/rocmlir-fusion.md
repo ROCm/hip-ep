@@ -557,6 +557,21 @@ true:
   module input, through static reshapes only. rocMLIR cannot store such a
   result next to the other results of the kernel.
 
+The importer types ONNX BOOL as `ui8`, and the grouping before the plans takes
+no op with such a result, so that no anchor kernel changes. Once the plans have
+outlined, a second grouping (`regroupWithByteBool`) takes them: a comparison, and,
+or, not, or a cast to BOOL, together with the pointwise ops around it, also
+ops above it. `convert-hip-to-tosa` computes the `i1`
+predicate and widens it to the byte. The new group holds no 64-bit
+integer, meets the conditions above, and takes each module that is left whole or
+not at all. It is not made when a group and a module would feed each other, so
+no module loses its kernel to it. The kernel views a `ui8` argument that is a
+Where condition as `i8`. A UINT8 tensor has the type of a BOOL and can be such a
+condition, so a group in which a less or a cast by value reads one too is not
+made either. rocMLIR flushes fp32 subnormals to zero by default, which would
+make `1e-40 == 0` true. A kernel with one of these ops keeps them, as the HIP
+kernels do; every other kernel is compiled as before.
+
 rocMLIR tiles an elementwise kernel over its flattened output, so a transpose
 that moves the innermost dimension makes one side of the kernel access memory
 with a stride. When the innermost dimension of the transpose input or output is
