@@ -1,0 +1,234 @@
+diff --git a/src/ep/amdgpu/interface.cpp b/src/ep/amdgpu/interface.cpp
+index 3a2acdae..7eac2fae 100644
+--- a/src/ep/amdgpu/interface.cpp
++++ b/src/ep/amdgpu/interface.cpp
+@@ -17,7 +17,20 @@
+ #include "interface.h"
+ #include "session_options.h"  // AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp (teardown ownership gate)
+ 
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
+ #include <stdexcept>
++#include <string>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <tlhelp32.h>
++#elif defined(__linux__) && !defined(__ANDROID__)
++#include <dlfcn.h>
++#include <link.h>
++#endif
+ 
+ namespace Generators {
+ namespace AMDGPU {
+@@ -25,6 +38,99 @@ namespace AMDGPU {
+ const char* device_label = "amdgpu";
+ const char* label_cpu = "cpu";
+ 
++namespace {
++
++constexpr uint32_t kHipEpDeviceApiVersion = 1;
++constexpr int kHipEpDeviceApiSuccess = 0;
++constexpr int kHipEpDeviceApiUnavailable = 2;
++
++struct HipEpStateSlotDesc {
++  void* base;
++  uint64_t slot_bytes;
++};
++
++static_assert(sizeof(HipEpStateSlotDesc) == sizeof(StateSlotDesc));
++static_assert(alignof(HipEpStateSlotDesc) == alignof(StateSlotDesc));
++static_assert(offsetof(HipEpStateSlotDesc, base) == offsetof(StateSlotDesc, base));
++static_assert(offsetof(HipEpStateSlotDesc, slot_bytes) == offsetof(StateSlotDesc, slot_bytes));
++
++using HipEpDeviceApiVersionFn = uint32_t (*)();
++using HipEpCopyStateSlotsFn = int (*)(const HipEpStateSlotDesc*, const HipEpStateSlotDesc*,
++                                      int32_t, int32_t, int32_t);
++
++#if defined(__linux__) && !defined(__ANDROID__)
++struct HipEpDeviceApiSearch {
++  HipEpCopyStateSlotsFn copy_state_slots{};
++};
++
++HipEpCopyStateSlotsFn ResolveFromLoadedModule(const char* path) {
++  if (!path || !*path)
++    return nullptr;
++  // RTLD_NOLOAD obtains a handle only for an existing mapping. It cannot create a second provider
++  // instance, which is essential because the HIP EP current stream is provider-instance-local.
++  void* module = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
++  if (!module)
++    return nullptr;
++
++  auto version = reinterpret_cast<HipEpDeviceApiVersionFn>(
++      dlsym(module, "hipdnn_ep_device_api_version"));
++  auto copy = reinterpret_cast<HipEpCopyStateSlotsFn>(
++      dlsym(module, "hipdnn_ep_copy_state_slots"));
++  const bool compatible = version && copy && version() == kHipEpDeviceApiVersion;
++  dlclose(module);
++  return compatible ? copy : nullptr;
++}
++
++int InspectLoadedModule(dl_phdr_info* info, size_t, void* opaque) {
++  if (!info->dlpi_name || !*info->dlpi_name)
++    return 0;
++
++  auto& search = *static_cast<HipEpDeviceApiSearch*>(opaque);
++  search.copy_state_slots = ResolveFromLoadedModule(info->dlpi_name);
++  return search.copy_state_slots ? 1 : 0;
++}
++#endif
++
++HipEpCopyStateSlotsFn ResolveHipEpCopyStateSlots() {
++#if defined(_WIN32)
++  const HANDLE snapshot = CreateToolhelp32Snapshot(
++      TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
++  if (snapshot == INVALID_HANDLE_VALUE)
++    return nullptr;
++
++  MODULEENTRY32W module{};
++  module.dwSize = sizeof(module);
++  HipEpCopyStateSlotsFn copy_state_slots{};
++  for (BOOL found = Module32FirstW(snapshot, &module); found;
++       found = Module32NextW(snapshot, &module)) {
++    auto version = reinterpret_cast<HipEpDeviceApiVersionFn>(
++        GetProcAddress(module.hModule, "hipdnn_ep_device_api_version"));
++    auto copy = reinterpret_cast<HipEpCopyStateSlotsFn>(
++        GetProcAddress(module.hModule, "hipdnn_ep_copy_state_slots"));
++    if (version && copy && version() == kHipEpDeviceApiVersion) {
++      copy_state_slots = copy;
++      break;
++    }
++  }
++  CloseHandle(snapshot);
++  return copy_state_slots;
++#elif defined(__linux__) && !defined(__ANDROID__)
++  // Prefer the exact provider path OGA was configured to load. Falling back to
++  // scanning supports embedders that register the provider without that variable.
++  if (const char* provider_path = std::getenv("AMDGPU_EP_PATH")) {
++    if (auto copy = ResolveFromLoadedModule(provider_path))
++      return copy;
++  }
++  HipEpDeviceApiSearch search;
++  dl_iterate_phdr(InspectLoadedModule, &search);
++  return search.copy_state_slots;
++#else
++  return nullptr;
++#endif
++}
++
++}  // namespace
++
+ struct GpuMemory final : DeviceBuffer {
+   GpuMemory(size_t size, Ort::Allocator* allocator, const OrtMemoryInfo* memory_info)
+       : owned_{true}, ort_allocator_{allocator}, ort_memory_info_{memory_info} {
+@@ -220,6 +326,7 @@ struct InterfaceImpl : DeviceInterface {
+     ort_memory_info_ = nullptr;
+     ort_pinned_allocator_ = nullptr;
+     device_id_ = 0;
++    copy_state_slots_ = nullptr;
+   }
+ 
+   // Forward the caller's provider options to the trivial init session created by
+@@ -315,6 +422,28 @@ struct InterfaceImpl : DeviceInterface {
+     return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
+   }
+ 
++  bool CopyStateSlots(const void* descs_device, const void* descs_host, int count,
++                      int src_slot, int dst_slot) override {
++    // The provider may be loaded after this interface is initialized. Cache only
++    // a successful lookup so an early call cannot permanently disable the fast path.
++    if (!copy_state_slots_)
++      copy_state_slots_ = ResolveHipEpCopyStateSlots();
++    if (!copy_state_slots_)
++      return false;
++
++    const int status = copy_state_slots_(
++        static_cast<const HipEpStateSlotDesc*>(descs_device),
++        static_cast<const HipEpStateSlotDesc*>(descs_host),
++        static_cast<int32_t>(count), static_cast<int32_t>(src_slot),
++        static_cast<int32_t>(dst_slot));
++    if (status == kHipEpDeviceApiSuccess)
++      return true;
++    if (status == kHipEpDeviceApiUnavailable)
++      return false;
++    throw std::runtime_error(
++        "HIP EP batched state-slot copy failed with status " + std::to_string(status));
++  }
++
+   void Synchronize() override {}
+ 
+  private:
+@@ -323,6 +452,7 @@ struct InterfaceImpl : DeviceInterface {
+   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.
+   Ort::Allocator* ort_pinned_allocator_{};
+   int device_id_{};
++  HipEpCopyStateSlotsFn copy_state_slots_{};
+ };
+ 
+ // Inputs-only interface: allocations come from the host-accessible allocator, everything else
+diff --git a/src/ep/cuda/interface.cpp b/src/ep/cuda/interface.cpp
+index 0cd33716..02da17c7 100644
+--- a/src/ep/cuda/interface.cpp
++++ b/src/ep/cuda/interface.cpp
+@@ -947,7 +947,8 @@ struct CudaInterfaceImplBase : DeviceInterface {
+     return true;
+   }
+ 
+-  bool CopyStateSlots(const void* descs_device, int count, int src_slot, int dst_slot) override {
++  bool CopyStateSlots(const void* descs_device, const void* /*descs_host*/, int count,
++                      int src_slot, int dst_slot) override {
+     cuda::LaunchCopyStateSlots(descs_device, count, src_slot, dst_slot, GetStream());
+     return true;
+   }
+diff --git a/src/models/io/recurrent_state.cpp b/src/models/io/recurrent_state.cpp
+index f04a3303..1e6ff231 100644
+--- a/src/models/io/recurrent_state.cpp
++++ b/src/models/io/recurrent_state.cpp
+@@ -342,8 +342,9 @@ bool RecurrentState::TryBatchedSlotPromote(size_t slot) {
+     slot_descs_.CopyCpuToDevice();
+   }
+ 
+-  return device.CopyStateSlots(slot_descs_.Span().data(), static_cast<int>(slot_descs_.size()),
+-                               static_cast<int>(slot), static_cast<int>(state_window_) - 1);
++  return device.CopyStateSlots(slot_descs_.Span().data(), slot_descs_cpu_.data(),
++                               static_cast<int>(slot_descs_.size()), static_cast<int>(slot),
++                               static_cast<int>(state_window_) - 1);
+ }
+ 
+ void RecurrentState::Update() {
+diff --git a/src/smartptrs.h b/src/smartptrs.h
+index 227c2193..6477ea3b 100644
+--- a/src/smartptrs.h
++++ b/src/smartptrs.h
+@@ -249,7 +249,8 @@ struct StateUpdateReplayDesc {
+ // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
+ // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
+ // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
+-inline constexpr uint32_t kDeviceInterfaceVersion = 22;
++// Version 23: DeviceInterface::CopyStateSlots gained the host descriptor mirror required by HIP EP device API v1.
++inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+ 
+ struct DeviceInterface {
+   virtual ~DeviceInterface() {}
+@@ -348,13 +349,13 @@ struct DeviceInterface {
+   virtual bool ArgMaxDevice(const void* /*logits*/, ONNXTensorElementDataType /*logits_type*/, int /*num_rows*/,
+                             int /*vocab_size*/, DeviceSpan<int32_t> /*out_tokens*/) { return false; }
+   // Promote one window slot to another for every descriptor in `descs_device` (device memory,
+-  // `count` entries). A hybrid model has 2 state tensors per layer, so the per-tensor memcpy loop
+-  // this replaces issues 60+ cudaMemcpyAsync calls on every partial-accept MTP step; each costs a
+-  // few microseconds of *host* time, which shows up directly as GPU idle. One kernel launch does
+-  // the same work. Returns false on devices without an implementation.
++  // `count` entries). `descs_host` is the identical host-side descriptor mirror for providers that
++  // validate an external C ABI before launching. A hybrid model has 2 state tensors per layer, so
++  // the per-tensor memcpy loop this replaces issues 60+ device copies on every partial-accept MTP
++  // step. One kernel launch does the same work. Returns false on devices without an implementation.
+   // Keep last for vtable/ABI stability.
+-  virtual bool CopyStateSlots(const void* /*descs_device*/, int /*count*/, int /*src_slot*/,
+-                              int /*dst_slot*/) { return false; }
++  virtual bool CopyStateSlots(const void* /*descs_device*/, const void* /*descs_host*/,
++                              int /*count*/, int /*src_slot*/, int /*dst_slot*/) { return false; }
+   // Creates the conventional (non-paged) model state cache. The selected EP owns cache policy so
+   // providers can replace the standard exposed past/present tensor implementation. Keep last for
+   // vtable/ABI stability.
