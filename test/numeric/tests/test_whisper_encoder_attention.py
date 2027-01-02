@@ -228,6 +228,19 @@ class TestWhisperEncoderAttention:
         actual, expected = model_runner.run_sample(model, [x])
         compare_outputs(actual, expected, atol=1e-4, rtol=1e-4)
 
+    def test_bidirectional_batch(self, model_runner):
+        """Batch above 16. The lengths stay a host constant here: bidirectional
+        attention does not read them."""
+        batch, seq_len, hidden, num_heads = 20, 6, 128, 2
+        model, qkv_w, qkv_b = _make_encoder_attention_model(
+            batch, seq_len, hidden, num_heads
+        )
+        rng = np.random.default_rng(batch)
+        x = (rng.standard_normal((batch, seq_len, hidden)) * 0.5).astype(np.float16)
+        actual = model_runner.backend.run(_persist(model_runner, model), [x])
+        expected = [_bidirectional_mha_ref(x, qkv_w, qkv_b, num_heads)]
+        compare_outputs(actual, expected, atol=2e-2, rtol=2e-2, cos_threshold=0.999)
+
 
 def _persist(model_runner, model):
     """Write *model* to a fresh per-test work subdir and return its path.

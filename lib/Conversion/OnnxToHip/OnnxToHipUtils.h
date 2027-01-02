@@ -176,6 +176,10 @@ readConstantInts8(mlir::Value value) {
 /// up to kMaxHostScalarElements elements, so a larger one must be a
 /// hip.constant, which is uploaded to the device. A tiny one stays an
 /// arith.constant: shape arithmetic on the host folds and reads it.
+///
+/// This needs an externalize-min-num-elements of at most
+/// kMaxHostScalarElements + 1 (the provider uses 1): hip-externalize-constants
+/// turns a smaller hip.constant back into an arith.constant.
 inline mlir::Value createTensorConstant(mlir::OpBuilder &builder,
                                         mlir::Location loc,
                                         mlir::DenseElementsAttr value) {

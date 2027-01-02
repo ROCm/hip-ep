@@ -63,6 +63,32 @@ module {
     return %r : tensor<3xi64>
   }
 
+  // Test 3a: 16 elements are the most that stay an arith.constant; 17 make a
+  // hip.constant.
+  func.func @test_constant_of_shape_16_elements() -> tensor<16xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_16_elements
+    // CHECK-NOT: hip.constant
+    // CHECK: arith.constant dense<2.000000e+00> : tensor<16xf32>
+    // CHECK-NOT: hip.constant
+    %shape = arith.constant dense<16> : tensor<1xi64>
+    %r = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<1xi64>) -> tensor<16xf32>
+    return %r : tensor<16xf32>
+  }
+
+  func.func @test_constant_of_shape_17_elements() -> tensor<17xf32> {
+    // CHECK-LABEL: func.func @test_constant_of_shape_17_elements
+    // CHECK-NOT: arith.constant dense<2.0
+    // CHECK: hip.constant {value = dense<2.000000e+00> : tensor<17xf32>}
+    // CHECK-NOT: arith.constant dense<2.0
+    %shape = arith.constant dense<17> : tensor<1xi64>
+    %r = "onnx.ConstantOfShape"(%shape) {
+      value = dense<2.000000e+00> : tensor<1xf32>
+    } : (tensor<1xi64>) -> tensor<17xf32>
+    return %r : tensor<17xf32>
+  }
+
   // Test 3b: more than 16 elements -> hip.constant, which is uploaded to the
   // device.
   func.func @test_constant_of_shape_large(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {

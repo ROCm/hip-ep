@@ -107,6 +107,7 @@ class TestConstantOfShapeStatic:
         onnx.save(model, str(path))
         actual = model_runner.backend.run(str(path), inputs, optimize=False)
         compare_outputs(actual, [expected], atol=0)
+        return actual[0]
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32, np.int64])
     @pytest.mark.parametrize("shape", [(4, 4), (17,), (4, 8), (64, 300)])
@@ -121,6 +122,40 @@ class TestConstantOfShapeStatic:
         )
         data = np.arange(np.prod(shape)).reshape(shape).astype(dtype)
         self._run(model_runner, tmp_path, model, [data], data + dtype(3))
+
+    @pytest.mark.parametrize("value", [True, False])
+    @pytest.mark.parametrize("size", [17, 40])
+    @pytest.mark.parametrize("reader", ["Cast", "Not", "Xor"])
+    def test_bool(self, model_runner, tmp_path, reader, size, value):
+        """A true element must be the byte 1: Cast and the logical ops read the
+        value of the byte. The result is compared as bytes."""
+        fill = np.full(size, value)
+        dims = numpy_helper.from_array(np.array([size], dtype=np.int64), "shape")
+        if reader == "Cast":
+            data = np.arange(size, dtype=np.int32)
+            nodes = [
+                helper.make_node("Cast", ["fill"], ["cast"], to=TensorProto.INT32),
+                helper.make_node("Add", ["X", "cast"], ["Y"]),
+            ]
+            expected = data + fill
+        else:
+            data = np.arange(size) % 2 == 0
+            nodes = [helper.make_node("Xor", ["X", "fill"], ["Y"])]
+            expected = data ^ fill
+            if reader == "Not":
+                nodes = [
+                    helper.make_node("Not", ["fill"], ["not"]),
+                    helper.make_node("Or", ["X", "not"], ["Y"]),
+                ]
+                expected = data | ~fill
+        elem = np_to_onnx_type(data.dtype.type)
+        x = helper.make_tensor_value_info("X", elem, [size])
+        y = helper.make_tensor_value_info("Y", elem, [size])
+        model = make_model_from_nodes(
+            [_fill_node(value, np.bool_), *nodes], [x], [y], initializers=[dims]
+        )
+        actual = self._run(model_runner, tmp_path, model, [data], expected)
+        assert actual.tobytes() == expected.tobytes()
 
     def test_shape_input_with_static_result(self, model_runner, tmp_path):
         """The shape is a graph input, but the model declares the result shape."""
