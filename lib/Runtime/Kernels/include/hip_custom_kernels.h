@@ -1574,6 +1574,39 @@ HIP_KERNEL_API int hip_winograd_f23_conv_f16(void* stream, const void* x, const 
  * library has no Winograd instances. */
 HIP_KERNEL_API int hip_winograd_f23_conv_f16_last_config(int* waves, int* fold_at_end, int* full_transform, int* kind);
 
+/* fp32 Winograd F(2x2, 3x3), stride 1, pad 1, NCHW. The filter store is
+ * G g G^T, blocked by the K rows of one work group: k_rows is 32, 64 or 80,
+ * or 0 for the rule (the least time for the padded rows). Pass the same k_rows
+ * to the three functions below.
+ *
+ * The size of the store in bytes (64 bytes per (K row, C), with K rounded up
+ * to a multiple of k_rows), or -1 for a bad argument. */
+HIP_KERNEL_API int64_t hip_winograd_f23_store_bytes_f32(int64_t K, int64_t C, int k_rows);
+
+/* Rewrite a [K, C, 3, 3] fp32 conv filter into that store. Returns the launch
+ * status, -1 for a bad argument, -3 when the filter is out of range. */
+HIP_KERNEL_API int hip_winograd_f23_weight_transform_f32(void* stream, const void* weights, void* store,
+                                                         int64_t K, int64_t C, int k_rows);
+
+/* The conv: x [1, C, H, W] -> y [1, K, H, W], from the store above (16-byte
+ * aligned). Optional bias [K] (null: none); act != 0 applies max(s, s * alpha)
+ * after the bias (alpha <= 1; 0 is ReLU, with ReLU of -inf 0 and a NaN kept).
+ * With a residual [1, K, H, W] (null: none, and then scale and alpha2 are not
+ * used), y = act2(act1(conv + bias) * scale + residual), where act2 is
+ * max(t, t * alpha2) (alpha2 1: none). It reads nothing outside x.
+ *
+ * block_width is reserved and must be 0. k_rows does not change a bit of the
+ * output.
+ *
+ * Returns 0, the launch status, -1 for a bad argument, -2 when this library
+ * has no fp32 instances for its arch, -3 for a shape the kernel does not take:
+ * N is not 1, C is not a multiple of 8, H or W is odd, W < 4, or H * W is
+ * 2^27 or more. */
+HIP_KERNEL_API int hip_winograd_f23_conv_f32(void* stream, const void* x, const void* store, const void* bias,
+                                             const void* residual, void* y, int64_t N, int64_t C, int64_t H,
+                                             int64_t W, int64_t K, int act, float alpha, float scale,
+                                             float alpha2, int k_rows, int block_width);
+
 /* Row-wise softmax over a flattened [rows, cols] row-major fp16 buffer,
  * reading `input` and writing normalized probabilities to `output`. Matches
  * ONNX Softmax semantics for axis = -1 on the flattened input. `input` may

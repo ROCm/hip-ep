@@ -59,7 +59,7 @@ LEAVES := cast/Xany_Yany_bf16 cast/Xfp32_Yfp64 \
 	rope/Xfp16_Wfp16_Yfp16 \
 	group_norm/Xfp16_Wfp16_Yfp16 group_norm/Xbf16_Wbf16_Ybf16 \
 	group_norm/Xfp32_Wfp32_Yfp32 group_norm/Xfp64_Wfp64_Yfp64 \
-	winograd_conv/Xfp16_Wfp16_Yfp16 \
+	winograd_conv/Xfp16_Wfp16_Yfp16 winograd_conv/Xfp32_Wfp32_Yfp32 \
 	qmoe_ragged_mm/Xfp16_Wu4_Yfp16
 
 ARCH  := $(patsubst --offload-arch=%,%,$(OFFLOAD))

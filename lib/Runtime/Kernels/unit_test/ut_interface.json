@@ -2889,6 +2889,182 @@
       "gaps": []
     },
     {
+      "leaf": "winograd_conv/Xfp32_Wfp32_Yfp32",
+      "package_executable": "hipdnn-kernel-ut-winograd-conv-xfp32-wfp32-yfp32.exe",
+      "source": "test_winograd_conv.cpp",
+      "capabilities": {
+        "coverage": true,
+        "timing": "shared",
+        "mode": "label_only",
+        "rank": false
+      },
+      "suite": {
+        "args": [
+          "--coverage"
+        ],
+        "coverage_default": "3"
+      },
+      "custom": {
+        "selected_by": "any flag other than --coverage; the four geometry flags --c --h --w --k are then required",
+        "make_args": "ARGS",
+        "params": [
+          {
+            "name": "c",
+            "flag": "--c",
+            "type": "int",
+            "required": true,
+            "description": "Input channels, a multiple of 8."
+          },
+          {
+            "name": "h",
+            "flag": "--h",
+            "type": "int",
+            "required": true,
+            "description": "Input and output height, even, >= 2 (3x3, stride 1, pad 1)."
+          },
+          {
+            "name": "w",
+            "flag": "--w",
+            "type": "int",
+            "required": true,
+            "description": "Input and output width, even, >= 4."
+          },
+          {
+            "name": "k",
+            "flag": "--k",
+            "type": "int",
+            "required": true,
+            "description": "Output channels, >= 1."
+          },
+          {
+            "name": "bias",
+            "flag": "--bias",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 1,
+            "description": "Fused bias [K]."
+          },
+          {
+            "name": "act",
+            "flag": "--act",
+            "type": "enum",
+            "choices": [
+              "none",
+              "relu",
+              "leaky"
+            ],
+            "exe_default": "none",
+            "description": "Fused activation after the bias."
+          },
+          {
+            "name": "alpha",
+            "flag": "--alpha",
+            "type": "float",
+            "exe_default": 0.1,
+            "description": "LeakyRelu slope of act, <= 1."
+          },
+          {
+            "name": "residual",
+            "flag": "--residual",
+            "type": "int",
+            "choices": [
+              0,
+              1
+            ],
+            "exe_default": 0,
+            "description": "Fused residual tail: act(conv + bias) * scale + residual, then post_act."
+          },
+          {
+            "name": "scale",
+            "flag": "--scale",
+            "type": "float",
+            "exe_default": 1.0,
+            "description": "Scale before the residual add."
+          },
+          {
+            "name": "post_act",
+            "flag": "--post-act",
+            "type": "enum",
+            "choices": [
+              "none",
+              "relu",
+              "leaky"
+            ],
+            "exe_default": "none",
+            "description": "Activation after the residual add."
+          },
+          {
+            "name": "post_alpha",
+            "flag": "--post-alpha",
+            "type": "float",
+            "exe_default": 0.1,
+            "description": "LeakyRelu slope of post_act, <= 1."
+          },
+          {
+            "name": "k_rows",
+            "flag": "--k-rows",
+            "type": "int",
+            "choices": [
+              0,
+              32,
+              64,
+              80
+            ],
+            "exe_default": 0,
+            "description": "K rows of a work group; 0 applies the launcher's rule."
+          }
+        ],
+        "constraints": [
+          "c is a multiple of 8, h and w are even, w >= 4",
+          "h * w is below 2^27; every dimension is at most 65536",
+          "alpha and post_alpha are at most 1",
+          "unknown, duplicate, incomplete or unsupported arguments exit 2"
+        ],
+        "checks": [
+          "c >= 8 and c % 8 == 0 and c <= 65536 and k >= 1 and k <= 65536",
+          "h >= 2 and h % 2 == 0 and h <= 65536 and w >= 4 and w % 2 == 0 and w <= 65536",
+          "h * w < 134217728",
+          "alpha <= 1 and post_alpha <= 1"
+        ]
+      },
+      "examples": [
+        {
+          "name": "suite_tier1",
+          "coverage": 1
+        },
+        {
+          "name": "sr_trunk_64x64",
+          "values": {
+            "c": 64,
+            "h": 64,
+            "w": 64,
+            "k": 64,
+            "act": "relu"
+          }
+        },
+        {
+          "name": "sr_residual_block",
+          "values": {
+            "c": 64,
+            "h": 64,
+            "w": 64,
+            "k": 64,
+            "residual": 1,
+            "scale": 0.5,
+            "post_act": "relu"
+          }
+        }
+      ],
+      "devices": [
+        "gfx1151"
+      ],
+      "devices_note": "The instances are compiled for gfx1151 only; every case prints SKIP on another GPU.",
+      "gaps": []
+    },
+    {
       "leaf": "gqa/decode/Xfp16_Wfp16_Yfp16",
       "package_executable": "hipdnn-kernel-ut-gqa-decode-xfp16-wfp16-yfp16.exe",
       "source": "test_gqa_decode.cpp",

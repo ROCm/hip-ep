@@ -1,0 +1,14 @@
+{
+"compiler":"HIP version: 7.16.26385-7da43026e4; AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606)",
+"fields":["vgpr", "scratch", "vgpr_spill", "occupancy", "insns", "lds_loads", "lds_load_bytes"],
+"allow":{
+},"kernels":{
+"winograd_conv_f32":{
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi32ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[204,0,0,7,1651,88,896],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi32ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[204,0,0,7,2045,88,896],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi64ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[226,0,0,6,2030,144,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi64ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[226,0,0,6,2393,144,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi80ELb0EEEvPKfS2_S2_S2_Pfiiiifff":[227,0,0,6,1985,112,1280],
+"_ZN12_GLOBAL__N_128winograd_f23_conv_f32_kernelILi80ELb1EEEvPKfS2_S2_S2_Pfiiiifff":[227,0,0,6,2357,112,1280]
+}
+}}

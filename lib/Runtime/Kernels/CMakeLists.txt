@@ -124,6 +124,7 @@ set(_kernel_sources
     hip/winograd_weight_kernel.hip
     # Winograd F(2x2, 3x3) conv entry; the instances are added per arch below.
     hip/winograd/winograd_conv_kernel.hip
+    hip/winograd/winograd_conv_f32_kernel.hip
     hip/scaled_masked_softmax_kernel.hip
     hip/nonzero_kernel.hip
     hip/strided_copy_kernel.hip
@@ -162,6 +163,17 @@ set_source_files_properties(hip/winograd/winograd_conv_kernel.hip
     PROPERTIES OBJECT_DEPENDS "${_winograd_entry_headers}")
 set_source_files_properties(hip/winograd_weight_kernel.hip
     PROPERTIES OBJECT_DEPENDS "${_winograd_abi_header}")
+# The fp32 instances (no WMMA), with the same options.
+set(_winograd_f32_instance_sources hip/winograd/winograd_conv_f32.hip)
+set(_winograd_f32_headers
+    ${_winograd_abi_header}
+    ${CMAKE_CURRENT_SOURCE_DIR}/hip/winograd/winograd_conv_f32.h
+)
+set_source_files_properties(${_winograd_f32_instance_sources}
+    PROPERTIES COMPILE_OPTIONS "-O3;-std=c++17"
+               OBJECT_DEPENDS "${_winograd_f32_headers}")
+set_source_files_properties(hip/winograd/winograd_conv_f32_kernel.hip
+    PROPERTIES OBJECT_DEPENDS "${_winograd_f32_headers}")
 set(_winograd_include_dirs ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The kernels of llama.cpp's ggml path, built with it (HIPDNN_EP_BUILD_GGML).
 set(_ggml_kernel_sources
@@ -427,6 +439,15 @@ foreach(_arch IN LISTS HIP_ARCHITECTURES)
             -DHIP_WINOGRAD_DEVICE_GFX11=0)
     else()
         list(APPEND _compile_options -DHIP_WINOGRAD_NO_INSTANCES=1)
+    endif()
+    # The fp32 instances have no WMMA and no operand format, so every slice builds
+    # them for its own arch, gfx11-generic too: on a gfx1151 that code is not
+    # slower than one compiled for gfx1151. The other archs have no instances, so
+    # the compiler must not emit fp32 Winograd for them.
+    if(_arch MATCHES "^gfx115[0-3]$|^gfx11-generic$|^gfx117[0-2]$|^gfx11-7-generic$|^gfx12-generic$|^gfx120[01]$")
+        list(APPEND _arch_kernel_sources ${_winograd_f32_instance_sources})
+    else()
+        list(APPEND _compile_options -DHIP_WINOGRAD_F32_NO_INSTANCES=1)
     endif()
     if(_winograd_link_gfx1151 AND NOT TARGET custom_kernels_winograd_gfx1151)
         set(_winograd_compile_options
