@@ -39,6 +39,24 @@
 // element of the first half must come from the same element of one tensor
 // as its partner in the second half.
 //
+// The other common form rotates neighbours instead of halves:
+//
+//   rotate_pairs(q)[..., 2j]     = -q[..., 2j + 1]
+//   rotate_pairs(q)[..., 2j + 1] =  q[..., 2j]
+//
+// with cos and sin that hold each value twice in a row on the last axis:
+//
+//   // q: 1x8x4x16, cos and sin: 1x8x1x16
+//   %p  = tensor.expand_shape %q : tensor<1x8x4x8x2>
+//   %re = tensor.extract_slice %p[0, 0, 0, 0, 0] [1, 8, 4, 8, 1]
+//   %im = tensor.extract_slice %p[0, 0, 0, 0, 1] [1, 8, 4, 8, 1]
+//   %r  = tensor.collapse_shape of concat(hip.neg(%im), %re) on the last axis
+//
+// It becomes hip.rope {interleaved = 1} with every second element of cos and
+// sin as its tables. That neighbours in cos and sin agree is proven op by op:
+// a broadcast of a last axis of extent 1 makes them equal, and reshapes,
+// unary elementwise ops and concatenations of such tensors keep them equal.
+//
 //===----------------------------------------------------------------------===//
 
 #include "hip/Dialect/Hip/IR/HipDialect.h"
@@ -463,48 +481,74 @@ bool isLastAxisWindow(tensor::ExtractSliceOp slice, Value source,
   return true;
 }
 
-// The two pieces of `value` along its last axis, each half of it, when it is
-// a concatenation: a hip.concat of two inputs, or two insert_slices into an
-// empty tensor.
-std::optional<std::pair<Value, Value>> getHalves(Value value) {
-  auto type = cast<RankedTensorType>(value.getType());
+// The pieces `value` is put together from along one axis, in order: the
+// inputs of a hip.concat, or what insert_slices into an empty tensor write
+// when they cover it.
+struct Pieces {
+  int64_t axis;
+  SmallVector<Value> values;
+};
+
+std::optional<Pieces> getPieces(Value value) {
+  RankedTensorType type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || !type.hasStaticShape())
+    return std::nullopt;
   int64_t rank = type.getRank();
-  int64_t half = type.getShape().back() / 2;
-  if (auto concat = value.getDefiningOp<ConcatOp>()) {
-    if (concat.getInputs().size() != 2 || concat.getAxis() != rank - 1)
-      return std::nullopt;
-    return std::make_pair(concat.getInputs()[0], concat.getInputs()[1]);
-  }
-  Value pieces[2];
+  if (auto concat = value.getDefiningOp<ConcatOp>())
+    return Pieces{static_cast<int64_t>(concat.getAxis()),
+                  SmallVector<Value>(concat.getInputs())};
+
+  std::optional<int64_t> axis;
+  SmallVector<std::pair<int64_t, Value>> parts; // offset on the axis, source
   Value current = value;
-  for (int i = 0; i < 2; ++i) {
-    auto insert = current.getDefiningOp<tensor::InsertSliceOp>();
-    if (!insert || !hasStaticSlice(insert) ||
-        insert.getSourceType().getRank() != rank)
+  while (auto insert = current.getDefiningOp<tensor::InsertSliceOp>()) {
+    if (!hasStaticSlice(insert) || insert.getSourceType().getRank() != rank)
       return std::nullopt;
-    SmallVector<int64_t> offsets, sizes;
-    for (auto [o, s, t] :
-         llvm::zip(insert.getMixedOffsets(), insert.getMixedSizes(),
-                   insert.getMixedStrides())) {
+    int64_t offset = 0;
+    for (auto [d, o, s, t] :
+         llvm::enumerate(insert.getMixedOffsets(), insert.getMixedSizes(),
+                         insert.getMixedStrides())) {
       if (*getConstantIntValue(t) != 1)
         return std::nullopt;
-      offsets.push_back(*getConstantIntValue(o));
-      sizes.push_back(*getConstantIntValue(s));
-    }
-    for (int64_t d = 0; d + 1 < rank; ++d)
-      if (offsets[d] != 0 || sizes[d] != type.getDimSize(d))
+      if (*getConstantIntValue(s) == type.getDimSize(d))
+        continue;
+      if (axis.value_or(d) != static_cast<int64_t>(d))
         return std::nullopt;
-    if (sizes.back() != half || (offsets.back() != 0 && offsets.back() != half))
-      return std::nullopt;
-    Value &slot = pieces[offsets.back() == 0 ? 0 : 1];
-    if (slot)
-      return std::nullopt;
-    slot = insert.getSource();
+      axis = d;
+      offset = *getConstantIntValue(o);
+    }
+    parts.push_back({offset, insert.getSource()});
     current = insert.getDest();
   }
-  if (!current.getDefiningOp<tensor::EmptyOp>() || !pieces[0] || !pieces[1])
+  if (!axis || !current.getDefiningOp<tensor::EmptyOp>())
     return std::nullopt;
-  return std::make_pair(pieces[0], pieces[1]);
+  llvm::sort(parts, llvm::less_first());
+  Pieces pieces{*axis, {}};
+  int64_t end = 0;
+  for (auto [offset, source] : parts) {
+    if (offset != end)
+      return std::nullopt;
+    end += cast<RankedTensorType>(source.getType()).getDimSize(*axis);
+    pieces.values.push_back(source);
+  }
+  if (end != type.getDimSize(*axis))
+    return std::nullopt;
+  return pieces;
+}
+
+// The two pieces of `value` along its last axis, each half of it, when it is
+// a concatenation.
+std::optional<std::pair<Value, Value>> getHalves(Value value) {
+  auto type = cast<RankedTensorType>(value.getType());
+  std::optional<Pieces> pieces = getPieces(value);
+  if (!pieces || pieces->axis != type.getRank() - 1 ||
+      pieces->values.size() != 2)
+    return std::nullopt;
+  for (Value piece : pieces->values)
+    if (2 * cast<RankedTensorType>(piece.getType()).getShape().back() !=
+        type.getShape().back())
+      return std::nullopt;
+  return std::make_pair(pieces->values[0], pieces->values[1]);
 }
 
 // Whether `value` is rotate_half(q): concat(-q[..., h:], q[..., :h]).
@@ -525,14 +569,111 @@ bool isRotateHalf(Value value, Value q) {
 }
 
 //===----------------------------------------------------------------------===//
+// rotate_pairs
+//===----------------------------------------------------------------------===//
+
+// `value` with the reshapes that define it removed: the same elements in the
+// same row-major order.
+Value skipReshapes(Value value) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (!isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(def))
+      break;
+    value = def->getOperand(0);
+  }
+  return value;
+}
+
+// Whether `value` is, up to reshapes, element `index` of every pair of
+// neighbours of `q` in row-major order: a slice of `q` seen as [..., 2].
+bool isPairElement(Value value, Value q, int64_t index) {
+  auto slice = skipReshapes(value).getDefiningOp<tensor::ExtractSliceOp>();
+  if (!slice)
+    return false;
+  auto pairs = cast<RankedTensorType>(slice.getSource().getType());
+  return pairs.hasStaticShape() && pairs.getRank() >= 1 &&
+         pairs.getShape().back() == 2 &&
+         isLastAxisWindow(slice, slice.getSource(), index, 1) &&
+         skipReshapes(slice.getSource()) == skipReshapes(q);
+}
+
+// Whether `value` is rotate_pairs(q): each pair (a, b) of neighbours on the
+// last axis of q turned into (-b, a).
+bool isRotatePairs(Value value, Value q) {
+  if (value.getType() != q.getType())
+    return false;
+  Value pairs = skipReshapes(value);
+  auto type = dyn_cast<RankedTensorType>(pairs.getType());
+  if (!type || !type.hasStaticShape() || type.getRank() < 1 ||
+      type.getShape().back() != 2)
+    return false;
+  std::optional<std::pair<Value, Value>> halves = getHalves(pairs);
+  if (!halves)
+    return false;
+  auto neg = skipReshapes(halves->first).getDefiningOp<NegOp>();
+  return neg && isPairElement(neg.getX(), q, 1) &&
+         isPairElement(halves->second, q, 0);
+}
+
+// Whether elements 2m and 2m + 1 of `value`, in row-major order, are equal
+// for every m, by the way it is built. While the last axis is even these are
+// neighbours on it, and a reshape does not change the row-major order.
+bool hasEqualPairs(Value value) {
+  auto isEven = [](RankedTensorType type) {
+    return type.getShape().back() % 2 == 0;
+  };
+  // The tensors that have to hold equal pairs for `value` to do so.
+  llvm::SetVector<Value> tensors;
+  tensors.insert(value);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    Value current = tensors[i];
+    auto type = dyn_cast<RankedTensorType>(current.getType());
+    Operation *def = current.getDefiningOp();
+    if (i >= kMaxOps || !def || !type || !type.hasStaticShape() ||
+        type.getRank() < 1)
+      return false;
+    if (Value data = getUniformOperand(def)) {
+      tensors.insert(data);
+      continue;
+    }
+    if (isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp>(def)) {
+      tensors.insert(def->getOperand(0));
+      continue;
+    }
+    if (!isEven(type))
+      return false;
+    if (auto expand = dyn_cast<ExpandOp>(def)) {
+      auto from = dyn_cast<RankedTensorType>(expand.getInput().getType());
+      if (!from || !from.hasStaticShape() || from.getRank() < 1)
+        return false;
+      // A last axis of extent 1 repeated: all of its elements are equal.
+      if (from.getShape().back() == 1)
+        continue;
+      if (from.getShape().back() != type.getShape().back())
+        return false;
+      tensors.insert(expand.getInput());
+      continue;
+    }
+    std::optional<Pieces> pieces = getPieces(current);
+    if (!pieces || !llvm::all_of(pieces->values, [&](Value piece) {
+          return isEven(cast<RankedTensorType>(piece.getType()));
+        }))
+      return false;
+    tensors.insert(pieces->values.begin(), pieces->values.end());
+  }
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
 // The pattern
 //===----------------------------------------------------------------------===//
 
 // The table hip.rope reads, [batch, seq, d / 2], from a cos or sin operand
-// that broadcasts onto q: its first half on the last axis, with the head axis
-// (of extent 1) dropped and the batch broadcast when q has more.
+// that broadcasts onto q: its first half on the last axis, or every second
+// element of it when `interleaved`, with the head axis (of extent 1) dropped
+// and the batch broadcast when q has more.
 Value buildTable(PatternRewriter &rewriter, Location loc, Value context,
-                 Value full, int64_t headAxis, int64_t batch) {
+                 Value full, int64_t headAxis, int64_t batch,
+                 bool interleaved) {
   auto type = cast<RankedTensorType>(full.getType());
   int64_t rank = type.getRank();
   int64_t half = type.getShape().back() / 2;
@@ -542,6 +683,8 @@ Value buildTable(PatternRewriter &rewriter, Location loc, Value context,
   SmallVector<OpFoldResult> sizeAttrs, strides(rank, rewriter.getIndexAttr(1));
   for (int64_t s : sizes)
     sizeAttrs.push_back(rewriter.getIndexAttr(s));
+  if (interleaved)
+    strides.back() = rewriter.getIndexAttr(2);
   Value slice = tensor::ExtractSliceOp::create(
       rewriter, loc, RankedTensorType::get(sizes, type.getElementType()), full,
       offsets, sizeAttrs, strides);
@@ -577,7 +720,7 @@ Value buildTable(PatternRewriter &rewriter, Location loc, Value context,
       ->getResult(0);
 }
 
-struct RotateHalfToRope : public OpRewritePattern<AddOp> {
+struct RotationToRope : public OpRewritePattern<AddOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(AddOp add,
@@ -610,20 +753,21 @@ struct RotateHalfToRope : public OpRewritePattern<AddOp> {
         for (auto [rotated, sin] :
              {std::pair(sinMul.getLhs(), sinMul.getRhs()),
               std::pair(sinMul.getRhs(), sinMul.getLhs())}) {
-          if (!isRotateHalf(rotated, q))
+          bool interleaved = isRotatePairs(rotated, q);
+          if (!interleaved && !isRotateHalf(rotated, q))
             continue;
-          if (succeeded(rewrite(add, q, cos, sin, rewriter)))
+          if (succeeded(rewrite(add, q, cos, sin, interleaved, rewriter)))
             return success();
         }
       }
     }
-    return rewriter.notifyMatchFailure(add, "not q * cos + rotate_half(q) * "
-                                            "sin with matching halves");
+    return rewriter.notifyMatchFailure(add, "not q * cos + rotate(q) * sin "
+                                            "with matching halves or pairs");
   }
 
 private:
   LogicalResult rewrite(AddOp add, Value q, Value cos, Value sin,
-                        PatternRewriter &rewriter) const {
+                        bool interleaved, PatternRewriter &rewriter) const {
     auto qType = cast<RankedTensorType>(q.getType());
     auto cosType = getStaticType(cos);
     int64_t rank = qType.getRank();
@@ -662,7 +806,8 @@ private:
     } else if (cShape[1] != qShape[1]) {
       return failure();
     }
-    if (!hasEqualHalves(cos) || !hasEqualHalves(sin))
+    if (interleaved ? !hasEqualPairs(cos) || !hasEqualPairs(sin)
+                    : !hasEqualHalves(cos) || !hasEqualHalves(sin))
       return failure();
 
     Location loc = add.getLoc();
@@ -677,8 +822,10 @@ private:
       sin =
           tensor::ExpandShapeOp::create(rewriter, loc, paddedType, sin, groups);
     }
-    Value cosTable = buildTable(rewriter, loc, context, cos, headAxis, batch);
-    Value sinTable = buildTable(rewriter, loc, context, sin, headAxis, batch);
+    Value cosTable =
+        buildTable(rewriter, loc, context, cos, headAxis, batch, interleaved);
+    Value sinTable =
+        buildTable(rewriter, loc, context, sin, headAxis, batch, interleaved);
     Type elementType = qType.getElementType();
     int64_t headDim = qShape.back();
 
@@ -696,7 +843,7 @@ private:
     Value rope =
         RopeOp::create(rewriter, loc, context, input, /*position_ids=*/Value(),
                        cosTable, sinTable, init,
-                       rewriter.getI64IntegerAttr(/*interleaved=*/0),
+                       rewriter.getI64IntegerAttr(interleaved ? 1 : 0),
                        rewriter.getI64IntegerAttr(numHeads),
                        rewriter.getI64IntegerAttr(headDim))
             ->getResult(0);
@@ -713,5 +860,5 @@ private:
 
 void AddOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                         MLIRContext *context) {
-  patterns.add<RotateHalfToRope>(context);
+  patterns.add<RotationToRope>(context);
 }
