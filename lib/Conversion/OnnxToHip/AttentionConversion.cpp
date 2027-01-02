@@ -456,31 +456,40 @@ AttentionToHip::matchAndRewrite(mlir::Operation *op,
 
   // seqlens_k is a [B] i32 tensor. Bidirectional no-past attention ignores it
   // and treats every key as valid, so store the full sequence length. Causal
-  // no-past attention uses ORT's prefill sentinel (-1): the runtime then sets
-  // total_seq = S and past_len = 0. Storing S itself would be read as S+1 and
-  // rejected because the present buffer only holds S keys.
+  // attention follows the GQA convention, total length - 1, which is S - 1
+  // without a past. Do not use -1 for "no past": ONNX Runtime refuses it, and
+  // the fp16 decode kernels, which run for S = 1, read it as no keys at all.
   auto i32Ty = rewriter.getIntegerType(32);
   auto seqlensKType = mlir::RankedTensorType::get(
       {hiddenType.isDynamicDim(0) ? mlir::ShapedType::kDynamic : batch}, i32Ty);
-  // A dynamic batch broadcasts one rank-0 value on the device; a host fill
-  // loop would store into a pooled device buffer.
+  // A dynamic batch, and a causal dynamic sequence, broadcast one rank-0 value
+  // on the device; a host fill loop would store into a pooled device buffer.
   auto broadcastToBatch = [&](mlir::Value scalar) {
     mlir::Value shape =
-        buildShapeTensor(rewriter, loc, mlir::OpFoldResult(batchDyn));
+        buildShapeTensor(rewriter, loc, foldDim(batchDyn, batch));
     mlir::Value init = mlir::tensor::EmptyOp::create(
-        rewriter, loc, seqlensKType, mlir::ValueRange{batchDyn});
+        rewriter, loc, seqlensKType,
+        batchDyn ? mlir::ValueRange{batchDyn} : mlir::ValueRange{});
     return mlir::hip::ExpandOp::create(rewriter, loc, context, scalar, shape,
                                        init)
         ->getResult(0);
   };
   mlir::Value seqlensK;
   if (!noCausal) {
-    if (batchDyn) {
+    if (seqDyn) {
+      mlir::Value one = mlir::arith::ConstantIndexOp::create(rewriter, loc, 1);
+      mlir::Value last = mlir::arith::IndexCastOp::create(
+          rewriter, loc, i32Ty,
+          mlir::arith::SubIOp::create(rewriter, loc, seqDyn, one));
+      seqlensK = broadcastToBatch(mlir::tensor::FromElementsOp::create(
+          rewriter, loc, mlir::RankedTensorType::get({}, i32Ty),
+          mlir::ValueRange{last}));
+    } else if (batchDyn) {
       seqlensK = broadcastToBatch(buildRank0Constant(
-          rewriter, loc, rewriter.getIntegerAttr(i32Ty, -1)));
+          rewriter, loc, rewriter.getIntegerAttr(i32Ty, seqLen - 1)));
     } else {
       auto attr = mlir::DenseElementsAttr::get(
-          seqlensKType, rewriter.getIntegerAttr(i32Ty, -1));
+          seqlensKType, rewriter.getIntegerAttr(i32Ty, seqLen - 1));
       seqlensK = mlir::arith::ConstantOp::create(rewriter, loc, attr);
     }
   } else if (!batchDyn && !seqDyn) {
@@ -531,7 +540,9 @@ AttentionToHip::matchAndRewrite(mlir::Operation *op,
   return buildHipGqaCall(op, rewriter, context, query, key, value,
                          /*pastKey=*/nullptr, /*pastValue=*/nullptr, seqlensK,
                          totalSeqLen, numHeads, scale, noCausal, outputType,
-                         presentType, presentType, attentionBias);
+                         presentType, presentType, attentionBias,
+                         /*presentLength=*/nullptr,
+                         /*uniformSeqlensK=*/!noCausal);
 }
 
 } // namespace

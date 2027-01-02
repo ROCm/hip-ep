@@ -80,7 +80,7 @@ module {
                                           %qkv_b: tensor<3840xf16>)
       -> tensor<1x1500x1280xf16> {
     // Causal self-attention. no_causal defaults to false and is omitted.
-    // seqlens_k is the ORT prefill sentinel -1, not the sequence length.
+    // seqlens_k is the total length - 1.
     %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
          domain_name = "com.microsoft", num_heads = 20 : i64,
          qkv_hidden_sizes = [1280, 1280, 1280],
@@ -90,9 +90,10 @@ module {
          mask_filter_value = -10000.0 : f32}
          : (tensor<1x1500x1280xf16>, tensor<1280x3840xf16>, tensor<3840xf16>)
          -> tensor<1x1500x1280xf16>
-    // CHECK: arith.constant dense<-1> : tensor<1xi32>
+    // CHECK: arith.constant dense<1499> : tensor<1xi32>
     // CHECK: hip.gqa
     // CHECK-NOT: no_causal
+    // CHECK-SAME: uniform_seqlens_k
     // CHECK: return
     return %0 : tensor<1x1500x1280xf16>
   }
@@ -213,5 +214,63 @@ module {
     // CHECK-NOT: hip.gqa
     // CHECK: return
     return %0 : tensor<1x4x32xf16>
+  }
+
+  // One token: the length entry is 0. The decode kernel would read -1 as no
+  // keys at all.
+  // CHECK-LABEL: func.func @attn_causal_one_token
+  func.func @attn_causal_one_token(%x: tensor<2x1x128xf16>,
+                                   %qkv_w: tensor<128x384xf16>,
+                                   %qkv_b: tensor<384xf16>) -> tensor<2x1x128xf16> {
+    %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
+         domain_name = "com.microsoft", num_heads = 2 : i64,
+         unidirectional = 1 : i64}
+         : (tensor<2x1x128xf16>, tensor<128x384xf16>, tensor<384xf16>)
+         -> tensor<2x1x128xf16>
+    // CHECK-NOT: dense<-1>
+    // CHECK: %[[LEN:.*]] = arith.constant dense<0> : tensor<2xi32>
+    // CHECK-NOT: dense<-1>
+    // CHECK: hip.gqa({{.*}}) ins({{.*}}, %[[LEN]], %{{[^,]*}} :
+    // CHECK-SAME: uniform_seqlens_k
+    return %0 : tensor<2x1x128xf16>
+  }
+
+  // A dynamic sequence: S - 1 from the host, broadcast to the static batch.
+  // CHECK-LABEL: func.func @attn_causal_dynamic_seq
+  func.func @attn_causal_dynamic_seq(%x: tensor<2x?x128xf16>,
+                                     %qkv_w: tensor<128x384xf16>,
+                                     %qkv_b: tensor<384xf16>) -> tensor<2x?x128xf16> {
+    %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
+         domain_name = "com.microsoft", num_heads = 2 : i64,
+         unidirectional = 1 : i64}
+         : (tensor<2x?x128xf16>, tensor<128x384xf16>, tensor<384xf16>)
+         -> tensor<2x?x128xf16>
+    // CHECK: %[[S:.*]] = tensor.dim
+    // CHECK: %[[LAST:.*]] = arith.subi %[[S]], %{{.*}} : index
+    // CHECK: %[[LASTI32:.*]] = arith.index_cast %[[LAST]] : index to i32
+    // CHECK: %[[SCALAR:.*]] = tensor.from_elements %[[LASTI32]] : tensor<i32>
+    // CHECK: %[[LEN:.*]] = hip.expand({{.*}}) ins(%[[SCALAR]], {{.*}}) outs({{.*}} : tensor<2xi32>)
+    // CHECK: hip.gqa({{.*}}) ins({{.*}}, %[[LEN]], %{{[^,]*}} :
+    // CHECK-SAME: uniform_seqlens_k
+    return %0 : tensor<2x?x128xf16>
+  }
+
+  // A dynamic batch with one token.
+  // CHECK-LABEL: func.func @attn_causal_dynamic_batch
+  func.func @attn_causal_dynamic_batch(%x: tensor<?x1x128xf16>,
+                                       %qkv_w: tensor<128x384xf16>,
+                                       %qkv_b: tensor<384xf16>) -> tensor<?x1x128xf16> {
+    %0 = "onnx.Custom"(%x, %qkv_w, %qkv_b) {function_name = "Attention",
+         domain_name = "com.microsoft", num_heads = 2 : i64,
+         unidirectional = 1 : i64}
+         : (tensor<?x1x128xf16>, tensor<128x384xf16>, tensor<384xf16>)
+         -> tensor<?x1x128xf16>
+    // CHECK-NOT: dense<-1>
+    // CHECK: %[[LAST:.*]] = hip.constant {{.*}}dense<0> : tensor<i32>
+    // CHECK-NOT: dense<-1>
+    // CHECK: %[[LEN:.*]] = hip.expand({{.*}}) ins(%[[LAST]], {{.*}}) outs({{.*}} : tensor<?xi32>)
+    // CHECK: hip.gqa({{.*}}) ins({{.*}}, %[[LEN]], %{{[^,]*}} :
+    // CHECK-SAME: uniform_seqlens_k
+    return %0 : tensor<?x1x128xf16>
   }
 }
