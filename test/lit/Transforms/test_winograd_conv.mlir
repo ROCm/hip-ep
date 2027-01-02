@@ -23,6 +23,14 @@
 // 12. odd_channels  - an odd input channel count runs as Winograd too
 // 13. computed_coords - a conv whose result becomes a grid_sample grid and,
 //     through Floor and a cast, gather indices runs as Winograd too
+// 14. channel_slice - a conv that reads a channel slice of one image reads it
+//     in place and runs as Winograd
+// 15. channel_slice_batch - with two images the slice has a gap: rocMLIR
+// 16. channel_slice_of_view - a slice of a transpose would be stored: rocMLIR
+// 17. row_slice - a slice along H is not contiguous: rocMLIR
+// 18. channel_slice_unaligned - a slice that starts off a 16-byte boundary
+//     would be copied: rocMLIR
+// 19. channel_slice_gate - the gate decides for a slice too: 512 -> 512
 // ============================================================================
 
 // RUN: hip-mlir-opt %s --split-input-file --hip-winograd-conv | FileCheck %s
@@ -281,4 +289,122 @@ func.func @computed_coords(%ctx: !hip.context, %feat: tensor<1x32x64x64xf16>,
   %g = hip.gather(%ctx) ins(%tab, %idx : tensor<4096xf16>, tensor<1x2x64x64xi64>)
       outs(%i5 : tensor<1x2x64x64xf16>) {axis = 0 : i64} : tensor<1x2x64x64xf16>
   return %s, %g : tensor<1x32x64x64xf16>, tensor<1x2x64x64xf16>
+}
+
+// -----
+
+// Channels 48 to 95 of one image are one contiguous run.
+// CHECK-LABEL: func.func @channel_slice(
+// CHECK-NOT: hip.conv(
+// CHECK: %[[S:.*]] = tensor.extract_slice
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]],
+func.func @channel_slice(%ctx: !hip.context, %x: tensor<1x120x64x64xf16>)
+    -> tensor<1x48x64x64xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %s = tensor.extract_slice %x[0, 48, 0, 0] [1, 48, 64, 64] [1, 1, 1, 1]
+      : tensor<1x120x64x64xf16> to tensor<1x48x64x64xf16>
+  %i0 = tensor.empty() : tensor<1x48x64x64xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x48x64x64xf16>,
+      tensor<48x48x3x3xf16>) outs(%i0 : tensor<1x48x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x48x64x64xf16>
+  return %c : tensor<1x48x64x64xf16>
+}
+
+// -----
+
+// Two images: the slice is two runs.
+// CHECK-LABEL: func.func @channel_slice_batch(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv(
+func.func @channel_slice_batch(%ctx: !hip.context, %x: tensor<2x120x64x64xf16>)
+    -> tensor<2x48x64x64xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %s = tensor.extract_slice %x[0, 48, 0, 0] [2, 48, 64, 64] [1, 1, 1, 1]
+      : tensor<2x120x64x64xf16> to tensor<2x48x64x64xf16>
+  %i0 = tensor.empty() : tensor<2x48x64x64xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<2x48x64x64xf16>,
+      tensor<48x48x3x3xf16>) outs(%i0 : tensor<2x48x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x48x64x64xf16>
+  return %c : tensor<2x48x64x64xf16>
+}
+
+// -----
+
+// rocMLIR reads the transpose and the slice as one view.
+// CHECK-LABEL: func.func @channel_slice_of_view(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv(
+func.func @channel_slice_of_view(%ctx: !hip.context, %x: tensor<1x64x64x120xf16>)
+    -> tensor<1x48x64x64xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %it = tensor.empty() : tensor<1x120x64x64xf16>
+  %t = hip.transpose(%ctx) ins(%x : tensor<1x64x64x120xf16>)
+      outs(%it : tensor<1x120x64x64xf16>) {perm = [0, 3, 1, 2]} : tensor<1x120x64x64xf16>
+  %s = tensor.extract_slice %t[0, 48, 0, 0] [1, 48, 64, 64] [1, 1, 1, 1]
+      : tensor<1x120x64x64xf16> to tensor<1x48x64x64xf16>
+  %i0 = tensor.empty() : tensor<1x48x64x64xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x48x64x64xf16>,
+      tensor<48x48x3x3xf16>) outs(%i0 : tensor<1x48x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x48x64x64xf16>
+  return %c : tensor<1x48x64x64xf16>
+}
+
+// -----
+
+// Rows 64 to 127 of each channel: one run per channel.
+// CHECK-LABEL: func.func @row_slice(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv(
+func.func @row_slice(%ctx: !hip.context, %x: tensor<1x48x128x64xf16>)
+    -> tensor<1x48x64x64xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<48x48x3x3xf16>} : tensor<48x48x3x3xf16>
+  %s = tensor.extract_slice %x[0, 0, 64, 0] [1, 48, 64, 64] [1, 1, 1, 1]
+      : tensor<1x48x128x64xf16> to tensor<1x48x64x64xf16>
+  %i0 = tensor.empty() : tensor<1x48x64x64xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x48x64x64xf16>,
+      tensor<48x48x3x3xf16>) outs(%i0 : tensor<1x48x64x64xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x48x64x64xf16>
+  return %c : tensor<1x48x64x64xf16>
+}
+
+// -----
+
+// Channel 1 of 35x35 f16 images starts at byte 2450.
+// CHECK-LABEL: func.func @channel_slice_unaligned(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv(
+func.func @channel_slice_unaligned(%ctx: !hip.context, %x: tensor<1x97x35x35xf16>)
+    -> tensor<1x96x35x35xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<96x96x3x3xf16>} : tensor<96x96x3x3xf16>
+  %s = tensor.extract_slice %x[0, 1, 0, 0] [1, 96, 35, 35] [1, 1, 1, 1]
+      : tensor<1x97x35x35xf16> to tensor<1x96x35x35xf16>
+  %i0 = tensor.empty() : tensor<1x96x35x35xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x96x35x35xf16>,
+      tensor<96x96x3x3xf16>) outs(%i0 : tensor<1x96x35x35xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x96x35x35xf16>
+  return %c : tensor<1x96x35x35xf16>
+}
+
+// -----
+
+// As big_small, behind a slice.
+// CHECK-LABEL: func.func @channel_slice_gate(
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv(
+func.func @channel_slice_gate(%ctx: !hip.context, %x: tensor<1x1024x16x16xf16>)
+    -> tensor<1x512x16x16xf16> {
+  %w = hip.constant {value = dense<0.5> : tensor<512x512x3x3xf16>} : tensor<512x512x3x3xf16>
+  %s = tensor.extract_slice %x[0, 512, 0, 0] [1, 512, 16, 16] [1, 1, 1, 1]
+      : tensor<1x1024x16x16xf16> to tensor<1x512x16x16xf16>
+  %i0 = tensor.empty() : tensor<1x512x16x16xf16>
+  %c = hip.conv(%ctx) ins(%s, %w : tensor<1x512x16x16xf16>,
+      tensor<512x512x3x3xf16>) outs(%i0 : tensor<1x512x16x16xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x512x16x16xf16>
+  return %c : tensor<1x512x16x16xf16>
 }

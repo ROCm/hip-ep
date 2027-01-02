@@ -22,9 +22,13 @@
 // 9. two_convs       - add(conv, conv): exactly one takes the add
 // 10. view_residual  - a transposed residual stays an add
 // 11. scale_not_splat - a per-channel scale stops the chain
-// 12. sliced_group   - a conv read only through slices stays a hip.conv
-// 13. sliced_group_relu - also through a shared pointwise op
-// 13a. sliced_group_chain - also through two pointwise ops in a row
+// 12. sliced_group   - a conv read only through channel slices of one image,
+//                      which are read in place: Winograd
+// 12a. sliced_group_batch - batch 2, the slices are not contiguous: hip.conv
+// 12b. sliced_group_rows - one slice is along H: hip.conv
+// 12c. sliced_group_no_winograd_reader - no slice feeds a Winograd conv: hip.conv
+// 13. sliced_group_relu - the kernel takes the shared Relu: Winograd
+// 13a. sliced_group_chain - it does not take the scale behind the Relu: hip.conv
 // 13b. sliced_after_view - a transpose before the slices is not a pointwise
 //                      op: not a sliced group, the conv runs as Winograd
 // 13c. sliced_and_read - one slice reader and one other reader: Winograd
@@ -330,11 +334,39 @@ func.func @scale_not_splat(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: t
 
 // -----
 
-// A conv whose every reader slices it is a merged sibling group: rocMLIR.
-// CHECK-LABEL: func.func @sliced_group
+// A conv whose every reader slices it is a merged sibling group. Channel slices
+// of one image are contiguous, so a Winograd conv reads its slice in place, and
+// the merged conv is one too.
+// CHECK-LABEL: func.func @sliced_group(
+// CHECK-NOT: hip.conv(
+// CHECK: %[[C:.*]] = hip.winograd_conv
+// CHECK: %[[S:.*]] = tensor.extract_slice %[[C]][0, 0, 0, 0]
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]],
+func.func @sliced_group(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x32x32xf16>)
+    -> tensor<1x32x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %y = tensor.extract_slice %c[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
+  %wy = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %iy = tensor.empty() : tensor<1x32x32x32xf16>
+  %q = hip.conv(%ctx) ins(%y, %wy : tensor<1x32x32x32xf16>, tensor<32x32x3x3xf16>) outs(%iy : tensor<1x32x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x32x32xf16>
+  return %q : tensor<1x32x32x32xf16>
+}
+
+// -----
+
+// No slice feeds a Winograd conv: the readers slice the tensor themselves and
+// the group stays on rocMLIR.
+// CHECK-LABEL: func.func @sliced_group_no_winograd_reader
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
-func.func @sliced_group(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x32x32xf16>)
+func.func @sliced_group_no_winograd_reader(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tensor<1x64x32x32xf16>)
     -> tensor<1x32x32x32xf16> {
   %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
   %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
@@ -348,11 +380,62 @@ func.func @sliced_group(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>, %r: tens
 
 // -----
 
-// The merge applies the members' shared Relu to the merged result before the
-// slices: still a merged group.
-// CHECK-LABEL: func.func @sliced_group_relu
+// With two images a channel slice has a gap between them: rocMLIR.
+// CHECK-LABEL: func.func @sliced_group_batch
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
+func.func @sliced_group_batch(%ctx: !hip.context, %x: tensor<2x64x32x32xf16>)
+    -> tensor<2x32x32x32xf16> {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<2x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<2x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<2x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x64x32x32xf16>
+  %y = tensor.extract_slice %c[0, 0, 0, 0] [2, 32, 32, 32] [1, 1, 1, 1] : tensor<2x64x32x32xf16> to tensor<2x32x32x32xf16>
+  %wy = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %iy = tensor.empty() : tensor<2x32x32x32xf16>
+  %q = hip.conv(%ctx) ins(%y, %wy : tensor<2x32x32x32xf16>, tensor<32x32x3x3xf16>) outs(%iy : tensor<2x32x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<2x32x32x32xf16>
+  return %q : tensor<2x32x32x32xf16>
+}
+
+// -----
+
+// A slice of the rows is not contiguous: rocMLIR, whatever the other slices are.
+// CHECK-LABEL: func.func @sliced_group_rows
+// CHECK-NOT: hip.winograd_conv
+// CHECK: hip.conv
+func.func @sliced_group_rows(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
+    -> (tensor<1x32x32x32xf16>, tensor<1x64x16x32xf16>) {
+  %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
+  %bc = hip.constant {value = dense<1.0> : tensor<64xf16>} : tensor<64xf16>
+  %i0 = tensor.empty() : tensor<1x64x32x32xf16>
+  %c = hip.conv(%ctx) ins(%x, %wc, %bc : tensor<1x64x32x32xf16>, tensor<64x64x3x3xf16>, tensor<64xf16>) outs(%i0 : tensor<1x64x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x64x32x32xf16>
+  %y = tensor.extract_slice %c[0, 32, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
+  %z = tensor.extract_slice %c[0, 0, 16, 0] [1, 64, 16, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x64x16x32xf16>
+  %wy = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %iy = tensor.empty() : tensor<1x32x32x32xf16>
+  %q = hip.conv(%ctx) ins(%y, %wy : tensor<1x32x32x32xf16>, tensor<32x32x3x3xf16>) outs(%iy : tensor<1x32x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x32x32xf16>
+  return %q, %z : tensor<1x32x32x32xf16>, tensor<1x64x16x32xf16>
+}
+
+// -----
+
+// The merge applies the members' shared Relu to the merged result before the
+// slices: still a merged group, and the kernel takes the Relu.
+// CHECK-LABEL: func.func @sliced_group_relu
+// CHECK-NOT: hip.conv(
+// CHECK: %[[C:.*]] = hip.winograd_conv
+// CHECK-SAME: activation = "relu"
+// CHECK-NOT: hip.max
+// CHECK: %[[S:.*]] = tensor.extract_slice %[[C]][0, 0, 0, 0]
+// CHECK: hip.winograd_conv(%{{.*}}) ins(%[[S]],
 func.func @sliced_group_relu(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
     -> tensor<1x32x32x32xf16> {
   %wc = hip.constant {value = dense<0.5> : tensor<64x64x3x3xf16>} : tensor<64x64x3x3xf16>
@@ -365,12 +448,19 @@ func.func @sliced_group_relu(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
   %e = tensor.empty() : tensor<1x64x32x32xf16>
   %a = hip.max(%ctx) ins(%c, %z : tensor<1x64x32x32xf16>, tensor<1xf16>) outs(%e : tensor<1x64x32x32xf16>) : tensor<1x64x32x32xf16>
   %y = tensor.extract_slice %a[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
-  return %y : tensor<1x32x32x32xf16>
+  %wy = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %iy = tensor.empty() : tensor<1x32x32x32xf16>
+  %q = hip.conv(%ctx) ins(%y, %wy : tensor<1x32x32x32xf16>, tensor<32x32x3x3xf16>) outs(%iy : tensor<1x32x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x32x32xf16>
+  return %q : tensor<1x32x32x32xf16>
 }
 
 // -----
 
-// Relu then a scale before the slices: both are pointwise, still a group.
+// Relu then a scale before the slices: both are pointwise, still a group. The
+// Winograd kernel has no scale without a residual, so the scale would become a
+// kernel of its own: rocMLIR.
 // CHECK-LABEL: func.func @sliced_group_chain
 // CHECK-NOT: hip.winograd_conv
 // CHECK: hip.conv
@@ -389,7 +479,12 @@ func.func @sliced_group_chain(%ctx: !hip.context, %x: tensor<1x64x32x32xf16>)
   %em = tensor.empty() : tensor<1x64x32x32xf16>
   %m = hip.mul(%ctx) ins(%a, %s : tensor<1x64x32x32xf16>, tensor<1xf16>) outs(%em : tensor<1x64x32x32xf16>) -> tensor<1x64x32x32xf16>
   %y = tensor.extract_slice %m[0, 0, 0, 0] [1, 32, 32, 32] [1, 1, 1, 1] : tensor<1x64x32x32xf16> to tensor<1x32x32x32xf16>
-  return %y : tensor<1x32x32x32xf16>
+  %wy = hip.constant {value = dense<0.5> : tensor<32x32x3x3xf16>} : tensor<32x32x3x3xf16>
+  %iy = tensor.empty() : tensor<1x32x32x32xf16>
+  %q = hip.conv(%ctx) ins(%y, %wy : tensor<1x32x32x32xf16>, tensor<32x32x3x3xf16>) outs(%iy : tensor<1x32x32x32xf16>)
+      {kernel_shape = [3, 3], strides = [1, 1], pads = [1, 1, 1, 1],
+       dilations = [1, 1], group = 1 : i64} : tensor<1x32x32x32xf16>
+  return %q : tensor<1x32x32x32xf16>
 }
 
 // -----

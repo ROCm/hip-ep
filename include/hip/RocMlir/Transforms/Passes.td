@@ -658,7 +658,11 @@ def WinogradConvPass : Pass<"hip-winograd-conv", "mlir::func::FuncOp"> {
     the op's `residual`, the constant its `post_scale` and the last activation
     its `post_activation`. Every value in the chain must have one reader.
     A conv whose every reader is a `tensor.extract_slice` (a merged sibling
-    group) stays on rocMLIR.
+    group) stays on rocMLIR, and so does one that reads a slice. For fp16 both
+    are candidates when the slices are channel slices of a batch-1 tensor, which
+    the kernel reads in place. The group also needs a slice that feeds a
+    Winograd conv, and a kernel that takes all the pointwise ops in front of the
+    slices.
 
     With `view-read`, a conv in the shape class whose input is the
     DepthToSpace (blocksize 2, DCR) or the nearest 2x upsample of a tensor S,
