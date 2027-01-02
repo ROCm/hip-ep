@@ -18,6 +18,7 @@
 #ifndef HIP_DIALECT_HIP_TRANSFORMS_CONVLAYOUTPARAMS_H
 #define HIP_DIALECT_HIP_TRANSFORMS_CONVLAYOUTPARAMS_H
 
+#include "hip/Dialect/Hip/Transforms/WinogradConfig.h"
 #include "hip/RocMlir/Transforms/WinogradGate.h"
 
 #include <llvm/ADT/ArrayRef.h>
@@ -121,13 +122,6 @@ bool winogradGate(const ConvLayoutParams &params, const ConvShape &shape,
 /// 4.
 int64_t winogradWaves(const ConvLayoutParams &params, int64_t n, int64_t c,
                       int64_t k);
-
-/// Whether a residual-class instance (the instances of the residual, of the
-/// channels-last store and load and of the view reads) is compiled for this
-/// configuration and \p channels input channels: fold-at-end with the T
-/// store, 4 waves for any C, 8 waves for C a multiple of 16.
-bool hasResidualClassInstance(int64_t waves, bool foldAtEnd, bool fullTransform,
-                              int64_t channels);
 
 /// Whether a layout or view form (output_nhwc, input_nhwc, input_view)
 /// leaves the conv on the configuration its channels-first form runs: a
