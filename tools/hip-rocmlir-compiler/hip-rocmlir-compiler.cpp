@@ -529,6 +529,8 @@ int main(int argc, char **argv) {
   attentionOpts.force = hip_env_is_on("HIPDNN_EP_ROCMLIR_FORCE_ATTENTION");
   attentionOpts.numCU = numCU;
   attentionOpts.cacheBytes = mlir::hip::getRocMlirLastLevelCacheBytes(arch);
+  attentionOpts.maxF32HeadDim =
+      mlir::hip::getRocMlirMaxF32HeadDim(*module->getContext(), arch);
   mlir::hip::addRocMlirFusionPasses(pm, fuseOpts, "", /*winograd=*/false,
                                     attentionOpts);
 

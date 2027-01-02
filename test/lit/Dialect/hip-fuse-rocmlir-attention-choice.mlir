@@ -6,24 +6,25 @@
 // last-level cache. Every hip.multi_head_attention the support rule accepts
 // is taken, whatever the kernel costs. An attention in pieces is taken when
 // its kernel has a workgroup, one for each 32 queries of each head, for each
-// compute unit, and its scores are half precision or do not fit the cache. A
-// declined attention in pieces is planned as with attention=false: two matmul
-// kernels and a softmax. FORCE takes every attention in pieces
+// compute unit, and is half precision, or has f32 scores that do not fit the
+// cache and a head of 128 at most (or scores over 1 GiB). A declined attention
+// in pieces is planned as with attention=false: two matmul kernels and a
+// softmax. FORCE takes every attention in pieces
 // (force-attention), and so does a target without facts (NOFACTS). REPORT
 // checks the decision records of the fusion report.
 
 // RUN: rm -f %t.jsonl
 // RUN: hip-mlir-opt --split-input-file \
-// RUN:   --hip-rocmlir-fusion="num-cu=40 cache-bytes=33554432 report=%t.jsonl" %s \
+// RUN:   --hip-rocmlir-fusion="num-cu=40 cache-bytes=33554432 max-f32-head-dim=128 report=%t.jsonl" %s \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s
 // RUN: grep '"kind":"attention"' %t.jsonl | FileCheck %s --check-prefix=REPORT
 // RUN: hip-mlir-opt --split-input-file \
-// RUN:   --hip-rocmlir-fusion="num-cu=40 cache-bytes=33554432 force-attention=true" %s \
+// RUN:   --hip-rocmlir-fusion="num-cu=40 cache-bytes=33554432 max-f32-head-dim=128 force-attention=true" %s \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefix=FORCE
 // RUN: hip-mlir-opt --split-input-file --hip-rocmlir-fusion %s \
 // RUN:   | hip-mlir-opt --split-input-file | FileCheck %s --check-prefix=NOFACTS
 // RUN: hip-mlir-opt --split-input-file \
-// RUN:   --hip-fuse-rocmlir-attention="num-cu=40 cache-bytes=33554432" %s \
+// RUN:   --hip-fuse-rocmlir-attention="num-cu=40 cache-bytes=33554432 max-f32-head-dim=128" %s \
 // RUN:   | FileCheck %s --check-prefix=CHOICE
 
 // A half-precision operation of 12 heads and 128 queries: 48 workgroups.
@@ -32,7 +33,7 @@
 // CHOICE-LABEL: func.func @main_graph
 // CHOICE: hip.multi_head_attention
 // CHOICE-SAME: hip.rocmlir_anchor
-// REPORT: "decision":"taken","groups":12,"head":2,"keys":128,"kind":"attention","op":"hip.multi_head_attention","queries":128,"reason":"supported","score_bytes":786432,"type":"f16","workgroups":48
+// REPORT: "decision":"taken","groups":12,"head":2,"keys":128,"kind":"attention","max_f32_head":128,"op":"hip.multi_head_attention","queries":128,"reason":"supported","score_bytes":786432,"type":"f16","workgroups":48
 // CHECK-LABEL: func.func @mlir_multi_head_attention_0(
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.multi_head_attention
@@ -64,7 +65,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x128x24xf16>, %k: tensor<1
 // CHOICE-LABEL: func.func @main_graph
 // CHOICE: hip.multi_head_attention
 // CHOICE-SAME: hip.rocmlir_anchor
-// REPORT: "decision":"taken","groups":4,"head":2,"keys":8,"kind":"attention","op":"hip.multi_head_attention","queries":8,"reason":"supported","score_bytes":1024,"type":"f16","workgroups":4
+// REPORT: "decision":"taken","groups":4,"head":2,"keys":8,"kind":"attention","max_f32_head":128,"op":"hip.multi_head_attention","queries":8,"reason":"supported","score_bytes":1024,"type":"f16","workgroups":4
 // CHECK-LABEL: func.func @mlir_extract_slice_extract_slice_extract_slice_multi_head_attention_0(
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.multi_head_attention
@@ -239,7 +240,138 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x12x128x2xf32>, %k: tensor
 
 // -----
 
-// The same attention in half precision: taken.
+// An f32 attention in pieces with a head of 129: its scores (256 MiB) do not fit
+// the cache, but the head is too wide for the kernel. Declined.
+
+// CHOICE-LABEL: func.func @main_graph
+// CHOICE-NOT: hip.rocmlir_attention
+// REPORT: "decision":"declined","groups":1,"head":129,"keys":8192,"kind":"attention","max_f32_head":128,"op":"hip.rocmlir_attention","queries":8192,"reason":"its f32 head (129) is wider than 128","score_bytes":268435456,"type":"f32"
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: @mlir_attention
+// CHECK: hip.miopen.softmax
+// FORCE-LABEL: func.func @mlir_attention_0(
+// FORCE-LABEL: func.func @main_graph
+// FORCE-NOT: hip.miopen.softmax
+// FORCE: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// NOFACTS-LABEL: func.func @mlir_attention_0(
+// NOFACTS-LABEL: func.func @main_graph
+// NOFACTS-NOT: hip.miopen.softmax
+// NOFACTS: hip.rocmlir(%{{.*}}) @mlir_attention_0
+
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x8192x129xf32>, %k: tensor<1x129x8192xf32>, %v: tensor<1x8192x129xf32>) -> tensor<1x8192x129xf32> {
+  %e1 = tensor.empty() : tensor<1x8192x8192xf32>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x8192x129xf32>, tensor<1x129x8192xf32>)
+      outs(%e1 : tensor<1x8192x8192xf32>) : tensor<1x8192x8192xf32>
+  %e2 = tensor.empty() : tensor<1x8192x8192xf32>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x8192x8192xf32>)
+      outs(%e2 : tensor<1x8192x8192xf32>) -> tensor<1x8192x8192xf32>
+  %e3 = tensor.empty() : tensor<1x8192x129xf32>
+  %r = hip.matmul(%ctx) ins(%p, %v : tensor<1x8192x8192xf32>, tensor<1x8192x129xf32>)
+      outs(%e3 : tensor<1x8192x129xf32>) : tensor<1x8192x129xf32>
+  return %r : tensor<1x8192x129xf32>
+}
+
+// -----
+
+// The same attention with a head of 128: taken.
+
+// CHOICE-LABEL: func.func @main_graph
+// CHOICE: hip.rocmlir_attention
+// REPORT: "decision":"taken","groups":1,"head":128,"keys":8192,"kind":"attention","max_f32_head":128,"op":"hip.rocmlir_attention","queries":8192,"reason":"pays","score_bytes":268435456,"type":"f32"
+// CHECK-LABEL: func.func @mlir_attention_0(
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// FORCE-LABEL: func.func @mlir_attention_0(
+// FORCE-LABEL: func.func @main_graph
+// FORCE-NOT: hip.miopen.softmax
+// FORCE: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// NOFACTS-LABEL: func.func @mlir_attention_0(
+// NOFACTS-LABEL: func.func @main_graph
+// NOFACTS-NOT: hip.miopen.softmax
+// NOFACTS: hip.rocmlir(%{{.*}}) @mlir_attention_0
+
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x8192x128xf32>, %k: tensor<1x128x8192xf32>, %v: tensor<1x8192x128xf32>) -> tensor<1x8192x128xf32> {
+  %e1 = tensor.empty() : tensor<1x8192x8192xf32>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x8192x128xf32>, tensor<1x128x8192xf32>)
+      outs(%e1 : tensor<1x8192x8192xf32>) : tensor<1x8192x8192xf32>
+  %e2 = tensor.empty() : tensor<1x8192x8192xf32>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x8192x8192xf32>)
+      outs(%e2 : tensor<1x8192x8192xf32>) -> tensor<1x8192x8192xf32>
+  %e3 = tensor.empty() : tensor<1x8192x128xf32>
+  %r = hip.matmul(%ctx) ins(%p, %v : tensor<1x8192x8192xf32>, tensor<1x8192x128xf32>)
+      outs(%e3 : tensor<1x8192x128xf32>) : tensor<1x8192x128xf32>
+  return %r : tensor<1x8192x128xf32>
+}
+
+// -----
+
+// A head of 129 with scores of 1 GiB, the most that is stored: declined.
+
+// CHOICE-LABEL: func.func @main_graph
+// CHOICE-NOT: hip.rocmlir_attention
+// REPORT: "decision":"declined","groups":1,"head":129,"keys":16384,"kind":"attention","max_f32_head":128,"op":"hip.rocmlir_attention","queries":16384,"reason":"its f32 head (129) is wider than 128","score_bytes":1073741824,"type":"f32"
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: @mlir_attention
+// CHECK: hip.miopen.softmax
+// FORCE-LABEL: func.func @mlir_attention_0(
+// FORCE-LABEL: func.func @main_graph
+// FORCE-NOT: hip.miopen.softmax
+// FORCE: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// NOFACTS-LABEL: func.func @mlir_attention_0(
+// NOFACTS-LABEL: func.func @main_graph
+// NOFACTS-NOT: hip.miopen.softmax
+// NOFACTS: hip.rocmlir(%{{.*}}) @mlir_attention_0
+
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x16384x129xf32>, %k: tensor<1x129x16384xf32>, %v: tensor<1x16384x129xf32>) -> tensor<1x16384x129xf32> {
+  %e1 = tensor.empty() : tensor<1x16384x16384xf32>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x16384x129xf32>, tensor<1x129x16384xf32>)
+      outs(%e1 : tensor<1x16384x16384xf32>) : tensor<1x16384x16384xf32>
+  %e2 = tensor.empty() : tensor<1x16384x16384xf32>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x16384x16384xf32>)
+      outs(%e2 : tensor<1x16384x16384xf32>) -> tensor<1x16384x16384xf32>
+  %e3 = tensor.empty() : tensor<1x16384x129xf32>
+  %r = hip.matmul(%ctx) ins(%p, %v : tensor<1x16384x16384xf32>, tensor<1x16384x129xf32>)
+      outs(%e3 : tensor<1x16384x129xf32>) : tensor<1x16384x129xf32>
+  return %r : tensor<1x16384x129xf32>
+}
+
+// -----
+
+// One more key and the scores are too large to store: taken.
+
+// CHOICE-LABEL: func.func @main_graph
+// CHOICE: hip.rocmlir_attention
+// REPORT: "decision":"taken","groups":1,"head":129,"keys":16385,"kind":"attention","max_f32_head":128,"op":"hip.rocmlir_attention","queries":16384,"reason":"pays","score_bytes":1073807360,"type":"f32"
+// CHECK-LABEL: func.func @mlir_attention_0(
+// CHECK-LABEL: func.func @main_graph
+// CHECK-NOT: hip.miopen.softmax
+// CHECK: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// FORCE-LABEL: func.func @mlir_attention_0(
+// FORCE-LABEL: func.func @main_graph
+// FORCE-NOT: hip.miopen.softmax
+// FORCE: hip.rocmlir(%{{.*}}) @mlir_attention_0
+// NOFACTS-LABEL: func.func @mlir_attention_0(
+// NOFACTS-LABEL: func.func @main_graph
+// NOFACTS-NOT: hip.miopen.softmax
+// NOFACTS: hip.rocmlir(%{{.*}}) @mlir_attention_0
+
+func.func @main_graph(%ctx: !hip.context, %q: tensor<1x16384x129xf32>, %k: tensor<1x129x16385xf32>, %v: tensor<1x16385x129xf32>) -> tensor<1x16384x129xf32> {
+  %e1 = tensor.empty() : tensor<1x16384x16385xf32>
+  %s = hip.matmul(%ctx) ins(%q, %k : tensor<1x16384x129xf32>, tensor<1x129x16385xf32>)
+      outs(%e1 : tensor<1x16384x16385xf32>) : tensor<1x16384x16385xf32>
+  %e2 = tensor.empty() : tensor<1x16384x16385xf32>
+  %p = hip.miopen.softmax(%ctx) ins(%s : tensor<1x16384x16385xf32>)
+      outs(%e2 : tensor<1x16384x16385xf32>) -> tensor<1x16384x16385xf32>
+  %e3 = tensor.empty() : tensor<1x16384x129xf32>
+  %r = hip.matmul(%ctx) ins(%p, %v : tensor<1x16384x16385xf32>, tensor<1x16385x129xf32>)
+      outs(%e3 : tensor<1x16384x129xf32>) : tensor<1x16384x129xf32>
+  return %r : tensor<1x16384x129xf32>
+}
+
+// -----
+
+// The 12-head attention above in half precision: taken.
 
 // CHOICE-LABEL: func.func @main_graph
 // CHOICE: hip.rocmlir_attention
@@ -283,7 +415,7 @@ func.func @main_graph(%ctx: !hip.context, %q: tensor<1x12x128x2xf16>, %k: tensor
 // CHOICE-LABEL: func.func @main_graph
 // CHOICE: hip.multi_head_attention
 // CHOICE-SAME: hip.rocmlir_anchor
-// REPORT: "decision":"taken","groups":4,"head":16,"keys":46341,"kind":"attention","op":"hip.multi_head_attention","queries":46341,"reason":"supported","score_bytes":34359812496,"type":"f16","workgroups":5796
+// REPORT: "decision":"taken","groups":4,"head":16,"keys":46341,"kind":"attention","max_f32_head":128,"op":"hip.multi_head_attention","queries":46341,"reason":"supported","score_bytes":34359812496,"type":"f16","workgroups":5796
 // CHECK-LABEL: func.func @mlir_multi_head_attention_0(
 // CHECK-LABEL: func.func @main_graph
 // CHECK-NOT: hip.multi_head_attention

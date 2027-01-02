@@ -465,6 +465,10 @@ if(ENABLE_ROCMLIRTRITON)
     HipOpsIncGen
     HipPassesIncGen
   )
+  set(_attention_model
+    "${CMAKE_CURRENT_SOURCE_DIR}/rocmlir_attention_head_limit.mlir")
+  target_compile_definitions(test-rocmlir-provider-dumps PRIVATE
+    ATTENTION_HEAD_LIMIT_MODEL="${_attention_model}")
   target_link_libraries(test-rocmlir-provider-dumps PRIVATE
     LibHipCompiler
     LLVMSupport
@@ -481,6 +485,18 @@ if(ENABLE_ROCMLIRTRITON)
   set_target_properties(test-rocmlir-provider-dumps PROPERTIES
     FOLDER "mlir/Test/Unit"
   )
+
+  # The same choice by the offline tool.
+  add_test(NAME RocMlirCompilerAttentionUnit
+    COMMAND ${CMAKE_COMMAND}
+      "-DTOOL=$<TARGET_FILE:hip-rocmlir-compiler>"
+      "-DMODEL=${_attention_model}"
+      "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/rocmlir-compiler-attention"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/check_rocmlir_compiler_attention.cmake")
+  if(NOT WIN32)
+    set_tests_properties(RocMlirCompilerAttentionUnit PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/lib")
+  endif()
 endif()
 
 # Problem-cache lookup. GPU-free: the test builds an RCAL buffer in memory

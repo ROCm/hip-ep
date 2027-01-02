@@ -34,6 +34,9 @@ struct AttentionTarget {
   int64_t computeUnits = 0;
   /// The bytes of the last-level cache of the GPU.
   int64_t lastLevelCacheBytes = 0;
+  /// The widest head for which an f32 kernel is the faster alternative on the
+  /// arch. Also 0 where f32 has matrix instructions: not measured there.
+  int64_t maxF32HeadDim = 0;
 };
 
 /// The queries one workgroup of an attention kernel computes. A kernel runs
@@ -41,7 +44,13 @@ struct AttentionTarget {
 /// head), and each workgroup walks every key.
 inline constexpr int64_t kAttentionQueryTile = 32;
 
-/// The two quantities the rule compares with the target, and its answer.
+/// The largest f32 scores, in bytes, that a wide head stores instead of taking
+/// the kernel. The alternative holds them twice, before and after the
+/// softmax, so this bounds its extra memory at 2 GiB. It is also the largest
+/// size measured.
+inline constexpr int64_t kMaxStoredScoreBytes = int64_t(1) << 30;
+
+/// The quantities the rule compares with the target, and its answer.
 struct AttentionKernelProfit {
   /// G * ceil(S / kAttentionQueryTile), G = batch entries times heads.
   int64_t workgroups = 0;
@@ -49,6 +58,8 @@ struct AttentionKernelProfit {
   /// stores and the alternative does: G * S * T * 4, or the largest int64_t
   /// when that does not fit.
   int64_t scoreBytes = 0;
+  /// The wider of the head dimensions of Q and K, and of V.
+  int64_t headDim = 0;
   /// Why the kernel does not pay, in one line; empty when it pays.
   std::string reason;
 
@@ -56,7 +67,7 @@ struct AttentionKernelProfit {
 };
 
 /// The profitability rule. `desc` has static sizes (every attention the
-/// support rule accepts has). The kernel pays when both hold:
+/// support rule accepts has). The kernel pays when all hold:
 ///
 ///   1. Its workgroups fill the device, one for each compute unit at least:
 ///        workgroups >= computeUnits.
@@ -68,6 +79,13 @@ struct AttentionKernelProfit {
 ///      saves is the memory traffic of the scores; f32 scores that stay in
 ///      the cache cost the alternative little, and its f32 products are the
 ///      faster ones.
+///   3. The element type is f16 or bf16, or the head is narrow:
+///        headDim <= maxF32HeadDim,
+///      or the scores are too large to store (kMaxStoredScoreBytes). Both
+///      alternatives multiply G * S * T * headDim elements twice; the kernel
+///      does it with a small tile, the products with larger tiles that
+///      load each element fewer times. That loss grows with the head, and the
+///      scores the kernel saves do not.
 AttentionKernelProfit attentionKernelProfit(const AttentionDesc &desc,
                                             const AttentionTarget &target);
 

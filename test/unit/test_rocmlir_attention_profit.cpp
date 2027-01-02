@@ -47,8 +47,8 @@ void check(bool cond, const llvm::Twine &what) {
 constexpr int64_t kMiB = 1024 * 1024;
 
 // The target of the measurements: 20 compute units, a 32 MiB last-level
-// cache.
-constexpr AttentionTarget kMeasured{20, 32 * kMiB};
+// cache, no matrix instructions for f32.
+constexpr AttentionTarget kMeasured{20, 32 * kMiB, 128};
 
 enum class Type { F16, BF16, F32 };
 
@@ -60,6 +60,7 @@ struct Shape {
   bool pays;
   int64_t workgroups;
   int64_t scoreBytes;
+  int64_t headDim = 64;
 };
 
 // `pays` of the measured shapes is the measured outcome: the attention kernel
@@ -111,6 +112,23 @@ const Shape kShapes[] = {
     {"f16 scores of exactly the cache", 8, 1024, 1024, Type::F16, kMeasured,
      true, 256, 32 * kMiB},
 
+    // The boundary of the f32 head. The scores of the first two are measured.
+    {"one head of 128, f32", 1, 4096, 4096, Type::F32, kMeasured, true, 128,
+     64 * kMiB, 128},
+    {"one head of 256, f32", 1, 4096, 4096, Type::F32, kMeasured, false, 128,
+     64 * kMiB, 256},
+    {"a head of 129, f32", 1, 4096, 4096, Type::F32, kMeasured, false, 128,
+     64 * kMiB, 129},
+    {"one head of 512, f16", 1, 4096, 4096, Type::F16, kMeasured, true, 128,
+     64 * kMiB, 512},
+    {"one head of 512, f32 with matrix instructions", 1, 4096, 4096, Type::F32,
+     AttentionTarget{20, 32 * kMiB, 0}, true, 128, 64 * kMiB, 512},
+    // A wide head stores scores of 1 GiB at most.
+    {"image decoder, 16384 tokens, head of 512, f32", 1, 16384, 16384,
+     Type::F32, kMeasured, false, 512, 1024 * kMiB, 512},
+    {"f32 scores over 1 GiB, head of 512", 1, 16384, 16385, Type::F32,
+     kMeasured, true, 512, int64_t(16384) * 16385 * 4, 512},
+
     // An unknown fact declines nothing.
     {"one workgroup, unknown target", 1, 1, 1500, Type::F32, AttentionTarget{},
      true, 1, 1500 * 4},
@@ -138,18 +156,19 @@ mlir::Type elementType(mlir::MLIRContext &context, Type type) {
 }
 
 /// A plain attention of `groups` heads in one batch entry: three [B, S, D]
-/// operands of 64-element heads and nothing else, which the HIP runtime
+/// operands and nothing else, which the HIP runtime
 /// kernel runs for f16.
 AttentionDesc plain(mlir::MLIRContext &context, mlir::Operation *source,
-                    int64_t groups, int64_t queries, int64_t keys, Type type) {
+                    int64_t groups, int64_t queries, int64_t keys, Type type,
+                    int64_t headDim = 64) {
   AttentionDesc desc;
   desc.source = source;
   desc.batch = 1;
   desc.numHeads = groups;
   desc.seqQ = queries;
   desc.seqNew = keys;
-  desc.headDimQK = 64;
-  desc.headDimV = 64;
+  desc.headDimQK = headDim;
+  desc.headDimV = headDim;
   desc.elementType = elementType(context, type);
   return desc;
 }
@@ -157,7 +176,7 @@ AttentionDesc plain(mlir::MLIRContext &context, mlir::Operation *source,
 void testProfit(mlir::MLIRContext &context) {
   for (const Shape &shape : kShapes) {
     AttentionDesc desc = plain(context, nullptr, shape.groups, shape.queries,
-                               shape.keys, shape.type);
+                               shape.keys, shape.type, shape.headDim);
     AttentionKernelProfit profit =
         mlir::hip::attentionKernelProfit(desc, shape.target);
     check(profit.pays() == shape.pays,
@@ -172,6 +191,18 @@ void testProfit(mlir::MLIRContext &context) {
   batched.batch = 3;
   check(mlir::hip::attentionKernelProfit(batched, kMeasured).workgroups == 48,
         "3 batch entries of 4 heads are 12 groups");
+  // The wider of the two head dimensions counts.
+  AttentionDesc wideV = plain(context, nullptr, 1, 4096, 4096, Type::F32);
+  wideV.headDimV = 256;
+  check(!mlir::hip::attentionKernelProfit(wideV, kMeasured).pays(),
+        "a wide head of V does not pay");
+  AttentionDesc wideQK = plain(context, nullptr, 1, 4096, 4096, Type::F32);
+  wideQK.headDimQK = 256;
+  check(!mlir::hip::attentionKernelProfit(wideQK, kMeasured).pays(),
+        "a wide head of Q and K does not pay");
+  check(mlir::hip::attentionKernelProfit(wideV, kMeasured).headDim == 256 &&
+            mlir::hip::attentionKernelProfit(wideQK, kMeasured).headDim == 256,
+        "the head of the rule is the wider one");
   // The keys of a past count as keys.
   AttentionDesc past = plain(context, nullptr, 12, 384, 384, Type::F32);
   past.seqPast = 2000;

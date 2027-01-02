@@ -73552,6 +73552,55 @@
       "m": 512,
       "n": 262144,
       "problem": "gfx1151\t20\t1\tconv -F 1 -f GNC01 -I NGC01 -O NGC01 -n 1 -c 512 -H 512 -W 512 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 72,
+      "k": 16384,
+      "m": 16384,
+      "n": 512,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 16384 -n 512 -k 16384 -supportsSplitK true"
+    },
+    {
+      "config": 78,
+      "k": 512,
+      "m": 16384,
+      "n": 16384,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 16384 -n 16384 -k 512 -outputFusions=mulf,addf -supportsSplitK true"
+    },
+    {
+      "config": 72,
+      "k": 512,
+      "m": 4096,
+      "n": 4096,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 4096 -k 512 -supportsSplitK true"
+    },
+    {
+      "config": 370,
+      "k": 4096,
+      "m": 4096,
+      "n": 512,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 512 -k 4096 -supportsSplitK true"
+    },
+    {
+      "config": 69,
+      "k": 512,
+      "m": 4096,
+      "n": 512,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 512 -k 512 -outputFusions=addf -supportsSplitK true"
+    },
+    {
+      "config": 69,
+      "k": 512,
+      "m": 4096,
+      "n": 512,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 512 -k 512 -outputFusions=addf,mulf -supportsSplitK true"
+    },
+    {
+      "config": 69,
+      "k": 512,
+      "m": 4096,
+      "n": 512,
+      "problem": "gfx1151\t20\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 4096 -n 512 -k 512 -outputFusions=addf,mulf -supportsSplitK true -outputOrder=1,2"
     }
   ],
   "rocm_version": 0,

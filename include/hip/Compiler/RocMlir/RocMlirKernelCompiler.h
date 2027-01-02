@@ -139,6 +139,12 @@ std::vector<std::string> getRocMlirGemmAccelTypes(MLIRContext &context,
 // target, which names the arch, covers it.
 int64_t getRocMlirLastLevelCacheBytes(StringRef arch);
 
+// The widest head for which an f32 attention kernel is faster than two
+// products and a softmax on `arch`, for the rocMLIR fusion's max-f32-head-dim
+// option; 0, no limit, where f32 runs on matrix cores. A fact of the arch,
+// like the cache. docs/design/rocmlir-fusion.md has the measurements.
+int64_t getRocMlirMaxF32HeadDim(MLIRContext &context, StringRef arch);
+
 // Register rock/migraphx/triton into `context` alongside the hip dialects, so
 // the rock pipelines run on our own ModuleOp with no serialization boundary.
 // Safe to call more than once on the same context.

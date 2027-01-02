@@ -72638,6 +72638,34 @@
       "m": 512,
       "n": 256,
       "problem": "gfx1201\t32\t1\tconvint8 -F 1 -f N01GC -I 01NGC -O NGC01 -n 1 -c 512 -H 16 -W 16 -k 512 -y 3 -x 3 -p 1 -q 1 -u 1 -v 1 -l 1 -j 1 -g 1 -outputFusions=sitofp,mulf,addf,mulf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci,sitofp,addf,uitofp,mulf,addf,addf,roundeven,maxnumf,fptosi,cmpf,select,addi,minsi,maxsi,trunci -supportsSplitK false"
+    },
+    {
+      "config": 76,
+      "k": 16384,
+      "m": 16384,
+      "n": 512,
+      "problem": "gfx1201\t32\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 1 -m 16384 -n 512 -k 16384 -supportsSplitK true"
+    },
+    {
+      "config": 318,
+      "k": 512,
+      "m": 16384,
+      "n": 16384,
+      "problem": "gfx1201\t32\t1\t-t f32 -out_datatype f32 -transA false -transB true -transO false -g 1 -m 16384 -n 16384 -k 512 -outputFusions=mulf,addf -supportsSplitK true"
+    },
+    {
+      "config": 76,
+      "k": 96,
+      "m": 4096,
+      "n": 4096,
+      "problem": "gfx1201\t32\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 4 -m 4096 -n 4096 -k 96 -supportsSplitK true"
+    },
+    {
+      "config": 51,
+      "k": 4096,
+      "m": 4096,
+      "n": 96,
+      "problem": "gfx1201\t32\t1\t-t f32 -out_datatype f32 -transA false -transB false -transO false -g 4 -m 4096 -n 96 -k 4096 -supportsSplitK true"
     }
   ],
   "rocm_version": 0,
