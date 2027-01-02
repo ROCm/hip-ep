@@ -9,9 +9,11 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/Sequence.h"
 
 namespace mlir {
 namespace hip {
@@ -25,7 +27,8 @@ namespace {
 // shape and produces a tensor of that shape filled with the optional `value`
 // attribute (defaulting to a single fp32 zero).
 //
-// Three paths are provided, in benefit order:
+// Three paths are provided, in benefit order. A uint32 or uint64 fill takes
+// none of them, see ConstantOfShapeWideUnsigned (benefit=4).
 //
 //   1. ConstantOfShapeAsScalar (benefit=3): when the result is only consumed
 //      by ops that already broadcast a scalar input across the result shape
@@ -129,6 +132,13 @@ static mlir::DenseElementsAttr getCompileTimeConstantTensor(mlir::Value value) {
   return nullptr;
 }
 
+/// A uint32 or uint64 fill has no arith.constant, so only
+/// ConstantOfShapeWideUnsigned takes it.
+static bool isWideUnsignedFill(mlir::Operation *op) {
+  return isWideUnsignedInteger(
+      mlir::getElementTypeOrSelf(op->getResult(0).getType()));
+}
+
 /// Build the scalar fill value for ConstantOfShape, respecting the optional
 /// `value` ONNX attribute and the spec default (fp32 zero, retyped to the
 /// result element type when they differ).
@@ -218,6 +228,8 @@ struct ConstantOfShapeAsScalar : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 result");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
     mlir::Value result = op->getResult(0);
 
     // Only fold when every consumer is `onnx.Where`.  Future broadcasts
@@ -266,6 +278,8 @@ struct ConstantOfShapeFold : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumOperands() != 1 || op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
 
     mlir::Value shapeInput = op->getOperand(0);
     mlir::DenseElementsAttr shapeAttr =
@@ -355,6 +369,62 @@ struct ConstantOfShapeFold : public mlir::RewritePattern {
   }
 };
 
+/// arith.constant has signless types only, so a uint32 or uint64 fill is a
+/// rank-0 hip.constant that hip.expand broadcasts to the shape, static or not.
+struct ConstantOfShapeWideUnsigned : public mlir::RewritePattern {
+  ConstantOfShapeWideUnsigned(mlir::MLIRContext *ctx)
+      : RewritePattern("onnx.ConstantOfShape", /*benefit=*/4, ctx) {}
+
+  mlir::LogicalResult
+  matchAndRewrite(mlir::Operation *op,
+                  mlir::PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+      return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
+    auto resultType =
+        mlir::dyn_cast<mlir::RankedTensorType>(op->getResult(0).getType());
+    if (!resultType || !isWideUnsignedInteger(resultType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "not a ranked uint32 or uint64");
+    auto value = op->getAttrOfType<mlir::DenseElementsAttr>("value");
+    if (!value || value.getElementType() != resultType.getElementType() ||
+        value.getNumElements() != 1)
+      return rewriter.notifyMatchFailure(op, "no fill of the result type");
+    mlir::Value shape = op->getOperand(0);
+    auto shapeType = mlir::dyn_cast<mlir::RankedTensorType>(shape.getType());
+    if (!shapeType || shapeType.getRank() != 1 ||
+        (!shapeType.getElementType().isInteger(64) &&
+         !shapeType.getElementType().isInteger(32)))
+      return rewriter.notifyMatchFailure(
+          op, "shape input must be a rank-1 int32 or int64 tensor");
+    auto ctx = getContextArg(op, rewriter);
+    if (mlir::failed(ctx))
+      return mlir::failure();
+
+    mlir::Location loc = op->getLoc();
+    llvm::SmallVector<mlir::Value> dynSizes;
+    for (int64_t i : llvm::seq<int64_t>(resultType.getRank())) {
+      if (!resultType.isDynamicDim(i))
+        continue;
+      // The shape can be in device memory, so read it with a sync.
+      mlir::Value size =
+          readbackShapeEntryToHost(rewriter, loc, *ctx, shape, i);
+      dynSizes.push_back(mlir::arith::IndexCastOp::create(
+          rewriter, loc, rewriter.getIndexType(), size));
+    }
+    auto scalarType =
+        mlir::RankedTensorType::get({}, resultType.getElementType());
+    mlir::Value fill = mlir::hip::ConstantOp::create(
+        rewriter, loc, scalarType,
+        mlir::DenseElementsAttr::get(scalarType,
+                                     *value.value_begin<llvm::APInt>()));
+    mlir::Value init =
+        mlir::tensor::EmptyOp::create(rewriter, loc, resultType, dynSizes);
+    auto expand =
+        mlir::hip::ExpandOp::create(rewriter, loc, *ctx, fill, shape, init);
+    rewriter.replaceOp(op, expand->getResult(0));
+    return mlir::success();
+  }
+};
+
 /// Dynamic-shape fallback: produce a `hip.expand` (or `tensor.splat`) whose
 /// dynamic dim sizes are read out of the shape input at runtime via
 /// `tensor.extract`.
@@ -369,6 +439,8 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
                   mlir::PatternRewriter &rewriter) const override {
     if (op->getNumOperands() != 1 || op->getNumResults() != 1)
       return rewriter.notifyMatchFailure(op, "expected 1 input and 1 output");
+    if (isWideUnsignedFill(op))
+      return rewriter.notifyMatchFailure(op, "uint32 or uint64 fill");
 
     mlir::Value shapeInput = op->getOperand(0);
     auto shapeTensorType =
@@ -452,8 +524,8 @@ struct ConstantOfShapeDynamic : public mlir::RewritePattern {
 
 void populateConstantOfShapeConversionPatterns(RewritePatternSet &patterns,
                                                MLIRContext *ctx) {
-  patterns.add<ConstantOfShapeAsScalar, ConstantOfShapeFold,
-               ConstantOfShapeDynamic>(ctx);
+  patterns.add<ConstantOfShapeWideUnsigned, ConstantOfShapeAsScalar,
+               ConstantOfShapeFold, ConstantOfShapeDynamic>(ctx);
 }
 
 } // namespace hip

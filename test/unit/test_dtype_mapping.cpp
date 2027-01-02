@@ -26,6 +26,9 @@
 
 #include "llvm/Support/raw_ostream.h"
 
+#include <string>
+#include <utility>
+
 // ONNX TensorProto_DataType codes (subset under test).
 enum : int {
   ONNX_FLOAT = 1,
@@ -35,6 +38,8 @@ enum : int {
   ONNX_INT16 = 5,
   ONNX_INT32 = 6,
   ONNX_FLOAT16 = 10,
+  ONNX_UINT32 = 12,
+  ONNX_UINT64 = 13,
   ONNX_BFLOAT16 = 16,
 };
 
@@ -96,6 +101,18 @@ int main() {
         asInt(onnxElementTypeToMlirDenseElementType(ONNX_INT32, builder));
     check(i32 && i32.getWidth() == 32 && i32.isSignless(),
           "dense(INT32) -> signless i32 (unchanged)");
+  }
+
+  // --- UINT32 and UINT64 keep their width and sign, in a dense constant too.
+  // They were typed f32 before: wrong values, and a wrong size for UINT64 ----
+  for (auto [onnxType, width] :
+       {std::pair{ONNX_UINT32, 32u}, std::pair{ONNX_UINT64, 64u}}) {
+    auto elem = asInt(onnxElementTypeToMlirElementType(onnxType, builder));
+    auto dense =
+        asInt(onnxElementTypeToMlirDenseElementType(onnxType, builder));
+    check(elem && elem.isUnsigned() && elem.getWidth() == width &&
+              dense == elem,
+          "elem/dense(UINT" + std::to_string(width) + ") -> unsigned integer");
   }
 
   // --- Non-integer element types are returned untouched ----------------------

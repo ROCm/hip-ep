@@ -43,10 +43,11 @@ struct TriluOpLowering : public ConvertOpToLLVMPattern<TriluOp> {
       return rewriter.notifyMatchFailure(op, "trilu requires rank >= 2");
 
     Type elemType = outputType.getElementType();
-    int64_t dataType = getHipdnnDataType(elemType);
+    // The kernel copies an element or writes 0.
+    int64_t dataType = getCopiedDataType(elemType);
     if (dataType < 0 || (dataType > 2 && dataType != 6)) {
       return rewriter.notifyMatchFailure(
-          op, "trilu supports f32, f16, bf16, and f64");
+          op, "trilu supports f32, f16, bf16, f64, ui32, and ui64");
     }
 
     MemRefDescriptor outputDesc(adaptor.getOutput());

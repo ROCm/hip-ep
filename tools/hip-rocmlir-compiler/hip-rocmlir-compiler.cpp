@@ -470,15 +470,17 @@ int main(int argc, char **argv) {
 
   // Stage 1: (ONNX input only) ONNX->HIP head passes, then -- for both input
   // dialects -- the rocMLIR fusion + duplicate-function-elimination. The ONNX
-  // head mirrors buildOnnxToHipPipeline (simplify-onnx, hip-add-context-arg,
-  // loop/if outline, infer-loop-body-shapes, convert-onnx-to-hip; plain path,
-  // no hipdnn handle). The rocMLIR fusion outlines the fused GEMM into a
-  // `rock.kernel` func and creates the `hip.rocmlir` dispatch. `module` is LEFT
-  // in this hip form: it is the artifact we mutate at the end.
+  // head mirrors buildOnnxToHipPipeline (onnx-check-unsigned-integers,
+  // simplify-onnx, hip-add-context-arg, loop/if outline,
+  // infer-loop-body-shapes, convert-onnx-to-hip; plain path, no hipdnn handle).
+  // The rocMLIR fusion outlines the fused GEMM into a `rock.kernel` func and
+  // creates the `hip.rocmlir` dispatch. `module` is LEFT in this hip form: it
+  // is the artifact we mutate at the end.
   llvm::errs() << "[hip-rocmlir-compiler] input dialect: "
                << (isOnnxInput ? "onnx" : "hip") << "\n";
   mlir::PassManager pm(module->getContext());
   if (isOnnxInput) {
+    pm.addPass(mlir::hip::createOnnxCheckUnsignedIntegersPass());
     mlir::hip::SimplifyOnnxPassOptions simplifyOpts;
     simplifyOpts.demoteF64 = demoteF64;
     pm.addPass(mlir::hip::createSimplifyOnnxPass(simplifyOpts));

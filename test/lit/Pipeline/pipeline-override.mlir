@@ -7,7 +7,7 @@
 // When HIPDNN_EP_PIPELINE is set, the driver skips the built-in
 // ONNX->HIP->LLVM pipeline and instead parses the env value as a textual pass
 // pipeline, resolving names from MLIR's global registry (populated by
-// registerAllPasses()). The three RUN lines below cover the behaviours a
+// registerAllPasses()). The first three RUN lines cover the behaviours a
 // downstream relies on:
 //
 //   1. parse failure   -- an unknown pass name is rejected up front with a
@@ -21,7 +21,7 @@
 //      path registers the complete pass set, not just the pipeline-builder
 //      subset.
 //
-// All three fail before any LLVM codegen / linking, so this test needs no GPU
+// All fail before any LLVM codegen / linking, so this test needs no GPU
 // or ROCm toolchain. See lib/Compiler/CompilerDriver.cpp::runMLIRPasses,
 // include/hip/InitAllPasses.h, and docs/pipeline_pass_menu.md.
 //===----------------------------------------------------------------------===//
@@ -55,6 +55,34 @@
 
 // REGISTERED-NOT: failed to parse pipeline
 // REGISTERED: did not produce an 'inference_compute'
+
+// The check of uint32 and uint64 ops covers the built-in lowering only, so an
+// override gets such an op.
+// RUN: env HIPDNN_EP_PIPELINE="builtin.module(func.func(canonicalize))" \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=UNSIGNED %s
+
+// UNSIGNED-NOT: no GPU kernel
+// UNSIGNED: did not produce an 'inference_compute'
+
+// The built-in pipelines start with the check. The message that the driver
+// gives to ONNX Runtime names the op.
+// RUN: env HIPDNN_EP_ROCMLIR=1 \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=BUILTIN %s
+// RUN: env HIPDNN_EP_ROCMLIR=0 \
+// RUN:   not hip-compiler %s -o %t.bc 2>&1 \
+// RUN:   | FileCheck --check-prefix=BUILTIN %s
+// RUN: not hip-mlir-opt --onnx-to-hip-pipeline %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NAMED %s
+
+// BUILTIN: error: {{.*}} failed: no GPU kernel for 'onnx.Less' on element type 'ui32'
+// NAMED: error: no GPU kernel for 'onnx.Less' on element type 'ui32'
+
+func.func @unsigned(%a: tensor<4xui32>, %b: tensor<4xui32>) -> tensor<4xui8> {
+  %0 = "onnx.Less"(%a, %b) : (tensor<4xui32>, tensor<4xui32>) -> tensor<4xui8>
+  return %0 : tensor<4xui8>
+}
 
 func.func @f(%arg0: i32) -> i32 {
   return %arg0 : i32

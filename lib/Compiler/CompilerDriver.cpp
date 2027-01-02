@@ -35,6 +35,7 @@
 
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
@@ -676,6 +677,25 @@ bool CompilerDriver::runMLIRPasses(
   std::string customPipeline = hip_get_env("HIPDNN_EP_PIPELINE");
   const bool overridePipeline = !customPipeline.empty();
 
+  // Runs the passes. On a failure error_message is `what` and the first error,
+  // which names the op; ONNX Runtime shows only error_message.
+  auto runPasses = [&](mlir::PassManager &passes, llvm::StringRef what) {
+    std::string firstError;
+    mlir::ScopedDiagnosticHandler handler(
+        module.getContext(), [&](mlir::Diagnostic &diag) {
+          if (firstError.empty() &&
+              diag.getSeverity() == mlir::DiagnosticSeverity::Error)
+            firstError = diag.str();
+          return mlir::failure(); // The next handler prints it.
+        });
+    if (mlir::succeeded(passes.run(module)))
+      return true;
+    error_message = what.str();
+    if (!firstError.empty())
+      error_message += ": " + firstError;
+    return false;
+  };
+
   // All built-in pipelines share the same pooling tail.
   mlir::hip::OnnxToHipPipelineOptions tailOpts;
   tailOpts.externalizeMinNumElements =
@@ -809,10 +829,9 @@ bool CompilerDriver::runMLIRPasses(
       mlir::hip::AutotuneSpace int4Space;
       fuseOpts.int4Weights =
           mlir::hip::rocMlirAutotuneSpace(rocMlir, int4Space);
-      if (mlir::failed(headPm.run(module))) {
-        error_message = "ONNX->HIP passes before the rocMLIR fusion failed";
+      if (!runPasses(headPm,
+                     "ONNX->HIP passes before the rocMLIR fusion failed"))
         return false;
-      }
       dumpPreFusionIR(module, fuseOpts, attentionOpts);
       mlir::PassManager fusePm(module.getContext());
       // HIPDNN_EP_ROCMLIR_FUSION_REPORT=<file> appends one JSON line per
@@ -1142,8 +1161,7 @@ bool CompilerDriver::runMLIRPasses(
     }
   }
 
-  if (mlir::failed(pm.run(module))) {
-    error_message = "MLIR pass pipeline failed";
+  if (!runPasses(pm, "MLIR pass pipeline failed")) {
     if (options.verbose) {
       llvm::errs() << "\n=== Failed Module IR ===\n";
       module.print(llvm::errs());

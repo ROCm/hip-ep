@@ -467,10 +467,14 @@ struct ResizeToHip : public mlir::RewritePattern {
     bool floatElem = mlir::isa<mlir::FloatType>(elemType);
     // Signless i8, signed si8, and unsigned ui8. Nearest is an index copy.
     bool int8Elem = elemType.isInteger(8);
-    if ((!floatElem && !int8Elem) || elemType != outputType.getElementType())
+    auto modeName = op->getAttrOfType<mlir::StringAttr>("mode");
+    bool nearest = !modeName || modeName.getValue() == "nearest";
+    bool wideUnsigned = nearest && isWideUnsignedInteger(elemType);
+    if ((!floatElem && !int8Elem && !wideUnsigned) ||
+        elemType != outputType.getElementType())
       return rewriter.notifyMatchFailure(
-          op, "Resize runtime supports matching float types, or matching "
-              "int8/uint8");
+          op, "Resize runtime supports matching float types, matching "
+              "int8/uint8, or nearest on matching uint32/uint64");
 
     // Channels-last rank 4 fits the existing kernel: the batch is the prefix,
     // and (H, W, C) is the trailing window.  See planHipResizeLaunch. A

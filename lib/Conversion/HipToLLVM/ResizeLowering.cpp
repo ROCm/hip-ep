@@ -85,7 +85,10 @@ struct ResizeOpLowering : public ConvertOpToLLVMPattern<ResizeOp> {
           op, "expected a copied prefix of at most 2 axes and a trailing "
               "window of 1..3 axes");
 
-    int64_t dataType = getHipdnnDataType(inputType.getElementType());
+    // Nearest (mode 0) only copies.
+    int64_t dataType = op.getMode() == 0
+                           ? getCopiedDataType(inputType.getElementType())
+                           : getHipdnnDataType(inputType.getElementType());
     bool floatType = dataType == HIPDNN_EP_DATATYPE_FLOAT ||
                      dataType == HIPDNN_EP_DATATYPE_HALF ||
                      dataType == HIPDNN_EP_DATATYPE_BFLOAT16 ||
@@ -94,7 +97,8 @@ struct ResizeOpLowering : public ConvertOpToLLVMPattern<ResizeOp> {
                     dataType == HIPDNN_EP_DATATYPE_UINT8;
     if (!floatType && !int8Type)
       return rewriter.notifyMatchFailure(
-          op, "Resize: float, int8, or uint8 element type");
+          op, "Resize: float, int8, uint8, or nearest uint32 or uint64 "
+              "element type");
 
     Value statePtr = adaptor.getCtx();
     Value inputPtr =

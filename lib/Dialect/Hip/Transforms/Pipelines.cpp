@@ -592,6 +592,11 @@ static void addHipPermutationFoldPasses(OpPassManager &pm) {
 } // namespace mlir::hip
 
 void mlir::hip::buildOnnxToHipPipelineHead(OpPassManager &pm, bool demoteF64) {
+  // First, on the module as it was imported: this lowering has no exact kernel
+  // for most ops on uint32 and uint64. A pipeline of HIPDNN_EP_PIPELINE can
+  // have other kernels, so there the check is its own choice, by name.
+  pm.addPass(createOnnxCheckUnsignedIntegersPass());
+
   // Pre-lowering ONNX-dialect simplifications (currently: CastLike -> Cast
   // + drop dead type-donor function arguments + f64 -> f32 demotion). Pure
   // ONNX dialect; runs BEFORE hip-add-context-arg so it operates in the
