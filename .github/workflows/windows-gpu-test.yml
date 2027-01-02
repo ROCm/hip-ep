@@ -1379,7 +1379,7 @@ jobs:
           $selectorSection = ""
           if ($selectorRows) {
             $nl = [Environment]::NewLine
-            $selectorSection = $nl + "## Native HIP sampling vs CPU selection" + $nl + $nl +
+            $selectorSection = $nl + "## Native HIP token selection vs CPU selection" + $nl + $nl +
                                "Both arms use the same package and runner within each suite." + $nl + $nl +
                                "| Suite | Model | CPU TTFT (ms) | Native TTFT (ms) | CPU TPS | Native TPS | TPS change |" + $nl +
                                "|-------|-------|----:|----:|----:|----:|----:|" + $nl + $selectorRows

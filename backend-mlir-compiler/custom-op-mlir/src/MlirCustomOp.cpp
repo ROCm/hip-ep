@@ -53,14 +53,15 @@ namespace mlir_compilation {
 #ifdef HIPDNN_EP_LINK_HIP_HOST
 namespace {
 using LaunchNativeSample = int (*)(const HipEpNativeSamplingV1 *, void *);
-using ExchangeNativeSample = HipEpNativeSamplingV1 *(*)(HipEpNativeSamplingV1 *);
+using ExchangeNativeSample =
+    HipEpNativeSamplingV1 *(*)(HipEpNativeSamplingV1 *);
 thread_local HipEpNativeSamplingV1 *native_sample_request;
 
 HipEpNativeSamplingV1 *exchangeNativeSample(HipEpNativeSamplingV1 *request) {
   return std::exchange(native_sample_request, request);
 }
 
-LaunchNativeSample nativeSampleKernel() {
+template <bool Greedy = false> LaunchNativeSample nativeSampleKernel() {
   int device = 0;
   if (hipGetDevice(&device) != hipSuccess)
     return nullptr;
@@ -81,7 +82,8 @@ LaunchNativeSample nativeSampleKernel() {
     auto lib = llvm::sys::DynamicLibrary::getPermanentLibrary(path.c_str());
     if (lib.isValid()) {
       kernel = reinterpret_cast<LaunchNativeSample>(
-          lib.getAddressOfSymbol("hip_ep_launch_native_sample_v1"));
+          lib.getAddressOfSymbol(Greedy ? "hip_ep_launch_native_greedy_v1"
+                                        : "hip_ep_launch_native_sample_v1"));
       break; // Match the decoder loader's architecture preference.
     }
   }
@@ -97,6 +99,12 @@ LaunchNativeSample nativeSampleKernel() {
 extern "C" HIP_EP_SAMPLING_EXPORT ExchangeNativeSample
 HipEpGetNativeSamplingV1() {
   return nativeSampleKernel() ? &exchangeNativeSample : nullptr;
+}
+// Older kernel libraries only handle top_k >= 2. Never advertise greedy
+// support based on the presence of the sampled entry point alone.
+extern "C" HIP_EP_SAMPLING_EXPORT ExchangeNativeSample
+HipEpGetNativeGreedyV1() {
+  return nativeSampleKernel<true>() ? &exchangeNativeSample : nullptr;
 }
 #undef HIP_EP_SAMPLING_EXPORT
 #endif
@@ -878,12 +886,18 @@ void MlirCustomOp::compute_with_output_allocator(
   // The native sampler borrows the completed logits inside this partition.
   // Defer the runtime's final fence only for a partition owning that output.
   // The exact binding address is also checked by the allocator callback.
-  const auto launch_sample = native_sample_request ? nativeSampleKernel() : nullptr;
-  const auto sampling_stream = launch_sample ? inference_state_->sampling_stream() : nullptr;
-  const bool owns_logits = sampling_stream && native_sample_request->logits_name &&
-      std::any_of(octx.outputs->begin(), octx.outputs->end(), [&](const auto &output) {
-        return output.name() == native_sample_request->logits_name;
-      });
+  const auto launch_sample = !native_sample_request ? nullptr
+                             : native_sample_request->top_k == 1
+                                 ? nativeSampleKernel<true>()
+                                 : nativeSampleKernel();
+  const auto sampling_stream =
+      launch_sample ? inference_state_->sampling_stream() : nullptr;
+  const bool owns_logits =
+      sampling_stream && native_sample_request->logits_name &&
+      std::any_of(octx.outputs->begin(), octx.outputs->end(),
+                  [&](const auto &output) {
+                    return output.name() == native_sample_request->logits_name;
+                  });
   struct DeferredCompletion {
     const customop::InferenceState *state;
     bool active;
@@ -895,7 +909,8 @@ void MlirCustomOp::compute_with_output_allocator(
       active = false;
       return state->finish_completion();
     }
-  } deferred{inference_state_.get(), owns_logits && inference_state_->defer_completion()};
+  } deferred{inference_state_.get(),
+             owns_logits && inference_state_->defer_completion()};
 #endif
 
   int ret = inference_state_->compute(&inputs.span);
@@ -947,9 +962,12 @@ void MlirCustomOp::compute_with_output_allocator(
     // One drain covers both the decoder and sampler. A decoder error must
     // retain its original semantics and must never commit a sampled token.
     if (const int status = deferred.finish(); status != 0)
-      throw std::runtime_error("Deferred decoder completion failed with code: " + std::to_string(status));
-  } else if (request && hipStreamSynchronize(static_cast<hipStream_t>(sampling_stream)) != hipSuccess) {
-    launched = -1;
+      throw std::runtime_error(
+          "Deferred decoder completion failed with code: " +
+          std::to_string(status));
+  } else if (request && hipStreamSynchronize(static_cast<hipStream_t>(
+                            sampling_stream)) != hipSuccess) {
+    throw std::runtime_error("Decoder token selection stream failed");
   }
   if (request && launched != 0)
     *request->host_token = -1;
@@ -987,6 +1005,7 @@ void MlirCustomOp::compute_with_output_allocator(
 }
 
 void MlirCustomOp::Compute(const OrtApi *api, OrtKernelContext *context) const {
+  std::lock_guard<std::mutex> lock(compute_mutex_);
   MY_LOG(2) << "MlirCustomOp::Compute() called";
   customop::useSelectedHipDevice();
 

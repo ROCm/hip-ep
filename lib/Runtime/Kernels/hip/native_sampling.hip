@@ -122,6 +122,64 @@ __device__ __forceinline__ __half fp16_order_to_half(uint16_t key) {
   return __ushort_as_half(bits);
 }
 
+// The high bits order finite FP16 scores. Inverting the ID breaks ties in
+// favor of the first token, including ties between positive and negative zero.
+// Zero and UINT64_MAX are reserved for empty lanes and CPU fallback.
+__device__ __forceinline__ uint64_t block_max(uint64_t key) {
+  __shared__ uint64_t wave_max[kRadixThreads / 32];
+  const unsigned lane = threadIdx.x % warpSize;
+  const unsigned wave = threadIdx.x / warpSize;
+  for (unsigned d = warpSize / 2; d; d >>= 1) {
+    const auto other = __shfl_down(key, d);
+    key = key > other ? key : other;
+  }
+  if (lane == 0)
+    wave_max[wave] = key;
+  __syncthreads();
+  if (wave == 0) {
+    key = lane < blockDim.x / warpSize ? wave_max[lane] : 0;
+    for (unsigned d = blockDim.x / warpSize / 2; d; d >>= 1) {
+      const auto other = __shfl_down(key, d);
+      key = key > other ? key : other;
+    }
+  }
+  return key;
+}
+
+__global__ void MaskedArgmax(const __half *logits, int vocab, Exclusions eos,
+                             uint64_t *partials) {
+  uint64_t best = 0;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+       i < static_cast<uint32_t>(vocab); i += gridDim.x * blockDim.x) {
+    const uint16_t bits = __half_as_ushort(logits[i]);
+    bool masked = false;
+    for (int j = 0; j < eos.count; ++j)
+      masked |= i == static_cast<uint32_t>(eos.ids[j]);
+    if (masked)
+      continue;
+    const uint64_t key = fp16_nonfinite_bits(bits)
+                             ? UINT64_MAX
+                             : (uint64_t{fp16_order_bits(bits)} << 32) | ~i;
+    best = key > best ? key : best;
+  }
+  best = block_max(best);
+  if (threadIdx.x == 0)
+    partials[blockIdx.x] = best;
+}
+
+__global__ void CommitArgmax(const uint64_t *partials, unsigned count,
+                             int64_t *device_token, int32_t *host_token) {
+  const uint64_t best =
+      block_max(threadIdx.x < count ? partials[threadIdx.x] : 0);
+  if (threadIdx.x == 0) {
+    const int32_t token = best == 0 || best == UINT64_MAX
+                              ? -1
+                              : static_cast<int32_t>(~static_cast<uint32_t>(best));
+    *device_token = token;
+    *host_token = token;
+  }
+}
+
 template <int Pass>
 __global__ void RadixHistogram(const __half *logits, int vocab,
                                RadixWorkspace *w) {
@@ -315,6 +373,8 @@ __global__ void RadixSortAndPick(RadixWorkspace *w, uint32_t rank, int k,
 extern "C" HIP_KERNEL_API int
 hip_ep_launch_native_sample_v1(const HipEpNativeSamplingV1 *request,
                                void *decoder_stream) {
+  if (!request)
+    return -1;
   const auto &r = *request;
   const int count = r.top_k + r.mask_count + 1;
   if (r.top_k < 2 || r.top_k > max_k || r.mask_count < 0 ||
@@ -344,5 +404,34 @@ hip_ep_launch_native_sample_v1(const HipEpNativeSamplingV1 *request,
   RadixSortAndPick<<<1, kRadixSortThreads, 0, stream>>>(
       w, count, r.top_k, eos, r.top_p, r.temperature, r.draw,
       r.device_token, r.host_token);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
+extern "C" HIP_KERNEL_API int
+hip_ep_launch_native_greedy_v1(const HipEpNativeSamplingV1 *request,
+                               void *decoder_stream) {
+  if (!request || request->top_k != 1 || request->vocab <= 0 ||
+      request->mask_count < 0 || request->mask_count > HIP_EP_NATIVE_SAMPLING_MAX_EOS ||
+      !request->logits || !request->scratch || !request->device_token ||
+      !request->host_token || !decoder_stream)
+    return -1;
+  const auto &r = *request;
+  static_assert(kRadixBlocks <= kRadixThreads);
+  const int tiles = (r.vocab - 1) / kRadixThreads + 1;
+  const unsigned blocks = tiles < kRadixBlocks ? tiles : kRadixBlocks;
+  if (r.scratch_bytes < blocks * sizeof(uint64_t))
+    return -1;
+  Exclusions eos{};
+  eos.count = r.mask_count;
+  for (int i = 0; i < r.mask_count; ++i)
+    eos.ids[i] = r.masked[i];
+  auto *partials = static_cast<uint64_t *>(r.scratch);
+  const auto stream = static_cast<hipStream_t>(decoder_stream);
+  MaskedArgmax<<<blocks, kRadixThreads, 0, stream>>>(
+      static_cast<const __half *>(r.logits), r.vocab, eos, partials);
+  if (hipGetLastError() != hipSuccess)
+    return -1;
+  CommitArgmax<<<1, kRadixThreads, 0, stream>>>(partials, blocks,
+                                               r.device_token, r.host_token);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }

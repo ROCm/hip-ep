@@ -533,11 +533,21 @@ jobs:
       cache_key: ${{ steps.key.outputs.value }}
 
     steps:
+      - name: Checkout the GenAI greedy integration for this test package
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: source-hip-ep
+          sparse-checkout: cmake/oga-native-greedy.patch
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Compute cache key
         id: key
         shell: bash
         run: |
-          patch_key=$(printf '%s\n' "$OGA_PR_PATCHES" | sha256sum | cut -d' ' -f1)
+          # Use the LF blob even when the Windows checkout converts line endings.
+          git -C source-hip-ep show HEAD:cmake/oga-native-greedy.patch > "$RUNNER_TEMP/oga-native-greedy.patch"
+          patch_key=$({ printf '%s\n' "$OGA_PR_PATCHES"; cat "$RUNNER_TEMP/oga-native-greedy.patch"; } | sha256sum | cut -d' ' -f1)
           echo "value=windows-oga-${OGA_VERSION}-engbench-${patch_key}-ort${ONNXRUNTIME_VERSION}-ortpr${ONNXRUNTIME_PR_PATCHES}" >> "$GITHUB_OUTPUT"
 
       # Same as amdgpu: materialize a cache hit so the upload below always
@@ -652,11 +662,15 @@ jobs:
               throw "PR #$pr failed to apply (exit $LASTEXITCODE)"
             }
           }
+          $greedy = Join-Path $env:RUNNER_TEMP 'oga-native-greedy.patch'
+          git apply --index $greedy
+          if ($LASTEXITCODE -ne 0) { throw 'GenAI native greedy integration failed to apply' }
+          $greedyHash = (Get-FileHash -LiteralPath $greedy -Algorithm SHA256).Hash.ToLowerInvariant()
           $tree = git write-tree
           if ($LASTEXITCODE -ne 0) { throw 'Could not record the GenAI source tree' }
           $artifacts = '${{ runner.workspace }}\oga-artifacts'
           New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
-          @("version=v$env:OGA_VERSION", "tree=$tree") + $pins |
+          @("version=v$env:OGA_VERSION", "tree=$tree", "native_greedy_patch=$greedyHash") + $pins |
             Set-Content -LiteralPath (Join-Path $artifacts 'oga-source.txt') -Encoding utf8
 
       - name: Prepare ORT_HOME for OGA

@@ -440,7 +440,7 @@ jobs:
       - name: Compute OGA cache key
         id: key-oga
         run: |
-          patch_key=$(printf '%s\n' "$OGA_PR_PATCHES" | sha256sum | cut -d' ' -f1)
+          patch_key=$({ printf '%s\n' "$OGA_PR_PATCHES"; cat cmake/oga-native-greedy.patch; } | sha256sum | cut -d' ' -f1)
           echo "value=linux-oga-${OGA_VERSION}-engbench-${patch_key}-ort${ONNXRUNTIME_VERSION}-ortpr${ONNXRUNTIME_PR_PATCHES}-ubuntu-24.04" >> "$GITHUB_OUTPUT"
 
       - name: Cache OGA artifacts
@@ -506,8 +506,11 @@ jobs:
           done
           art="${{ runner.workspace }}/oga-artifacts"
           mkdir -p "$art"
+          greedy="$GITHUB_WORKSPACE/cmake/oga-native-greedy.patch"
+          git apply --index "$greedy"
+          greedy_hash=$(sha256sum "$greedy" | cut -d' ' -f1)
           tree=$(git write-tree)
-          printf '%s\n' "version=v$OGA_VERSION" "tree=$tree" "${pins[@]}" > "$art/oga-source.txt"
+          printf '%s\n' "version=v$OGA_VERSION" "tree=$tree" "native_greedy_patch=$greedy_hash" "${pins[@]}" > "$art/oga-source.txt"
 
       - name: Build OGA
         if: steps.cache-oga.outputs.cache-hit != 'true'
