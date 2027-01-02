@@ -367,6 +367,13 @@ and reads nothing outside the input, so it needs no guard bytes.
   times slower on power-of-two row lengths.
 - The store takes 16 fp32 values per filter of 9, on the padded K.
 
+`hip.winograd_conv` with f32 operands runs this kernel. The op then has only the
+epilogue attributes: no configuration, guard bytes, layout or view, and its
+verifier takes the shapes listed above. A residual needs no bias. It lowers to
+`wrap_winograd_conv_f32`, which builds the store on the first call and leaves
+the choice of the block to the kernel library. `hip-rocmlir-channels-last` keeps its
+input and output channels-first.
+
 ## Tests
 
 No switch forces an instance; the tests reach each one through the shape.
@@ -389,8 +396,8 @@ No switch forces an instance; the tests reach each one through the shape.
 
 ## Not covered
 
-- fp32 Winograd. The kernel exists (`hip_winograd_f23_conv_f32`, see
-  "fp32 kernel"), but the compiler does not select it yet.
+- fp32 Winograd. The kernel and the op exist, see "fp32 kernel", but
+  `hip-winograd-conv` does not create the op for fp32 convs yet.
 - Pointwise tails other than the residual form above (a broadcast add, a
   second residual level, a tail of a conv outside the class): they stay
   separate ops after the `hip.winograd_conv`.

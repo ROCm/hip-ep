@@ -16,6 +16,9 @@ namespace {
 //   -> wrap_winograd_conv(state, slot, x, w, b|null, r|null, y, N, C, H, W,
 //                         K, waves, fold_at_end, full_transform, act, alpha,
 //                         post_scale, post_act, post_alpha, shape_class)
+// An fp32 conv has no configuration:
+//   -> wrap_winograd_conv_f32(state, slot, x, w, b|null, r|null, y, N, C, H, W,
+//                             K, act, alpha, post_scale, post_act, post_alpha)
 // The kernels are compiled ahead of time; the configuration attributes pick
 // the instance at run time. The runtime builds the filter store from %w once
 // per op state.
@@ -25,7 +28,8 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
   LogicalResult
   matchAndRewrite(WinogradConvOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (op.getWaves() == 0)
+    const bool isF32 = op.isF32();
+    if (!isF32 && op.getWaves() == 0)
       return rewriter.notifyMatchFailure(
           op, "hip.winograd_conv has no configuration assigned");
     Location loc = op.getLoc();
@@ -89,33 +93,41 @@ struct WinogradConvOpLowering : public ConvertOpToLLVMPattern<WinogradConvOp> {
     StringRef activation = op.getActivation();
     StringRef postActivation = op.getPostActivation();
 
-    SmallVector<Type, 21> types = {
-        ptrType, i32Type, ptrType, ptrType, ptrType, ptrType, ptrType,
-        i64Type, i64Type, i64Type, i64Type, i64Type, i64Type, i64Type,
-        i64Type, i64Type, f64Type, f64Type, i64Type, f64Type, i64Type};
+    SmallVector<Value, 21> args = {adaptor.getCtx(),
+                                   getOpStateSlotValue(op, rewriter, loc),
+                                   input,
+                                   weights,
+                                   bias,
+                                   residual,
+                                   output,
+                                   i64Const(x[0]),
+                                   i64Const(x[1]),
+                                   i64Const(x[2]),
+                                   i64Const(x[3]),
+                                   i64Const(K)};
+    if (!isF32)
+      args.append({i64Const(op.getWaves()), i64Const(op.getFoldAtEnd() ? 1 : 0),
+                   i64Const(op.getFullTransform() ? 1 : 0)});
+    args.append({i64Const(activation != "none" ? 1 : 0),
+                 f64Const(slope(activation, op.getAlpha())),
+                 f64Const(op.getPostScale().convertToDouble()),
+                 i64Const(postActivation != "none" ? 1 : 0),
+                 f64Const(slope(postActivation, op.getPostAlpha()))});
+    if (!isF32)
+      // Flags: bit 0 allows the shape-class instance, bit 1 stores the
+      // output [N, H, W, K], bit 2 reads the input [N, H, W, C], bits 3
+      // and 4 read it in place from the source of a 2x view (DepthToSpace,
+      // nearest upsample), bit 5 allows the odd-class instance for a
+      // channels-first conv with an odd H or W.
+      args.push_back(
+          i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0) |
+                   (op.getInputNhwc() ? 4 : 0) | (view == "d2s" ? 8 : 0) |
+                   (view == "up2" ? 16 : 0) | (op.getOddClass() ? 32 : 0)));
     FailureOr<LLVM::LLVMFuncOp> fn = LLVM::lookupOrCreateFn(
-        rewriter, module, kWrapWinogradConv, types, i32Type);
+        rewriter, module, isF32 ? kWrapWinogradConvF32 : kWrapWinogradConv,
+        llvm::to_vector(ValueRange(args).getTypes()), i32Type);
     if (failed(fn))
       return failure();
-    SmallVector<Value, 21> args = {
-        adaptor.getCtx(), getOpStateSlotValue(op, rewriter, loc), input,
-        weights, bias, residual, output, i64Const(x[0]), i64Const(x[1]),
-        i64Const(x[2]), i64Const(x[3]), i64Const(K), i64Const(op.getWaves()),
-        i64Const(op.getFoldAtEnd() ? 1 : 0),
-        i64Const(op.getFullTransform() ? 1 : 0),
-        i64Const(activation != "none" ? 1 : 0),
-        f64Const(slope(activation, op.getAlpha())),
-        f64Const(op.getPostScale().convertToDouble()),
-        i64Const(postActivation != "none" ? 1 : 0),
-        f64Const(slope(postActivation, op.getPostAlpha())),
-        // Flags: bit 0 allows the shape-class instance, bit 1 stores the
-        // output [N, H, W, K], bit 2 reads the input [N, H, W, C], bits 3
-        // and 4 read it in place from the source of a 2x view (DepthToSpace,
-        // nearest upsample), bit 5 allows the odd-class instance for a
-        // channels-first conv with an odd H or W.
-        i64Const((op.getShapeClass() ? 1 : 0) | (op.getOutputNhwc() ? 2 : 0) |
-                 (op.getInputNhwc() ? 4 : 0) | (view == "d2s" ? 8 : 0) |
-                 (view == "up2" ? 16 : 0) | (op.getOddClass() ? 32 : 0))};
     LLVM::CallOp::create(rewriter, loc, *fn, args);
     rewriter.eraseOp(op);
     return success();

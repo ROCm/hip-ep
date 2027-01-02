@@ -333,6 +333,21 @@ target_include_directories(test-linear-attention-runtime BEFORE PRIVATE
 add_test(NAME LinearAttentionRuntimeUnitTest COMMAND test-linear-attention-runtime)
 set_target_properties(test-linear-attention-runtime PROPERTIES FOLDER "runtime-tests")
 
+# The fp32 Winograd wrapper (lib/Runtime/real/winograd_conv.cpp) the same way.
+add_executable(test-winograd-conv-runtime
+    test_winograd_conv_runtime.cpp
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/real/winograd_conv.cpp)
+target_compile_features(test-winograd-conv-runtime PRIVATE cxx_std_17)
+target_compile_definitions(test-winograd-conv-runtime PRIVATE HIPDNN_EP_RT_NO_EXPORT)
+target_include_directories(test-winograd-conv-runtime BEFORE PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/kv_mirror_hip
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/mock
+    ${CMAKE_SOURCE_DIR}/lib/Runtime
+    ${CMAKE_SOURCE_DIR}/lib/Runtime/Kernels/include
+    ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME WinogradConvRuntimeUnitTest COMMAND test-winograd-conv-runtime)
+set_target_properties(test-winograd-conv-runtime PROPERTIES FOLDER "runtime-tests")
+
 # The K-quant, Q8_1 and token-major GQA custom kernels, on a GPU.
 if(HIPDNN_EP_BUILD_GGML AND NOT BUILD_MOCK_RUNTIME)
   add_subdirectory(custom_kernels)

@@ -942,6 +942,10 @@ SmallVector<int64_t, 4> WinogradConvOp::getConvInputShape() {
   return x;
 }
 
+bool WinogradConvOp::isF32() {
+  return cast<ShapedType>(getInput().getType()).getElementType().isF32();
+}
+
 LogicalResult WinogradConvOp::verify() {
   auto shaped = [](Value v) { return cast<ShapedType>(v.getType()); };
   ShapedType input = shaped(getInput()), weights = shaped(getWeights()),
@@ -951,9 +955,19 @@ LogicalResult WinogradConvOp::verify() {
     return emitOpError("requires static shapes");
   if (input.getRank() != 4 || weights.getRank() != 4 || output.getRank() != 4)
     return emitOpError("requires rank-4 input, weights and output");
-  if (!input.getElementType().isF16() || !weights.getElementType().isF16() ||
-      !output.getElementType().isF16())
-    return emitOpError("requires f16 input, weights and output");
+  const Type element = input.getElementType();
+  if ((!element.isF16() && !element.isF32()) ||
+      weights.getElementType() != element || output.getElementType() != element)
+    return emitOpError("requires input, weights and output of one element "
+                       "type, f16 or f32");
+  // The fp32 kernel has one form: it reads and stores channels-first and reads
+  // nothing around its input.
+  if (isF32() &&
+      (getWaves() != 0 || getFoldAtEnd() || getFullTransform() ||
+       getShapeClass() || getOddClass() || getInputGuardBytes() != 0 ||
+       getInputNhwc() || getOutputNhwc() || getInputView() != "none"))
+    return emitOpError("has no configuration, guard, layout or view "
+                       "attributes for f32");
   ArrayRef<int64_t> w = weights.getShape(), y = output.getShape();
   // The input's [N, C, H, W], however it is stored.
   SmallVector<int64_t, 4> x = getConvInputShape();
@@ -995,9 +1009,13 @@ LogicalResult WinogradConvOp::verify() {
   if (Value bias = getBias()) {
     ShapedType b = shaped(bias);
     if (!b.hasStaticShape() || b.getRank() != 1 || b.getDimSize(0) != w[0] ||
-        !b.getElementType().isF16())
-      return emitOpError("requires an f16 bias of shape [K]");
+        b.getElementType() != element)
+      return emitOpError("requires a bias of shape [K] and the input's element "
+                         "type");
   }
+  if (isF32() && !isF32Class(x[0], x[1], x[2], x[3]))
+    return emitOpError("requires N = 1, C % 8 == 0, even H and W, W >= 4 and "
+                       "H * W < 2^27 for f32");
   StringRef act = getActivation();
   if (act != "none" && act != "relu" && act != "leaky_relu")
     return emitOpError("activation must be none, relu or leaky_relu");
@@ -1015,11 +1033,14 @@ LogicalResult WinogradConvOp::verify() {
       return emitOpError("post_scale and post_activation need a residual");
     return success();
   }
-  // The residual instances are shape-class kernels.
   ShapedType r = shaped(residual);
   if (!r.hasStaticShape() || r.getShape() != output.getShape() ||
-      !r.getElementType().isF16())
-    return emitOpError("requires an f16 residual of the output's shape");
+      r.getElementType() != element)
+    return emitOpError("requires a residual of the output's shape and element "
+                       "type");
+  if (isF32())
+    return success();
+  // The fp16 residual instances are shape-class kernels.
   if (!getBias())
     return emitOpError("requires a bias with a residual");
   if (!isResidualClass(true, x[2], x[3], w[0]))

@@ -49,14 +49,13 @@ struct WinogradConfig {
 WinogradConfig pickWinogradInstance(const ConvLayoutParams &params, int64_t n,
                                     int64_t c, int64_t k, int64_t h, int64_t w);
 
-/// Record the configuration and the input guard of every hip.winograd_conv in
-/// `module`: the configuration already on the op (waves != 0), else
-/// pickWinogradInstance with \p params; a residual conv takes a residual
-/// instance. Every op
-/// may run its shape-class instance (`shape_class`); with \p oddClass a
-/// channels-first conv with an odd H or W in the odd class may run the
-/// odd-class instance (`odd_class`). With `log`, one "[winograd] config" line
-/// per distinct conv (shape and epilogue).
+/// Record the configuration and the input guard of every fp16
+/// hip.winograd_conv in `module` (an fp32 one has neither): the configuration
+/// already on the op (waves != 0), else pickWinogradInstance with \p params; a
+/// residual conv takes a residual instance. Every op may run its shape-class
+/// instance (`shape_class`); with \p oddClass a channels-first conv with an odd
+/// H or W in the odd class may run the odd-class instance (`odd_class`). With
+/// `log`, one "[winograd] config" line per distinct conv (shape and epilogue).
 void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
                            bool oddClass, llvm::raw_ostream *log);
 

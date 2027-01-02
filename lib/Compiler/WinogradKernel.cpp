@@ -85,6 +85,8 @@ void assignWinogradConfigs(ModuleOp module, const ConvLayoutParams &params,
   llvm::StringSet<> logged;
   unsigned convs = 0, inputNhwc = 0, outputNhwc = 0, inputView = 0;
   module.walk([&](WinogradConvOp op) {
+    if (op.isF32())
+      return; // one kernel, no configuration and no guard
     ++convs;
     inputNhwc += op.getInputNhwc() ? 1 : 0;
     outputNhwc += op.getOutputNhwc() ? 1 : 0;
